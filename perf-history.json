@@ -24,6 +24,25 @@
           "aurora_frame_us": 4940,
           "syntax_lps": 345811,
           "piece_seq_ns": 35
+        },
+        {
+          "label": "Tier 2 Complete",
+          "timestamp": "2026-12-28 09:45 UTC",
+          "git_sha": "3878193",
+          "toolchain": "blood 0.0.25",
+          "is_baseline": false,
+          "cold_ttfr_us": 80112,
+          "warm_ttfr_us": 20160,
+          "startup_fp_bytes": 1786192,
+          "mem_100mb_fp_bytes": 21315968,
+          "gpu_session_fp_bytes": 88916736,
+          "exe_bytes": 4295130,
+          "src_bytes": 1272844,
+          "code_frame_us": 4218,
+          "scroll_50mb_us": 3331,
+          "aurora_frame_us": 4955,
+          "syntax_lps": 342574,
+          "piece_seq_ns": 35
         }
       ]
     }
