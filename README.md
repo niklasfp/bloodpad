@@ -25,6 +25,12 @@ A fast, standalone, Notepad++-inspired cross-platform native desktop code editor
 ### Dedicated Developer Tools Side Window (`⌥⌘I` / `Ctrl+Shift+I`) — Live FPS Sparkline, TTFR & OS Telemetry
 ![BloodPad Developer Tools](assets/gui-devtools-window.png)
 
+### Find in All Open Tabs & Find in Files — Collapsible Search Results Drawer (`⇧⌘F` / `Ctrl+Shift+F`)
+![BloodPad Search Results Drawer](assets/gui-search-results-drawer.png)
+
+### Code Folding — Gutter Fold Chevrons (`▾`/`▸`), Inline `… (N lines)` Pills & O(log F) Visible-Line Mapping
+![BloodPad Code Folding](assets/gui-code-folding.png)
+
 ### Categorized Settings (`⌘,` / `Ctrl+,`) — Native Toggle Switches, Live Preview & Transactional `Esc` Cancel
 ![BloodPad Categorized Settings](assets/gui-settings-modal.png)
 
@@ -57,7 +63,7 @@ A fast, standalone, Notepad++-inspired cross-platform native desktop code editor
   - **Linux & Windows:** Classic in-window menu bar (`File`, `Edit`, `Selection`, `Search`, `View`, `Language`) with persistent `OPEN RECENT` section and OS-aware `Ctrl` shortcuts.
   - **Clean single-row titlebar:** Non-truncating `BloodPad` titlebar chrome, live-resizing flexible single-line tabs with floating hover tooltips on shortened/file-backed tabs and icon buttons, and right-click context menus on both **Tabs** (`Close`, `Close Others`, `Close Tabs to the Right`, `Close All`, `Reopen Closed Tab`, `Copy Path`, `Reveal`, `Reload`) and **Editor** (`Cut`, `Copy`, `Paste`, `Select All`, `Select Line`, `Expand to Word`, `Toggle Comment`, `Duplicate/Delete Line`, `Find`, `Go to Line`, `Bookmark`, `Pen 1`, `Inspect Scope`).
   - **Cross-Platform `⌘K` / `Ctrl+K` Command Palette:** Autofocused fuzzy + token search over 70+ commands, recent files, all 13 themes, all active syntax languages, and direct `:line[:col]` jumps (`↑`/`↓` navigation, `↵` execute, `Esc` cancel).
-  - **Notepad++ Power Tools:** Five-Pen persistent token highlighters (`⌘1`–`⌘5`), gutter bookmarks, floating Regex Find & Replace bar, Word Wrap (`↪` continuation gutter), Minimap, proportional Horizontal & Vertical scrollbars, non-Vim platform-native & PC keybinding profiles (Smart Home, Subword `camelCase`/`snake_case`, macOS `⌃A/E/K`).
+  - **Notepad++ Power Tools:** Five-Pen persistent token highlighters (`⌘1`–`⌘5`), gutter bookmarks, floating Regex Find & Replace bar (with **Mark All / Bookmark Matching Lines**, **Find in All Open Tabs (`⇧⌘F`)**, **Find in Files** with glob filtering + `.git`/binary exclusion, and a collapsible bottom **Search Results Drawer**), **Code Folding** (brace/bracket & indentation folding with gutter `▾`/`▸` chevrons, inline `… (N lines)` pills, Fold/Unfold All & Fold Levels 1–4, O(log F) visible-line mapping), **Extended Line, Case & Bookmark Batch Ops** (`ops.blood`: `UPPER`/`lower`/`Title`/`Invert`, Remove Duplicate/Consecutive/Empty/Whitespace-Only Lines, Sort Desc/Numeric Asc/Desc, Join/Reverse Lines, Copy/Cut/Remove Bookmarked & Unmarked Lines, Invert Bookmarks), **Session Restore & Unsaved Scratchpad Persistence** (`session.json` + `backup/*.bak` without copying paged large files), **External File Change Auto-Detection & Live Tail (`tail -f`) Monitoring Mode** (`watch.blood`, incremental paged checkpoint extension + auto-pinning bottom scroll + dirty Reload/Keep banner), Word Wrap (`↪` continuation gutter), Minimap, proportional Horizontal & Vertical scrollbars, non-Vim platform-native & PC keybinding profiles (Smart Home, Subword `camelCase`/`snake_case`, macOS `⌃A/E/K`).
 - **Dedicated Developer Tools Side Window (`devtools.blood`)**
   - Opens as a separate native OS side window (`⌥⌘I` on macOS / `Ctrl+Shift+I` on Linux & Windows, `View → Developer Tools`, or `⌘K`) with zero overhead when closed.
   - Live sliding-window FPS + 60-frame stacked CPU/GPU sparkline (`120 Hz` / `60 Hz` lines), live startup **Time to First Render**, Physical Footprint / RSS / CPU %, Piece Table & 64K LRU cache stats, active caret syntax scope, and `Repaint` / `Reset` / `Close` controls.
@@ -93,12 +99,18 @@ blood check && blood lint && blood test
 
 ## Formal Verification & Test Coverage (`verify_tests.blood`)
 
-All **19 / 19 tests pass** with **`0` lint findings**:
+All **24 / 24 tests pass** with **`0` lint findings**:
 
 - Piece Table exact equivalence against reference `str` model, coalescing, UTF-8 offset ↔ line/col roundtrip, undo/redo, and `pkg/verify` formal conformance proof over all reachable edits.
 - 2 MiB paged large-file roundtrip (sparse checkpoints, mid-file jump, O(1) edit, streaming `pkg/regex` search, streaming atomic save).
 - All 18 built-in syntax grammars (`0` skipped rules) + capture sub-spans, `#repository` includes, multi-line `begin`/`end`, Oniguruma normalization, and pluggable XML Plist `.tmLanguage` + `.tmLanguage.json` directory loader + built-in catalog filter.
 - Editor reducer suite, `@budget(max_heap_allocs: 0)` hot-path zero-alloc proof, persistent `settings.json` + `recent_files` MRU roundtrip.
+- **Tier 1 Notepad++ verification suites:**
+  - Full session restore roundtrip (file-backed + dirty untitled scratchpad `.bak` tabs, caret/scroll/bookmarks/grammar overrides, discard session).
+  - UTF-8-safe Case (`UPPER`/`lower`/`Title`/`Invert`), Line (dedup/empty/sort desc & numeric/join/reverse), and Bookmark batch operations with single-step undo/redo restoration.
+  - Multi-tab search, recursive Find in Files with glob filtering + `.git`/binary exclusion, Bookmark All Matches, and live `ui.Scene` click-to-jump inside the Search Results Drawer.
+  - Code Folding brace/bracket & Python indentation detection, `pkg/verify` exhaustive bijection proof (`logical <-> visible`), caret navigation skipping collapsed interiors, and auto-unfold on Go To Line / edits.
+  - External file change auto-reload vs dirty Reload/Keep banner and Live Tail (`tail -f`) incremental append + auto-scroll in both in-memory and 64K paged modes.
 - Live headless `ui.Scene` / `ui.Tape` suites: fractional trackpad wheel scrolling, mouse drag-selection, typing/undo, transactional `Esc` Cancel in Settings, shortened-tab & icon hover tooltips, non-truncating titlebar brand + passive titlebar click, Tab & Editor right-click context menus, Boreal Aurora multi-frame GPU vertex animation, end-to-end `Cmd+K` Command Palette autofocus + live `.Commit` typing + `↓` + `Enter` execution, and Developer Tools side window telemetry & layout.
 - `pkg/verify` exhaustive **780-state** BFS model checking across all 13 themes (safety, deadlock freedom, Tarjan SCC liveness `ModalOpen ~> ModalClosed`, real-reducer conformance, and fail-first mutation gate).
 
@@ -108,27 +120,35 @@ Measured on Apple Silicon (`macos-arm64`, 12 cores, 32 GiB RAM, `blood 0.0.25`) 
 
 | Metric / Command | Measured Value |
 |---|---|
-| `blood check` | **`0.79 s`** (`ok: check`) |
-| `blood lint` | **`0.79 s`** (**`0` lint findings**) |
-| `blood test` (`19/19` incl. 780-state `pkg/verify`, live `ui.Scene`, piece-table conformance) | **`8.17 s`** (**19 / 19 passed**) |
-| `blood build` (dev binary) | **`3.57 s`** · **`3,798,489 bytes`** (`3.62 MiB`) |
-| `blood build --release` (release binary) | **`1.22 s`** · **`3,798,490 bytes`** (`3.62 MiB`) |
-| Full perf suite (`--perf-report perf-report.html`, `/usr/bin/time -l`) | **`2,002 ms`** · Peak RSS **`86.77 MiB`** (`90,980,352 B`) across 10/50/100 MiB + 7 Retina 2× GPU scenes |
-| **Time to First Render (Cold Startup → 1st Retina 2× GPU Frame)** | **`131.21 ms`** (`5.80 ms` 18 grammars + `16.88 ms` Metal window init + `8.64 ms` 1st CPU layout + `99.85 ms` 1st GPU present / `4.63 ms` GPU kernel) |
-| **Time to First Render (Warm Window → 1st Frame)** | **`21.86 ms`** (`0.46 ms` window + `1.60 ms` CPU + `13.83 ms` present / `0.86 ms` GPU kernel) |
+| `blood check` | **`0.07 s`** (`ok: check`) |
+| `blood lint` | **`0.06 s`** (**`0` lint findings**) |
+| `blood test` (`24/24` incl. 780-state `pkg/verify`, fold bijection proof, live `ui.Scene`) | **`4.08 s`** (**24 / 24 passed**) |
+| `blood build` (dev binary) | **`7.23 s`** · **`4,063,369 bytes`** (`3.87 MiB`) |
+| `blood build --release` (release binary) | **`1.25 s`** · **`4,063,370 bytes`** (`3.87 MiB`) |
+| Full perf suite (`--perf-report perf-report.html`, `/usr/bin/time -l`) | **`2,001 ms`** · Peak RSS **`88.73 MiB`** (`93,044,736 B`) across 10/50/100 MiB + 7 Retina 2× GPU scenes |
+| **Time to First Render (Cold Startup → 1st Retina 2× GPU Frame)** | **`94.17 ms`** (`5.63 ms` 18 grammars + `12.39 ms` Metal window init + `6.09 ms` 1st CPU layout + `70.03 ms` 1st GPU present / `2.76 ms` GPU kernel) |
+| **Time to First Render (Warm Window → 1st Frame)** | **`21.62 ms`** (`0.47 ms` window + `1.62 ms` CPU + `13.66 ms` present / `0.87 ms` GPU kernel) |
 | Process startup baseline (idle, pre-GPU) | **`1.67 MiB`** physical footprint (`4.70 MiB` RSS) |
-| Large-file scaling (`10 MiB` → `50 MiB` → **`100 MiB`** / `810,298` lines) | **`20.37 MiB` → `24.50 MiB` → `28.51 MiB`** physical footprint (`32.70 MiB` RSS on 100 MiB file; bounded 2 MiB 64K LRU cache) |
-| Retina 2× Metal GPU frame (`Obsidian Dark`, `2760×1720 px`) | **`4.01 ms`** avg (**249 FPS**, `120 Hz+`) |
-| Retina 2× Metal GPU frame (`Boreal Aurora` / `Plastic Blood` GPU FX) | **`5.03 ms`** (**198 FPS**) / **`4.95 ms`** (**201 FPS**, `120 Hz+`) |
-| 60-frame **50 MiB Paged Scroll** (Retina 2× Metal GPU) | **`3.52 ms`** avg (**283 FPS**, `6.75 ms` max, `120 Hz+`) |
-| Syntax highlighter throughput (Blood + TS + Log) | **`316,398 lines/s`** · **`10.94 MiB/s`** |
-| Piece-Table sequential typing / undo+redo | **`39 ns/op`** (10k inserts → 2 pieces) · **`2,392 ns/op`** undo/redo |
+| Large-file scaling (`10 MiB` → `50 MiB` → **`100 MiB`** / `810,298` lines) | **`23.37 MiB` → `27.96 MiB` → `32.00 MiB`** physical footprint (`36.28 MiB` RSS on 100 MiB file; bounded 2 MiB 64K LRU cache) |
+| Retina 2× Metal GPU frame (`Obsidian Dark`, `2760×1720 px`) | **`3.10 ms`** avg (**322 FPS**, `120 Hz+`) |
+| Retina 2× Metal GPU frame (`Boreal Aurora` / `Plastic Blood` GPU FX) | **`4.99 ms`** (**200 FPS**) / **`4.89 ms`** (**204 FPS**, `120 Hz+`) |
+| 60-frame **50 MiB Paged Scroll** (Retina 2× Metal GPU) | **`3.51 ms`** avg (**284 FPS**, `6.50 ms` max, `120 Hz+`) |
+| Syntax highlighter throughput (Blood + TS + Log) | **`320,502 lines/s`** · **`11.09 MiB/s`** |
+| Piece-Table sequential typing / undo+redo | **`39 ns/op`** (10k inserts → 2 pieces) · **`2,412 ns/op`** undo/redo |
 
-## Next Up — Tier 1 Notepad++ Roadmap
+## Roadmap Status
 
-Planned next on this branch (`feat/bloodpad-editor`):
-- [ ] **Session Restore & Unsaved Scratchpad Persistence** (restore open tabs, caret/scroll positions, and unsaved scratch buffers across restarts)
-- [ ] **Find in Files / Find in All Open Tabs + Collapsible Search Results Drawer**
-- [ ] **Code Folding** (gutter fold chevrons, Fold/Unfold All & Fold Levels)
-- [ ] **Extended Line, Case & Bookmark Batch Ops** (`UPPER`/`lower`/`Title`/`Invert`, Remove Duplicate/Empty Lines, Sort Desc/Numeric, Join/Reverse Lines, Copy/Cut/Remove Bookmarked & Unmarked Lines)
-- [ ] **External File Change Auto-Detection & Live Tail (`tail -f`) Monitoring Mode**
+### Tier 1 — Everyday Notepad++ Essentials (Completed)
+- [x] **Session Restore & Unsaved Scratchpad Persistence** (restore open tabs, caret/scroll positions, bookmarks, grammar overrides, and unsaved scratchpad `.bak` buffers across restarts)
+- [x] **Extended Line, Case & Bookmark Batch Ops** (`UPPER`/`lower`/`Title`/`Invert`, Remove Duplicate/Consecutive/Empty/Whitespace-Only Lines, Sort Desc/Numeric Asc/Desc, Join/Reverse Lines, Copy/Cut/Remove Bookmarked & Unmarked Lines, Invert Bookmarks)
+- [x] **Find in Files / Find in All Open Tabs + Collapsible Search Results Drawer** (glob filtering, `.git`/binary exclusion, Bookmark All Matching Lines, click/keyboard jump)
+- [x] **Code Folding** (brace/bracket & indentation folding, gutter `▾`/`▸` chevrons, inline `… (N lines)` pills, Fold/Unfold All & Fold Levels 1–4, O(log F) visible-line mapping)
+- [x] **External File Change Auto-Detection & Live Tail (`tail -f`) Monitoring Mode** (clean auto-reload, dirty Reload/Keep banner, incremental paged/in-memory tail with auto-pinning scroll)
+
+### Tier 2 — Power-User Notepad++ Signatures (Next Up)
+- [ ] **Split View (Side-by-Side 2-Pane Editing)** with optional synchronized scrolling
+- [ ] **Multi-Cursor & Column / Rectangular Selection** (`⌘D`/`Ctrl+D`, `⌥+Click`, `⌥+Drag`)
+- [ ] **Smart Word Highlighting** (soft viewport selection occurrence highlights)
+- [ ] **Encoding Detection & Conversion** (UTF-8 / UTF-8 BOM / UTF-16 LE/BE / Windows-1252)
+- [ ] **Extended Search Mode** (`\n`, `\r`, `\t`, `\xNN`) in Find & Replace
+- [ ] **Document Summary & Tab Power Actions** (`Summary…` modal, per-tab Read-Only lock, Rename, Move to Trash)
