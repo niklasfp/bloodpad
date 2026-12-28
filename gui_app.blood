@@ -2009,10 +2009,10 @@ priv fn draw_home_view(
                     }
                 }
 
-                // 2-Column Start + Recent/About body
-                v.row("home_cols", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Start }) { mut v =>
+                // 2-Column fixed-height Start + Recent body (zero layout jump regardless of recent count)
+                v.row("home_cols", ui.Box { w: .Fill, h: .Fixed { pt: 332.0 }, gap: 16.0, align: .Start }) { mut v =>
                     // Left column: Suggested Actions
-                    v.col("home_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+                    v.col("home_actions", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: card_st }) { mut v =>
                         v.text("ha_hdr", "Start & Suggested Actions", sec_st)
                         v.row("ha_new", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: act_st }) { mut v =>
                             v.on_click(.NewTab)
@@ -2074,50 +2074,57 @@ priv fn draw_home_view(
                         }
                     }
 
-                    // Right column: Recent Files + About
-                    v.col("home_right", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
-                        v.col("home_recents", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
-                            v.row("hr_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
-                                v.text("hr_t", "Recent Files", sec_st)
-                                if !s.recent_files.is_empty() {
-                                    draw_text_pill(mut v, p, "hr_clr", "Clear", false, .ClearRecentFiles)
-                                }
+                    // Right column: Recent Files (fixed-height scrollable list)
+                    v.col("home_recents", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: card_st }) { mut v =>
+                        v.row("hr_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                            v.text("hr_t", "Recent Files", sec_st)
+                            if !s.recent_files.is_empty() {
+                                draw_text_pill(mut v, p, "hr_clr", "Clear", false, .ClearRecentFiles)
                             }
-                            if s.recent_files.is_empty() {
-                                v.text("hr_empty", "No recent files yet. Drop any file onto this window or click Open File… to get started.", sub_st)
-                            } else {
-                                let lim = if s.recent_files.len() > 6u64 { 6u64 } else { s.recent_files.len() }
-                                for ri in 0u64..lim {
-                                    let rp = s.recent_files[ri].clone()
-                                    let base = bloodpad.state.basename_of(rp)
-                                    let dir_opt: Option<str> = try { .Some(std.path.parent(rp)?) } catch { NotFound => .None }
-                                    let dir_s = match dir_opt {
-                                        .Some(d) => ui.tokens.fit(d, 38, .Left)
-                                        .None => ""
-                                    }
-                                    v.col("hr_item_$ri", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: act_st }) { mut v =>
-                                        v.on_click(.RequestOpenRecent { path: move rp })
-                                        v.text("hr_n_$ri", ui.tokens.fit(base, 36, .Middle), lbl_st)
-                                        if !dir_s.is_empty() {
-                                            v.text("hr_p_$ri", dir_s, v.style(ui.Style { font: font_mono(10.0), color: .Some(p.muted) }))
+                        }
+                        if s.recent_files.is_empty() {
+                            v.col("hr_empty_box", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center, gap: 6.0 }) { mut v =>
+                                sf_icon(mut v, "hr_emp_ico", "clock", 22.0, p.muted.with_alpha(0.65))
+                                v.text("hr_empty", "No recent files yet.", lbl_st)
+                                v.text("hr_empty_sub", "Drop any file onto this window or click Open File…", sub_st)
+                            }
+                        } else {
+                            v.scroll("hr_scroll", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                                v.col("hr_list", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                                    let lim = if s.recent_files.len() > 12u64 { 12u64 } else { s.recent_files.len() }
+                                    for ri in 0u64..lim {
+                                        let rp = s.recent_files[ri].clone()
+                                        let base = bloodpad.state.basename_of(rp)
+                                        let dir_opt: Option<str> = try { .Some(std.path.parent(rp)?) } catch { NotFound => .None }
+                                        let dir_s = match dir_opt {
+                                            .Some(d) => ui.tokens.fit(d, 40, .Left)
+                                            .None => ""
+                                        }
+                                        v.col("hr_item_$ri", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: act_st }) { mut v =>
+                                            v.on_click(.RequestOpenRecent { path: move rp })
+                                            v.text("hr_n_$ri", ui.tokens.fit(base, 36, .Middle), lbl_st)
+                                            if !dir_s.is_empty() {
+                                                v.text("hr_p_$ri", dir_s, v.style(ui.Style { font: font_mono(10.0), color: .Some(p.muted) }))
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
-
-                        v.col("home_about", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
-                            v.row("hab_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
-                                v.text("hab_t", "About BloodPad", sec_st)
-                                draw_text_pill(mut v, p, "hab_more", "Details…", false, .OpenAbout)
-                            }
-                            v.text("hab_desc", "Fast, zero-bloat Notepad++-inspired code editor built in 100% pure Blood with hardware GPU rendering, multi-cursor, split view, code folding, and sandboxed Lua macros.", sub_st)
-                            v.row("hab_meta", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
-                                v.text("hab_th", "Theme: ${s.theme.label()}", v.style(ui.Style { font: font_mono(11.0), color: .Some(p.accent) }))
-                                v.text("hab_os", if std.os.macos() { "macOS · Metal 2×" } else if std.os.windows() { "Windows · D3D12" } else { "Linux · Vulkan" }, v.style(ui.Style { font: font_mono(11.0), color: .Some(p.muted) }))
-                            }
-                        }
                     }
+                }
+
+                // Full-width anchored About strip below both cards (never shifts vertically)
+                v.row("home_about", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 16.0, style: card_st }) { mut v =>
+                    v.col("hab_l", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                        v.row("hab_lh", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                            v.text("hab_t", "About BloodPad", sec_st)
+                            v.text("hab_th", "Theme: ${s.theme.label()}", v.style(ui.Style { font: font_mono(11.0), color: .Some(p.accent) }))
+                            v.text("hab_os", if std.os.macos() { "macOS · Metal 2×" } else if std.os.windows() { "Windows · D3D12" } else { "Linux · Vulkan" }, v.style(ui.Style { font: font_mono(11.0), color: .Some(p.muted) }))
+                        }
+                        v.text("hab_desc", "Fast, zero-bloat Notepad++-inspired code editor built in 100% pure Blood with hardware GPU rendering, multi-cursor, split view, code folding, and sandboxed Lua macros.", sub_st)
+                    }
+                    draw_text_pill(mut v, p, "hab_more", "About…", false, .OpenAbout)
                 }
             }
         }
