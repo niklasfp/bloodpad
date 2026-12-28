@@ -773,6 +773,8 @@ pub struct PersistedSession {
     pub active_tab: u64 = 0u64
     pub next_tab_id: u64 = 1u64
     pub tabs: Vec<PersistedTabSession> = []
+    pub workspace_root: str = ""
+    pub workspace_open: bool = false
 }
 
 /// Saves the current open tabs, caret/scroll positions, bookmarks, grammar overrides,
@@ -850,6 +852,8 @@ pub fn save_session_to_dir(s: bloodpad.model.EditorState, base_dir: str) -> bool
         active_tab: s.active_tab
         next_tab_id: s.next_tab_id
         tabs: move persisted_tabs
+        workspace_root: s.workspace.root_path.clone()
+        workspace_open: s.workspace.open
     }
     let raw_json = std.json.encode(ps)
     let pretty_opt: Option<str> = try { .Some(std.json.format_pretty(raw_json)?) } catch { std.json.Bad { .. } => .None }
@@ -956,6 +960,12 @@ pub fn restore_session_from_dir(mut s: bloodpad.model.EditorState, base_dir: str
     s.active_tab = if ps.active_tab < s.tabs.len() { ps.active_tab } else { 0u64 }
     let min_next = max_id + 1u64
     s.next_tab_id = if ps.next_tab_id > min_next { ps.next_tab_id } else { min_next }
+    if !ps.workspace_root.is_empty() {
+        let ws = bloodpad.folder_tree.open_workspace(ps.workspace_root, false)
+        ws.open = ps.workspace_open
+        s.workspace = move ws
+        bloodpad.state.rebuild_workspace_rows(mut s)
+    }
     s.session_dirty = false
     bloodpad.state.refresh_active_highlights(mut s)
     true

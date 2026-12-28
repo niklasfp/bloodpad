@@ -18,6 +18,8 @@ pub enum ModalKind {
     EncodingPicker
     DocumentSummary
     RenameFile
+    RunMacroMultiple
+    SaveMacro
 }
 
 /// Active dropdown menu in the main menu bar.
@@ -153,6 +155,13 @@ pub enum PendingIo {
     ReloadWithEncoding { enc: bloodpad.encoding.TextEncoding }
     RenameTabFile { idx: u64, new_name: str }
     TrashTabFile { idx: u64 }
+    PickWorkspaceFolder
+    OpenWorkspaceRoot { path: str }
+    ToggleWorkspaceDir { path: str }
+    RefreshWorkspace
+    SaveNamedMacro { name: str, script: str }
+    LoadAndRunSavedMacro { name: str, path: str }
+    RefreshSavedMacros
 }
 
 /// One pre-tokenized viewport line cached for 60 FPS GPU rendering without re-lexing every frame.
@@ -330,6 +339,35 @@ pub struct EditorState {
     // Tier 2: Rename File modal target tab + input text
     pub rename_tab_idx: u64 = 0u64
     pub rename_input: str = ""
+    // Tier 3.1: Scriptable Lua Macros & Plugin Foundation (`pkg/lua`)
+    pub macro_recording: bool = false
+    pub macro_steps: Vec<bloodpad.macro_lua.MacroStep> = []
+    pub macro_last_lua: str = ""
+    pub macro_saved: Vec<bloodpad.macro_lua.SavedMacroInfo> = []
+    pub macro_repeat_input: str = "10"
+    pub macro_until_eof: bool = false
+    pub macro_save_name: str = ""
+    // Tier 3.2: Function List / Symbol Outline Sidebar
+    pub outline_open: bool = false
+    pub outline_symbols: Vec<bloodpad.outline.OutlineSymbol> = []
+    pub outline_truncated: bool = false
+    pub outline_filter: str = ""
+    pub outline_sort_alpha: bool = false
+    pub outline_selected: u64 = 0u64
+    // Tier 3.3: Folder as Workspace Sidebar
+    pub workspace: bloodpad.folder_tree.WorkspaceState = bloodpad.folder_tree.WorkspaceState.empty()
+    pub workspace_visible_rows: Vec<bloodpad.folder_tree.VisibleTreeRow> = []
+    // Tier 3.4: Incremental Search Bar (Ctrl+Alt+I / Opt+Ctrl+I)
+    pub inc_search_open: bool = false
+    pub inc_search_query: str = ""
+    pub inc_search_case: bool = false
+    pub inc_search_highlight_all: bool = true
+    pub inc_search_origin_cursor: u64 = 0u64
+    pub inc_search_origin_anchor: u64 = 0u64
+    pub inc_search_origin_scroll: u64 = 0u64
+    pub inc_search_match_idx: u64 = 0u64
+    pub inc_search_match_total: u64 = 0u64
+    pub inc_search_not_found: bool = false
 }
 
 /// One searchable entry in the cross-platform Command Palette (`Cmd+K` / `Ctrl+K`).
@@ -629,4 +667,45 @@ pub enum Msg {
     SetViewportRows { rows: u64 }
     SetViewportCols { cols: u64 }
     SetViewportSize { w: f32, h: f32 }
+    // Tier 3.1: Scriptable Lua Macros (`pkg/lua`)
+    ToggleMacroRecording
+    PlayLastMacro
+    OpenRunMacroModal
+    SetMacroRepeatInput { text: str }
+    ToggleMacroUntilEof
+    SubmitRunMacroMultiple
+    OpenSaveMacroModal
+    SetMacroSaveName { text: str }
+    SubmitSaveMacro
+    OpenLastMacroInTab
+    RunCurrentBufferAsLua
+    RequestRunSavedMacro { name: str, path: str }
+    RunLoadedLuaMacro { name: str, script: str }
+    ApplySavedMacros { macros: Vec<bloodpad.macro_lua.SavedMacroInfo> }
+    // Tier 3.2: Function List / Symbol Outline Sidebar
+    ToggleOutlineSidebar
+    SetOutlineFilter { text: str }
+    ToggleOutlineSort
+    OutlineMoveSelection { delta: i64 }
+    OutlineActivateSelected
+    OutlineJumpTo { line: u64, col: u64 }
+    // Tier 3.3: Folder as Workspace Sidebar
+    ToggleWorkspaceSidebar
+    RequestOpenWorkspaceFolder
+    ApplyWorkspaceState { ws: bloodpad.folder_tree.WorkspaceState }
+    WorkspaceClickRow { idx: u64 }
+    SetWorkspaceFilter { text: str }
+    ToggleWorkspaceHidden
+    WorkspaceCollapseAll
+    RequestRefreshWorkspace
+    WorkspaceSearchInFolder
+    CloseWorkspace
+    // Tier 3.4: Incremental Search Bar
+    OpenIncrementalSearch
+    CloseIncrementalSearch { restore_origin: bool }
+    SetIncSearchQuery { text: str }
+    ToggleIncSearchCase
+    ToggleIncSearchHighlightAll
+    IncSearchNext
+    IncSearchPrev
 }

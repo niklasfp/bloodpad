@@ -2362,3 +2362,198 @@ test "Tier 2B: Encoding detection/conversion, Extended Search (\\n/\\t/\\xNN), D
         assert sc.rect_of(ui.key("root").child("modal_backdrop").child("enc_card")).is_some()
     }
 }
+
+test "Tier 3.1: Lua macro recording, playback, run-N/until-EOF, single-step undo, sandbox limits, and read-only guard" {
+    // 1. Live recording emits readable, coalesced Lua script
+    let st = bloodpad.state.state_with_tab("items.txt", "", bloodpad.buffer.TextBuffer.from_str("alpha\nbeta\ngamma\ndelta\n"))
+    bloodpad.state.reduce(mut st, .ToggleMacroRecording)
+    assert st.macro_recording
+    bloodpad.state.reduce(mut st, .MoveLineHome { extend: false })
+    bloodpad.state.reduce(mut st, .InsertText { text: "-" })
+    bloodpad.state.reduce(mut st, .InsertText { text: " " })
+    bloodpad.state.reduce(mut st, .MoveDown { extend: false })
+    bloodpad.state.reduce(mut st, .ToggleMacroRecording)
+    assert !st.macro_recording
+    assert st.macro_last_lua.contains("editor.insert(\"- \")")
+    assert st.macro_last_lua.contains("editor.move(\"down\", false)")
+
+    // 2. Playback once transforms line 2 and is revertible in ONE undo step
+    bloodpad.state.reduce(mut st, .PlayLastMacro)
+    assert buf_to_str(st.tabs[0].buf) == "- alpha\n- beta\ngamma\ndelta\n"
+    bloodpad.state.reduce(mut st, .Undo)
+    assert buf_to_str(st.tabs[0].buf) == "- alpha\nbeta\ngamma\ndelta\n"
+    bloodpad.state.reduce(mut st, .PlayLastMacro)
+
+    // 3. Run Macro Multiple Times (repeat = 2) transforms gamma & delta in a single undoable transaction
+    bloodpad.state.reduce(mut st, .OpenRunMacroModal)
+    assert st.modal is .RunMacroMultiple
+    bloodpad.state.reduce(mut st, .SetMacroRepeatInput { text: "2" })
+    bloodpad.state.reduce(mut st, .ConfirmModal)
+    assert st.modal is .None
+    assert buf_to_str(st.tabs[0].buf) == "- alpha\n- beta\n- gamma\n- delta\n"
+    bloodpad.state.reduce(mut st, .Undo)
+    assert buf_to_str(st.tabs[0].buf) == "- alpha\n- beta\ngamma\ndelta\n"
+
+    // 4. Custom Lua script using editor.* read/write API + Lua string library
+    let lua_script = "editor.select_line()\nlocal s = editor.get_selection()\neditor.replace_selection(\"[DONE] \" .. string.upper(s))\neditor.toast(\"Formatted via Lua\")\n"
+    let snap = bloodpad.macro_lua.LuaEditorSnapshot {
+        text: "task one\ntask two"
+        caret: 0u64
+        anchor: 0u64
+        bookmarks: []
+        path: ""
+        language: "Plain Text"
+        comment_prefix: "//"
+        tab_size: 4u64
+        insert_spaces: true
+        read_only: false
+    }
+    let res = bloodpad.macro_lua.run_lua_macro(lua_script, snap, 1u64, false)
+    assert res.ok
+    assert res.mutated
+    assert res.text == "[DONE] TASK ONE\ntask two"
+    assert res.toasts.len() == 1u64 && res.toasts[0] == "Formatted via Lua"
+
+    // 5. Sandboxing: infinite loop hits lua.Limits cleanly without hanging
+    let inf_res = bloodpad.macro_lua.run_lua_macro("while true do end", snap, 1u64, false)
+    assert !inf_res.ok
+    assert !inf_res.error.is_empty()
+
+    // 6. Read-Only lock blocks mutating Lua scripts cleanly
+    let ro_snap = bloodpad.macro_lua.LuaEditorSnapshot {
+        text: "protected"
+        caret: 0u64
+        anchor: 0u64
+        bookmarks: []
+        path: ""
+        language: "Plain Text"
+        comment_prefix: "//"
+        tab_size: 4u64
+        insert_spaces: true
+        read_only: true
+    }
+    let ro_res = bloodpad.macro_lua.run_lua_macro("editor.insert(\"X\")", ro_snap, 1u64, false)
+    assert !ro_res.ok
+    assert ro_res.error.contains("read-only")
+
+    // 7. Filename sanitization prevents path traversal
+    assert bloodpad.macro_lua.sanitize_macro_name("../Format TODOs!!") == "format_todos"
+    assert bloodpad.macro_lua.sanitize_macro_name("   ") == "macro"
+}
+
+test "Tier 3.2: Symbol Outline extraction across Blood, Python, Markdown, filter/sort, and fold auto-unfold jump" {
+    let st = bloodpad.state.initial_state()
+    bloodpad.state.reduce(mut st, .ToggleOutlineSidebar)
+    assert st.outline_open
+    assert st.outline_symbols.len() >= 3u64
+
+    // Active symbol tracking
+    let act = bloodpad.outline.active_symbol_index(st.outline_symbols.view_of(), 25u64)
+    assert act.is_some()
+
+    // Filter and A-Z sort
+    let sorted = bloodpad.outline.filter_and_sort_outline(st.outline_symbols.view_of(), "", true)
+    assert sorted.len() == st.outline_symbols.len()
+
+    // Block comments are ignored & Python / Markdown extract cleanly
+    let py_src = "class Worker:\n    def run(self):\n        return 1\ndef helper():\n    pass\n"
+    let py_buf = bloodpad.buffer.TextBuffer.from_str(py_src)
+    let py_g = bloodpad.textmate.detect_grammar_index(st.grammars.view_of(), "worker.py")
+    let py_out = bloodpad.outline.extract_outline(mut py_buf, st.grammars[py_g], 1000u64)
+    assert py_out.symbols.len() == 3u64
+    assert py_out.symbols[0].name == "Worker" && (py_out.symbols[0].kind is .Class)
+    assert py_out.symbols[1].name == "run" && (py_out.symbols[1].kind is .Method)
+    assert py_out.symbols[2].name == "helper" && (py_out.symbols[2].kind is .Function)
+
+    let md_src = "# Title\n```python\ndef fake(): pass\n```\n## Section Two\n### Deep\n"
+    let md_buf = bloodpad.buffer.TextBuffer.from_str(md_src)
+    let md_g = bloodpad.textmate.detect_grammar_index(st.grammars.view_of(), "doc.md")
+    let md_out = bloodpad.outline.extract_outline(mut md_buf, st.grammars[md_g], 1000u64)
+    assert md_out.symbols.len() == 3u64
+    assert md_out.symbols[0].name == "Title" && md_out.symbols[0].depth == 0u8
+    assert md_out.symbols[1].name == "Section Two" && md_out.symbols[1].depth == 1u8
+    assert md_out.symbols[2].name == "Deep" && md_out.symbols[2].depth == 2u8
+
+    // Jumping to a symbol inside a folded block automatically unfolds it
+    bloodpad.state.reduce(mut st, .FoldAll)
+    assert !st.tabs[0].folded_starts.is_empty()
+    let target_ln = st.outline_symbols[st.outline_symbols.len() - 1u64].line
+    bloodpad.state.reduce(mut st, .OutlineJumpTo { line: target_ln, col: 0u64 })
+    let (cln, _) = st.tabs[0].buf.offset_to_line_col(st.tabs[0].cursor)
+    assert cln == target_ln
+}
+
+test "Tier 3.3 & 3.4: Folder as Workspace lazy tree, ignore rules, session restore, and Incremental Search Bar" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_ws_")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let root = tmp.path()
+        let src_dir = std.path.join(root, "src")
+        let git_dir = std.path.join(root, ".git")
+        let nm_dir = std.path.join(root, "node_modules")
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.Fs.make_dir_all(git_dir)?
+        std.sys.Fs.make_dir_all(nm_dir)?
+        std.sys.write_text(std.path.join(root, "README.md"), "# Demo\n")?
+        std.sys.write_text(std.path.join(src_dir, "main.blood"), "pub fn main() {}\n")?
+        std.sys.write_text(std.path.join(git_dir, "HEAD"), "ref: refs/heads/main\n")?
+        std.sys.write_text(std.path.join(nm_dir, "pkg.js"), "module.exports = 1\n")?
+
+        let ws = bloodpad.folder_tree.open_workspace(root, false)
+        assert ws.open
+        assert ws.nodes.len() == 2u64
+        // Directories sort before files, .git and node_modules are ignored by default
+        assert ws.nodes[0].name == "src" && ws.nodes[0].is_dir && !ws.nodes[0].loaded
+        assert ws.nodes[1].name == "README.md" && !ws.nodes[1].is_dir
+
+        // Lazy expand `src` loads `main.blood`
+        assert bloodpad.folder_tree.toggle_dir(mut ws, src_dir)
+        assert ws.nodes[0].expanded && ws.nodes[0].loaded && ws.nodes[0].children.len() == 1u64
+
+        // Filter preserves ancestor dir `src` when matching `main`
+        ws.filter = "main"
+        let rows = bloodpad.folder_tree.flatten_visible_rows(ws, std.path.join(src_dir, "main.blood"))
+        assert rows.len() == 2u64
+        assert rows[0].name == "src" && rows[0].is_dir
+        assert rows[1].name == "main.blood" && rows[1].is_active
+
+        // Refresh preserves expanded state
+        ws.filter = ""
+        bloodpad.folder_tree.refresh_workspace(mut ws)
+        assert ws.nodes[0].expanded
+
+        // Collapse all collapses `src`
+        bloodpad.folder_tree.collapse_all(mut ws)
+        assert !ws.nodes[0].expanded
+
+        // Session roundtrip persists & restores workspace root + open flag
+        let cfg_dir = std.path.join(root, "_cfg")
+        let st = bloodpad.state.initial_state()
+        bloodpad.state.reduce(mut st, .ApplyWorkspaceState { ws: move ws })
+        assert bloodpad.config.save_session_to_dir(st, cfg_dir)
+        let restored = bloodpad.state.initial_state()
+        assert bloodpad.config.restore_session_from_dir(mut restored, cfg_dir)
+        assert restored.workspace.open
+        assert restored.workspace.root_path == root
+
+        // Incremental Search Bar: saves origin, jumps live, Next/Prev cycles, Esc closes
+        let inc_st = bloodpad.state.state_with_tab("inc.txt", "", bloodpad.buffer.TextBuffer.from_str("one alpha two\nthree alpha four\nfive alpha six"))
+        bloodpad.state.reduce(mut inc_st, .OpenIncrementalSearch)
+        assert inc_st.inc_search_open && !inc_st.find_open
+        bloodpad.state.reduce(mut inc_st, .SetIncSearchQuery { text: "alpha" })
+        assert inc_st.inc_search_match_total == 3u64
+        assert inc_st.inc_search_match_idx == 0u64
+        assert !inc_st.inc_search_not_found
+        let first_cur = inc_st.tabs[0].cursor
+        bloodpad.state.reduce(mut inc_st, .IncSearchNext)
+        assert inc_st.inc_search_match_idx == 1u64
+        assert inc_st.tabs[0].cursor > first_cur
+        bloodpad.state.reduce(mut inc_st, .IncSearchPrev)
+        assert inc_st.inc_search_match_idx == 0u64
+        bloodpad.state.reduce(mut inc_st, .SetIncSearchQuery { text: "zzz_missing" })
+        assert inc_st.inc_search_not_found && inc_st.inc_search_match_total == 0u64
+        bloodpad.state.reduce(mut inc_st, .CloseIncrementalSearch { restore_origin: true })
+        assert !inc_st.inc_search_open
+        assert inc_st.tabs[0].cursor == 0u64
+    }
+}

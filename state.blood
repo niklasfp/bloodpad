@@ -786,6 +786,235 @@ pub fn refresh_active_highlights(mut s: bloodpad.model.EditorState) {
     if s.split_open {
         refresh_split_highlights(mut s)
     }
+    if s.outline_open {
+        refresh_outline_if_open(mut s)
+    }
+    if s.workspace.open {
+        rebuild_workspace_rows(mut s)
+    }
+}
+
+/// Rebuilds the flattened visible rows for the Folder as Workspace sidebar.
+pub fn rebuild_workspace_rows(mut s: bloodpad.model.EditorState) {
+    let active_path = if s.active_tab < s.tabs.len() { s.tabs[s.active_tab].path.clone() } else { "" }
+    s.workspace_visible_rows = bloodpad.folder_tree.flatten_visible_rows(s.workspace, active_path)
+    if s.workspace_visible_rows.is_empty() {
+        s.workspace.selected_idx = 0u64
+    } else if s.workspace.selected_idx >= s.workspace_visible_rows.len() {
+        s.workspace.selected_idx = s.workspace_visible_rows.len() - 1u64
+    }
+}
+
+/// Refreshes the Symbol Outline for the currently active tab when the sidebar is open.
+pub fn refresh_outline_if_open(mut s: bloodpad.model.EditorState) {
+    if !s.outline_open || s.active_tab >= s.tabs.len() || s.grammars.is_empty() { return }
+    let idx = s.active_tab
+    let g_idx = if s.tabs[idx].grammar_idx < s.grammars.len() { s.tabs[idx].grammar_idx } else { 0u64 }
+    let res = bloodpad.outline.extract_outline(
+        mut s.tabs[idx].buf,
+        s.grammars[g_idx],
+        bloodpad.outline.DEFAULT_OUTLINE_MAX_LINES,
+    )
+    s.outline_symbols = move res.symbols
+    s.outline_truncated = res.truncated
+    let filtered = bloodpad.outline.filter_and_sort_outline(
+        s.outline_symbols.view_of(),
+        s.outline_filter,
+        s.outline_sort_alpha,
+    )
+    if filtered.is_empty() {
+        s.outline_selected = 0u64
+    } else if s.outline_selected >= filtered.len() {
+        s.outline_selected = filtered.len() - 1u64
+    }
+}
+
+/// Records an editing/navigation `Msg` into `s.macro_steps` while Lua macro recording is active.
+priv fn maybe_record_macro_step(mut s: bloodpad.model.EditorState, msg: bloodpad.model.Msg) {
+    if !s.macro_recording { return }
+    match msg {
+        .InsertText { text } => {
+            if !text.is_empty() {
+                s.macro_steps.push(.Insert { text: text.clone() })
+            }
+        }
+        .InsertNewline => s.macro_steps.push(.Newline)
+        .Backspace => s.macro_steps.push(.Backspace)
+        .DeleteForward => s.macro_steps.push(.Delete)
+        .InsertTab => s.macro_steps.push(.Indent)
+        .OutdentLine => s.macro_steps.push(.Outdent)
+        .MoveLeft { extend } => s.macro_steps.push(.Move { dir: "left", extend })
+        .MoveRight { extend } => s.macro_steps.push(.Move { dir: "right", extend })
+        .MoveUp { extend } => s.macro_steps.push(.Move { dir: "up", extend })
+        .MoveDown { extend } => s.macro_steps.push(.Move { dir: "down", extend })
+        .MoveLineHome { extend } => s.macro_steps.push(.Move { dir: "home", extend })
+        .MoveLineEnd { extend } => s.macro_steps.push(.Move { dir: "end", extend })
+        .MoveWordLeft { extend } => s.macro_steps.push(.Move { dir: "word_left", extend })
+        .MoveWordRight { extend } => s.macro_steps.push(.Move { dir: "word_right", extend })
+        .MoveDocStart { extend } => s.macro_steps.push(.Move { dir: "doc_start", extend })
+        .MoveDocEnd { extend } => s.macro_steps.push(.Move { dir: "doc_end", extend })
+        .SelectLine => s.macro_steps.push(.SelectLine)
+        .SelectAll => s.macro_steps.push(.SelectAll)
+        .DuplicateLine => s.macro_steps.push(.DuplicateLine)
+        .DeleteLine => s.macro_steps.push(.DeleteLine)
+        .MoveLineUp => s.macro_steps.push(.MoveLineUp)
+        .MoveLineDown => s.macro_steps.push(.MoveLineDown)
+        .ToggleLineComment => s.macro_steps.push(.ToggleComment)
+        .TransformCase { op } => {
+            match op {
+                .Upper => s.macro_steps.push(.Uppercase)
+                .Lower => s.macro_steps.push(.Lowercase)
+                .Title => s.macro_steps.push(.TitleCase)
+                .Invert => s.macro_steps.push(.InvertCase)
+            }
+        }
+        .ToggleBookmarkAtCursor => s.macro_steps.push(.ToggleBookmark)
+        .FindNext => {
+            if !s.find_query.is_empty() {
+                s.macro_steps.push(.FindNext { query: s.find_query.clone() })
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Builds a `LuaEditorSnapshot` from the active tab for sandboxed `pkg/lua` macro execution.
+priv fn snapshot_tab_for_lua(s: bloodpad.model.EditorState) -> Option<bloodpad.macro_lua.LuaEditorSnapshot> {
+    if s.active_tab >= s.tabs.len() { return .None }
+    let idx = s.active_tab
+    if s.tabs[idx].buf.is_paged() { return .None }
+    let raw = s.tabs[idx].buf.read_range_cached(0u64, s.tabs[idx].buf.total_bytes)
+    let text = bloodpad.buffer.bytes_to_utf8_lossy(raw.view_of())
+    let g_idx = if s.tabs[idx].grammar_idx < s.grammars.len() { s.tabs[idx].grammar_idx } else { 0u64 }
+    let lang_name = if g_idx < s.grammars.len() { s.grammars[g_idx].name.clone() } else { "Plain Text" }
+    let g_scope = if g_idx < s.grammars.len() { s.grammars[g_idx].scope_name.clone() } else { "text.plain" }
+    let cmt = comment_prefix_for_scope(g_scope)
+    .Some(bloodpad.macro_lua.LuaEditorSnapshot {
+        text: move text
+        caret: s.tabs[idx].cursor
+        anchor: s.tabs[idx].anchor
+        bookmarks: s.tabs[idx].bookmarks.clone()
+        path: s.tabs[idx].path.clone()
+        language: move lang_name
+        comment_prefix: move cmt
+        tab_size: s.settings.tab_size
+        insert_spaces: s.settings.insert_spaces
+        read_only: s.tabs[idx].read_only
+    })
+}
+
+/// Applies the result of a sandboxed Lua macro run back to the active tab in a single undoable step.
+priv fn apply_lua_exec_result(
+    mut s: bloodpad.model.EditorState,
+    res: bloodpad.macro_lua.LuaExecResult,
+    label: str,
+) {
+    if !res.ok {
+        s.status_toast = "Lua error: ${res.error}"
+        return
+    }
+    if s.active_tab >= s.tabs.len() { return }
+    let idx = s.active_tab
+    if res.mutated {
+        if s.tabs[idx].read_only {
+            s.status_toast = "Tab is Read-Only — macro edit blocked"
+            return
+        }
+        let old_len = s.tabs[idx].buf.total_bytes
+        let cursor_before = s.tabs[idx].cursor
+        let new_len = res.text.len()
+        let clamped_after = if res.caret <= new_len { res.caret } else { new_len }
+        s.tabs[idx].buf.replace_range(0u64, old_len, res.text, cursor_before, clamped_after)
+        s.tabs[idx].hl_valid = false
+        s.tabs[idx].extra_carets.clear()
+        s.session_dirty = true
+    }
+    let max_off = s.tabs[idx].buf.total_bytes
+    s.tabs[idx].cursor = if res.caret <= max_off { res.caret } else { max_off }
+    s.tabs[idx].anchor = if res.anchor <= max_off { res.anchor } else { max_off }
+    s.tabs[idx].bookmarks = res.bookmarks.clone()
+    let (cln, ccol) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
+    s.tabs[idx].preferred_col = ccol
+    if bloodpad.folding.unfold_containing(mut s.tabs[idx].folded_starts, s.tabs[idx].fold_ranges.view_of(), cln) {
+        s.tabs[idx].fold_hidden = bloodpad.folding.build_hidden_spans(s.tabs[idx].fold_ranges.view_of(), s.tabs[idx].folded_starts.view_of())
+    }
+    ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+    refresh_active_highlights(mut s)
+    if !s.find_query.is_empty() { recompute_search(mut s) }
+    if !res.toasts.is_empty() {
+        s.status_toast = res.toasts[res.toasts.len() - 1u64].clone()
+    } else if !res.prints.is_empty() {
+        s.status_toast = "Lua: ${res.prints[res.prints.len() - 1u64]}"
+    } else if res.iterations > 1u64 {
+        s.status_toast = "${label} ran ${res.iterations} time(s)"
+    } else {
+        s.status_toast = "${label} completed"
+    }
+}
+
+/// Runs live Incremental Search from `s.inc_search_origin_cursor` and highlights/jumps to the hit.
+priv fn run_inc_search(mut s: bloodpad.model.EditorState, jump_mode: i64) {
+    if s.active_tab >= s.tabs.len() { return }
+    let idx = s.active_tab
+    if s.inc_search_query.is_empty() {
+        s.tabs[idx].find_hits.clear()
+        s.inc_search_match_idx = 0u64
+        s.inc_search_match_total = 0u64
+        s.inc_search_not_found = false
+        s.tabs[idx].cursor = if s.inc_search_origin_cursor <= s.tabs[idx].buf.total_bytes { s.inc_search_origin_cursor } else { s.tabs[idx].buf.total_bytes }
+        s.tabs[idx].anchor = if s.inc_search_origin_anchor <= s.tabs[idx].buf.total_bytes { s.inc_search_origin_anchor } else { s.tabs[idx].buf.total_bytes }
+        s.tabs[idx].scroll_line = s.inc_search_origin_scroll
+        refresh_active_highlights(mut s)
+        return
+    }
+    let opts = bloodpad.buffer.SearchOptions {
+        case_sensitive: s.inc_search_case
+        whole_word: false
+        use_regex: false
+        use_extended: false
+    }
+    let res = bloodpad.buffer.search_buffer_cached(s.tabs[idx].buf, s.inc_search_query, opts, s.settings.max_search_hits)
+    let total = res.hits.len()
+    s.inc_search_match_total = total
+    if total == 0u64 {
+        s.inc_search_match_idx = 0u64
+        s.inc_search_not_found = true
+        s.tabs[idx].find_hits.clear()
+        refresh_active_highlights(mut s)
+        return
+    }
+    s.inc_search_not_found = false
+    let chosen: u64 = 0u64
+    if jump_mode == 0 {
+        // Jump from saved origin cursor (live typing)
+        chosen = for i in 0u64..total {
+            if res.hits[i].start >= s.inc_search_origin_cursor { break i }
+        } else {
+            0u64
+        }
+    } else if jump_mode > 0 {
+        chosen = (s.inc_search_match_idx + 1u64) % total
+    } else {
+        chosen = (s.inc_search_match_idx + total - 1u64) % total
+    }
+    s.inc_search_match_idx = chosen
+    let hit = res.hits[chosen]
+    if s.inc_search_highlight_all {
+        s.tabs[idx].find_hits = move res.hits
+        s.tabs[idx].find_active_idx = chosen
+    } else {
+        s.tabs[idx].find_hits = [hit]
+        s.tabs[idx].find_active_idx = 0u64
+    }
+    s.tabs[idx].anchor = hit.start
+    s.tabs[idx].cursor = hit.end
+    let (hln, hcol) = s.tabs[idx].buf.offset_to_line_col(hit.end)
+    s.tabs[idx].preferred_col = hcol
+    if bloodpad.folding.unfold_containing(mut s.tabs[idx].folded_starts, s.tabs[idx].fold_ranges.view_of(), hln) {
+        s.tabs[idx].fold_hidden = bloodpad.folding.build_hidden_spans(s.tabs[idx].fold_ranges.view_of(), s.tabs[idx].folded_starts.view_of())
+    }
+    ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+    refresh_active_highlights(mut s)
 }
 
 /// Tokenizes visible lines for the right-hand Split View pane so both panes render 60 FPS syntax independently.
@@ -1050,6 +1279,9 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
     if is_edit_msg && s.active_tab < s.tabs.len() && s.tabs[s.active_tab].read_only {
         s.status_toast = "Tab is Read-Only — unlock to edit"
         return
+    }
+    if s.macro_recording {
+        maybe_record_macro_step(mut s, msg)
     }
 
     match move msg {
@@ -2680,6 +2912,7 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
 
         // ---- Find & Replace ----
         .OpenFind { with_replace } => {
+            s.inc_search_open = false
             s.find_open = true
             s.replace_open = with_replace
             s.find_scope = .ActiveTab
@@ -3310,6 +3543,12 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
                 }
                 .RenameFile => {
                     reduce(mut s, .SubmitRenameFile)
+                }
+                .RunMacroMultiple => {
+                    reduce(mut s, .SubmitRunMacroMultiple)
+                }
+                .SaveMacro => {
+                    reduce(mut s, .SubmitSaveMacro)
                 }
                 .LanguagePicker | .ScopeInspector | .About | .EncodingPicker | .DocumentSummary | .None => {
                     s.modal = .None
@@ -3986,6 +4225,328 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             if w > 100.0 { s.viewport_w = w }
             if h > 100.0 { s.viewport_h = h }
         }
+
+        // ---- Tier 3.1: Scriptable Lua Macros (`pkg/lua`) ----
+        .ToggleMacroRecording => {
+            if s.macro_recording {
+                s.macro_recording = false
+                let n = s.macro_steps.len()
+                if n > 0u64 {
+                    s.macro_last_lua = bloodpad.macro_lua.emit_lua_script(s.macro_steps.view_of())
+                    s.status_toast = "Macro recorded ($n step(s)) — Shift+Cmd+P to play"
+                } else {
+                    s.status_toast = "Macro recording stopped (0 steps)"
+                }
+            } else {
+                s.macro_steps.clear()
+                s.macro_recording = true
+                s.status_toast = "Recording Lua macro… (Shift+Cmd+R to stop)"
+            }
+        }
+        .PlayLastMacro => {
+            if s.macro_recording {
+                s.status_toast = "Stop macro recording before playback"
+                return
+            }
+            if s.macro_last_lua.is_empty() {
+                s.status_toast = "No recorded macro yet — press Shift+Cmd+R to record"
+                return
+            }
+            let .Some(snap) = snapshot_tab_for_lua(s) else {
+                s.status_toast = "Lua macros are disabled on >4 MiB paged files"
+                return
+            }
+            let res = bloodpad.macro_lua.run_lua_macro(s.macro_last_lua, snap, 1u64, false)
+            apply_lua_exec_result(mut s, res, "Macro")
+        }
+        .OpenRunMacroModal => {
+            if s.macro_last_lua.is_empty() {
+                s.status_toast = "Record a macro first (Shift+Cmd+R)"
+                return
+            }
+            s.modal = .RunMacroMultiple
+        }
+        .SetMacroRepeatInput { text } => {
+            s.macro_repeat_input = move text
+        }
+        .ToggleMacroUntilEof => {
+            s.macro_until_eof = !s.macro_until_eof
+        }
+        .SubmitRunMacroMultiple => {
+            s.modal = .None
+            if s.macro_last_lua.is_empty() {
+                s.status_toast = "No recorded macro available"
+                return
+            }
+            let count: u64 = if s.macro_until_eof {
+                1u64
+            } else {
+                let parsed = try { std.num.parse_u64(s.macro_repeat_input.trim())? } catch {
+                    std.Malformed { .. } => 1u64
+                    std.Overflow { .. } => 1000u64
+                }
+                if parsed < 1u64 { 1u64 } else if parsed > 2000u64 { 2000u64 } else { parsed }
+            }
+            let .Some(snap) = snapshot_tab_for_lua(s) else {
+                s.status_toast = "Lua macros are disabled on >4 MiB paged files"
+                return
+            }
+            let res = bloodpad.macro_lua.run_lua_macro(s.macro_last_lua, snap, count, s.macro_until_eof)
+            apply_lua_exec_result(mut s, res, "Macro")
+        }
+        .OpenSaveMacroModal => {
+            if s.macro_last_lua.is_empty() {
+                s.status_toast = "Record a macro first before saving"
+                return
+            }
+            if s.macro_save_name.is_empty() {
+                s.macro_save_name = "my_macro"
+            }
+            s.modal = .SaveMacro
+        }
+        .SetMacroSaveName { text } => {
+            s.macro_save_name = move text
+        }
+        .SubmitSaveMacro => {
+            let name = bloodpad.macro_lua.sanitize_macro_name(s.macro_save_name)
+            s.modal = .None
+            if s.macro_last_lua.is_empty() {
+                s.status_toast = "No recorded macro to save"
+                return
+            }
+            s.pending_io = .SaveNamedMacro { name: move name, script: s.macro_last_lua.clone() }
+        }
+        .OpenLastMacroInTab => {
+            let script = if !s.macro_last_lua.is_empty() {
+                s.macro_last_lua.clone()
+            } else {
+                "-- BloodPad Lua Macro Script\n-- Available API: editor.insert(s), editor.get_line(n), editor.get_selection(),\n-- editor.replace_selection(s), editor.select_line(), editor.uppercase(), editor.move(\"down\", false)\neditor.toast(\"Hello from BloodPad Lua!\")\n"
+            }
+            let id = s.next_tab_id
+            s.next_tab_id += 1u64
+            let g_idx = bloodpad.textmate.detect_grammar_index(s.grammars.view_of(), "macro.lua")
+            let tab = make_tab(id, "macro_$id.lua", "", bloodpad.buffer.TextBuffer.from_str(script), g_idx)
+            s.tabs.push(move tab)
+            s.active_tab = s.tabs.len() - 1u64
+            s.session_dirty = true
+            refresh_active_highlights(mut s)
+            s.status_toast = "Opened Lua macro script in new tab"
+        }
+        .RunCurrentBufferAsLua => {
+            if s.active_tab >= s.tabs.len() { return }
+            let .Some(snap) = snapshot_tab_for_lua(s) else {
+                s.status_toast = "Cannot run Lua script on >4 MiB paged file"
+                return
+            }
+            let script = snap.text.clone()
+            let res = bloodpad.macro_lua.run_lua_macro(script, snap, 1u64, false)
+            apply_lua_exec_result(mut s, res, "Lua script")
+        }
+        .RequestRunSavedMacro { name, path } => {
+            s.pending_io = .LoadAndRunSavedMacro { name: move name, path: move path }
+        }
+        .RunLoadedLuaMacro { name, script } => {
+            let .Some(snap) = snapshot_tab_for_lua(s) else {
+                s.status_toast = "Lua macros are disabled on >4 MiB paged files"
+                return
+            }
+            let res = bloodpad.macro_lua.run_lua_macro(script, snap, 1u64, false)
+            apply_lua_exec_result(mut s, res, "Macro '$name'")
+        }
+        .ApplySavedMacros { macros } => {
+            s.macro_saved = move macros
+        }
+
+        // ---- Tier 3.2: Function List / Symbol Outline Sidebar ----
+        .ToggleOutlineSidebar => {
+            s.outline_open = !s.outline_open
+            if s.outline_open {
+                refresh_outline_if_open(mut s)
+                s.status_toast = "Symbol Outline (${s.outline_symbols.len()} symbol(s))"
+            } else {
+                s.status_toast = "Symbol Outline hidden"
+            }
+        }
+        .SetOutlineFilter { text } => {
+            s.outline_filter = move text
+            s.outline_selected = 0u64
+        }
+        .ToggleOutlineSort => {
+            s.outline_sort_alpha = !s.outline_sort_alpha
+            s.outline_selected = 0u64
+            s.status_toast = if s.outline_sort_alpha { "Outline sorted A–Z" } else { "Outline sorted by file order" }
+        }
+        .OutlineMoveSelection { delta } => {
+            let filtered = bloodpad.outline.filter_and_sort_outline(
+                s.outline_symbols.view_of(),
+                s.outline_filter,
+                s.outline_sort_alpha,
+            )
+            let n = filtered.len()
+            if n == 0u64 {
+                s.outline_selected = 0u64
+            } else if delta < 0 {
+                let step = (0 - delta).to_u64() % n
+                s.outline_selected = (s.outline_selected + n - step) % n
+            } else if delta > 0 {
+                let step = delta.to_u64() % n
+                s.outline_selected = (s.outline_selected + step) % n
+            }
+        }
+        .OutlineActivateSelected => {
+            let filtered = bloodpad.outline.filter_and_sort_outline(
+                s.outline_symbols.view_of(),
+                s.outline_filter,
+                s.outline_sort_alpha,
+            )
+            if s.outline_selected < filtered.len() {
+                let sym = filtered[s.outline_selected]
+                reduce(mut s, .OutlineJumpTo { line: sym.line, col: sym.col })
+            }
+        }
+        .OutlineJumpTo { line, col } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let max_ln = if s.tabs[idx].buf.total_lines > 0u64 { s.tabs[idx].buf.total_lines - 1u64 } else { 0u64 }
+            let clamped_ln = if line <= max_ln { line } else { max_ln }
+            if bloodpad.folding.unfold_containing(mut s.tabs[idx].folded_starts, s.tabs[idx].fold_ranges.view_of(), clamped_ln) {
+                s.tabs[idx].fold_hidden = bloodpad.folding.build_hidden_spans(s.tabs[idx].fold_ranges.view_of(), s.tabs[idx].folded_starts.view_of())
+            }
+            let off = s.tabs[idx].buf.line_col_to_offset(clamped_ln, col)
+            s.tabs[idx].cursor = off
+            s.tabs[idx].anchor = off
+            s.tabs[idx].preferred_col = col
+            ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+            refresh_active_highlights(mut s)
+            s.status_toast = "Jumped to Ln ${clamped_ln + 1u64}, Col ${col + 1u64}"
+        }
+
+        // ---- Tier 3.3: Folder as Workspace Sidebar ----
+        .ToggleWorkspaceSidebar => {
+            if s.workspace.root_path.is_empty() {
+                s.pending_io = .PickWorkspaceFolder
+            } else {
+                s.workspace.open = !s.workspace.open
+                if s.workspace.open {
+                    rebuild_workspace_rows(mut s)
+                }
+                s.session_dirty = true
+            }
+        }
+        .RequestOpenWorkspaceFolder => {
+            s.pending_io = .PickWorkspaceFolder
+        }
+        .ApplyWorkspaceState { ws } => {
+            s.workspace = move ws
+            rebuild_workspace_rows(mut s)
+            s.session_dirty = true
+            if !s.workspace.root_name.is_empty() {
+                s.status_toast = "Workspace: ${s.workspace.root_name}"
+            }
+        }
+        .WorkspaceClickRow { idx } => {
+            if idx >= s.workspace_visible_rows.len() { return }
+            s.workspace.selected_idx = idx
+            let row = s.workspace_visible_rows[idx]
+            if row.is_dir {
+                s.pending_io = .ToggleWorkspaceDir { path: row.path.clone() }
+            } else {
+                // Switch if already open in a tab, else load from disk.
+                let existing: Option<u64> = for ti in 0u64..s.tabs.len() {
+                    if s.tabs[ti].path == row.path { break .Some(ti) }
+                } else {
+                    .None
+                }
+                if existing is .Some(ti) {
+                    reduce(mut s, .SelectTab { idx: ti })
+                } else {
+                    s.pending_io = .OpenSpecificPath { path: row.path.clone() }
+                }
+            }
+        }
+        .SetWorkspaceFilter { text } => {
+            s.workspace.filter = move text
+            rebuild_workspace_rows(mut s)
+        }
+        .ToggleWorkspaceHidden => {
+            s.workspace.show_hidden = !s.workspace.show_hidden
+            s.pending_io = .RefreshWorkspace
+        }
+        .WorkspaceCollapseAll => {
+            bloodpad.folder_tree.collapse_all(mut s.workspace)
+            rebuild_workspace_rows(mut s)
+            s.status_toast = "Collapsed workspace folders"
+        }
+        .RequestRefreshWorkspace => {
+            if !s.workspace.root_path.is_empty() {
+                s.pending_io = .RefreshWorkspace
+            }
+        }
+        .WorkspaceSearchInFolder => {
+            if s.workspace.root_path.is_empty() {
+                s.status_toast = "Open a workspace folder first"
+                return
+            }
+            s.search_dir = s.workspace.root_path.clone()
+            s.inc_search_open = false
+            s.find_open = true
+            s.replace_open = false
+            s.find_scope = .InFiles
+            s.status_toast = "Find in Files: ${s.workspace.root_name}"
+        }
+        .CloseWorkspace => {
+            s.workspace = bloodpad.folder_tree.WorkspaceState.empty()
+            s.workspace_visible_rows.clear()
+            s.session_dirty = true
+            s.status_toast = "Closed workspace folder"
+        }
+
+        // ---- Tier 3.4: Incremental Search Bar ----
+        .OpenIncrementalSearch => {
+            s.find_open = false
+            s.replace_open = false
+            s.inc_search_open = true
+            if s.active_tab < s.tabs.len() {
+                s.inc_search_origin_cursor = s.tabs[s.active_tab].cursor
+                s.inc_search_origin_anchor = s.tabs[s.active_tab].anchor
+                s.inc_search_origin_scroll = s.tabs[s.active_tab].scroll_line
+            }
+            if !s.inc_search_query.is_empty() {
+                run_inc_search(mut s, 0)
+            }
+        }
+        .CloseIncrementalSearch { restore_origin } => {
+            s.inc_search_open = false
+            if restore_origin && s.active_tab < s.tabs.len() {
+                let idx = s.active_tab
+                let max_off = s.tabs[idx].buf.total_bytes
+                s.tabs[idx].cursor = if s.inc_search_origin_cursor <= max_off { s.inc_search_origin_cursor } else { max_off }
+                s.tabs[idx].anchor = if s.inc_search_origin_anchor <= max_off { s.inc_search_origin_anchor } else { max_off }
+                s.tabs[idx].scroll_line = s.inc_search_origin_scroll
+            }
+            if s.active_tab < s.tabs.len() {
+                s.tabs[s.active_tab].find_hits.clear()
+                refresh_active_highlights(mut s)
+            }
+        }
+        .SetIncSearchQuery { text } => {
+            s.inc_search_query = move text
+            run_inc_search(mut s, 0)
+        }
+        .ToggleIncSearchCase => {
+            s.inc_search_case = !s.inc_search_case
+            run_inc_search(mut s, 0)
+        }
+        .ToggleIncSearchHighlightAll => {
+            s.inc_search_highlight_all = !s.inc_search_highlight_all
+            run_inc_search(mut s, 0)
+        }
+        .IncSearchNext => {
+            run_inc_search(mut s, 1)
+        }
+        .IncSearchPrev => {
+            run_inc_search(mut s, -1)
+        }
     }
 }
 
@@ -4123,6 +4684,7 @@ pub fn filter_palette_commands(
     // Core File commands
     push_pal(mut all, "File", "New File", "${mk}N", false, .NewTab)
     push_pal(mut all, "File", "Open File…", "${mk}O", false, .RequestOpenFile)
+    push_pal(mut all, "File", "Open Folder as Workspace…", "", false, .RequestOpenWorkspaceFolder)
     push_pal(mut all, "File", "Save", "${mk}S", false, .RequestSave)
     push_pal(mut all, "File", "Save As…", "${sh_k}${mk}S", false, .RequestSaveAs)
     push_pal(mut all, "File", "Reload File from Disk", "", false, .RequestReload)
@@ -4149,6 +4711,7 @@ pub fn filter_palette_commands(
     push_pal(mut all, "Search", "Find and Replace…", if std.os.macos() { "${opt_k}${mk}F" } else { "${mk}H" }, s.find_open && s.replace_open, .OpenFind { with_replace: true })
     push_pal(mut all, "Search", "Find in All Open Tabs…", "${sh_k}${mk}F", s.find_open && (s.find_scope is .OpenTabs), .OpenFindInTabs)
     push_pal(mut all, "Search", "Find in Files…", "", s.find_open && (s.find_scope is .InFiles), .OpenFindInFiles)
+    push_pal(mut all, "Search", "Incremental Search Bar", if std.os.macos() { "⌃⌥I" } else { "Ctrl+Alt+I" }, s.inc_search_open, .OpenIncrementalSearch)
     push_pal(mut all, "Search", "Bookmark All Matching Lines", "", false, .BookmarkAllMatches)
     push_pal(mut all, "Search", "Toggle Extended Search Mode (\\n \\r \\t \\xNN)", "", s.find_opts.use_extended, .ToggleFindExtended)
     push_pal(mut all, "Search", "Toggle Search Results Drawer", "", s.search_drawer_open, .ToggleSearchDrawer)
@@ -4204,6 +4767,25 @@ pub fn filter_palette_commands(
 
     // View & Editor toggles
     push_pal(mut all, "View", "Toggle Word Wrap", "${opt_k}Z", s.word_wrap, .ToggleWordWrap)
+    push_pal(mut all, "View", "Toggle Workspace Sidebar", "${mk}B", s.workspace.open, .ToggleWorkspaceSidebar)
+    push_pal(mut all, "View", "Toggle Symbol Outline Sidebar", "${sh_k}${mk}O", s.outline_open, .ToggleOutlineSidebar)
+    if !s.workspace.root_path.is_empty() {
+        push_pal(mut all, "View", "Workspace: Refresh Folder Tree", "", false, .RequestRefreshWorkspace)
+        push_pal(mut all, "View", "Workspace: Collapse All Folders", "", false, .WorkspaceCollapseAll)
+        push_pal(mut all, "View", "Workspace: Search in Workspace Folder", "", false, .WorkspaceSearchInFolder)
+        push_pal(mut all, "View", "Workspace: Close Folder", "", false, .CloseWorkspace)
+    }
+    push_pal(mut all, "Macro", if s.macro_recording { "Stop Recording Macro (Lua)" } else { "Start Recording Macro (Lua)" }, "${sh_k}${mk}R", s.macro_recording, .ToggleMacroRecording)
+    push_pal(mut all, "Macro", "Playback Last Macro", "${sh_k}${mk}P", false, .PlayLastMacro)
+    push_pal(mut all, "Macro", "Run Macro Multiple Times…", "", false, .OpenRunMacroModal)
+    push_pal(mut all, "Macro", "Save Last Macro as Lua…", "", false, .OpenSaveMacroModal)
+    push_pal(mut all, "Macro", "Open Last Macro in New Tab", "", false, .OpenLastMacroInTab)
+    push_pal(mut all, "Macro", "Run Current Buffer as Lua Script", "", false, .RunCurrentBufferAsLua)
+    for mi in 0u64..s.macro_saved.len() {
+        let mname = s.macro_saved[mi].name.clone()
+        let mpath = s.macro_saved[mi].path.clone()
+        push_pal(mut all, "Macro", "Run Saved Macro: $mname", "Lua", false, .RequestRunSavedMacro { name: move mname, path: move mpath })
+    }
     push_pal(mut all, "View", "Toggle Minimap", "", s.show_minimap, .ToggleMinimap)
     push_pal(mut all, "View", "Toggle Whitespace & EOL", "", s.show_whitespace, .ToggleWhitespace)
     push_pal(mut all, "View", "Toggle Line Numbers", "", s.settings.show_line_numbers, .ToggleShowLineNumbers)

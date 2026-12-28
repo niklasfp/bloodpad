@@ -249,6 +249,17 @@ priv fn map_macos_menu_cmd(cmd: u32, s: bloodpad.model.EditorState) -> Option<bl
         168u32 => .Some(.OpenRenameFile { idx: active_tab })
         169u32 => .Some(.RequestTrashTab { idx: active_tab })
         170u32 => .Some(.ToggleFindExtended)
+        171u32 => .Some(.RequestOpenWorkspaceFolder)
+        172u32 => .Some(.ToggleMacroRecording)
+        173u32 => .Some(.PlayLastMacro)
+        174u32 => .Some(.OpenRunMacroModal)
+        175u32 => .Some(.OpenSaveMacroModal)
+        176u32 => .Some(.OpenLastMacroInTab)
+        177u32 => .Some(.RunCurrentBufferAsLua)
+        178u32 => .Some(.OpenIncrementalSearch)
+        179u32 => .Some(.ToggleOutlineSidebar)
+        180u32 => .Some(.ToggleWorkspaceSidebar)
+        181u32 => .Some(.CloseWorkspace)
         c if c >= 200u32 && c <= 455u32 => .Some(.SelectGrammar { idx: (c - 200u32).to_u64() })
         c if c >= 500u32 && c <= 511u32 => {
             let ri = (c - 500u32).to_u64()
@@ -308,6 +319,10 @@ priv fn sync_macos_menu_checks(s: bloodpad.model.EditorState) needs { MacMenuSys
     let ro_chk = s.active_tab < s.tabs.len() && s.tabs[s.active_tab].read_only
     MacMenuSys.set_check(166u32, if ro_chk { 1u32 } else { 0u32 })
     MacMenuSys.set_check(170u32, if s.find_opts.use_extended { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(172u32, if s.macro_recording { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(178u32, if s.inc_search_open { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(179u32, if s.outline_open { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(180u32, if s.workspace.open { 1u32 } else { 0u32 })
     MacMenuSys.set_check(80u32, if s.word_wrap { 1u32 } else { 0u32 })
     MacMenuSys.set_check(81u32, if s.show_whitespace { 1u32 } else { 0u32 })
     MacMenuSys.set_check(82u32, if s.show_minimap { 1u32 } else { 0u32 })
@@ -900,6 +915,7 @@ priv fn draw_menu_overlay(
                     draw_menu_item(mut v, p, "mf_saveall", "Save All", "", false, .RequestSaveAll)
                     draw_menu_item(mut v, p, "mf_reload", "Reload from Disk", "", false, .RequestReload)
                     draw_menu_item(mut v, p, "mf_rename", "Rename File…", "", false, .OpenRenameFile { idx: s.active_tab })
+                    draw_menu_item(mut v, p, "mf_ws_open", "Open Folder as Workspace…", "", false, .RequestOpenWorkspaceFolder)
                     draw_menu_item(mut v, p, "mf_trash", "Move to Trash", "", false, .RequestTrashTab { idx: s.active_tab })
                     draw_menu_item(mut v, p, "mf_summary", "Document Summary…", "", false, .OpenDocumentSummary)
                     draw_menu_item(mut v, p, "mf_reveal", os_reveal_label(), "", false, .RequestRevealInFinder)
@@ -951,6 +967,13 @@ priv fn draw_menu_overlay(
                     let ro_menu = s.active_tab < s.tabs.len() && s.tabs[s.active_tab].read_only
                     draw_menu_item(mut v, p, "me_ro", "Read-Only Lock", "", ro_menu, .ToggleReadOnly)
                     draw_menu_item(mut v, p, "me_enc", "Encoding…", "", false, .OpenEncodingPicker)
+                    draw_menu_divider(mut v, p, "me_dmacro")
+                    draw_menu_item(mut v, p, "me_mrec", if s.macro_recording { "Stop Recording Macro (Lua)" } else { "Start Recording Macro (Lua)" }, "${smk}R", s.macro_recording, .ToggleMacroRecording)
+                    draw_menu_item(mut v, p, "me_mplay", "Playback Last Macro", "${smk}P", false, .PlayLastMacro)
+                    draw_menu_item(mut v, p, "me_mmul", "Run Macro Multiple Times…", "", false, .OpenRunMacroModal)
+                    draw_menu_item(mut v, p, "me_msave", "Save Last Macro as Lua…", "", false, .OpenSaveMacroModal)
+                    draw_menu_item(mut v, p, "me_mopen", "Open Last Macro in Tab", "", false, .OpenLastMacroInTab)
+                    draw_menu_item(mut v, p, "me_mrun", "Run Current Buffer as Lua", "", false, .RunCurrentBufferAsLua)
                 }
                 .Selection => {
                     draw_menu_item(mut v, p, "ms_all", "Select All", "${mk}A", false, .SelectAll)
@@ -988,6 +1011,7 @@ priv fn draw_menu_overlay(
                     draw_menu_item(mut v, p, "mr_repl", "Replace…", "${mk}H", s.find_open && s.replace_open, .OpenFind { with_replace: true })
                     draw_menu_item(mut v, p, "mr_tabs", "Find in All Open Tabs…", "${smk}F", s.find_open && (s.find_scope is .OpenTabs), .OpenFindInTabs)
                     draw_menu_item(mut v, p, "mr_files", "Find in Files…", "", s.find_open && (s.find_scope is .InFiles), .OpenFindInFiles)
+                    draw_menu_item(mut v, p, "mr_inc", "Incremental Search", if std.os.macos() { "⌃⌥I" } else { "Ctrl+Alt+I" }, s.inc_search_open, .OpenIncrementalSearch)
                     draw_menu_item(mut v, p, "mr_next", "Find Next", "", false, .FindNext)
                     draw_menu_item(mut v, p, "mr_prev", "Find Previous", "", false, .FindPrev)
                     draw_menu_item(mut v, p, "mr_mark", "Bookmark All Matching Lines", "", false, .BookmarkAllMatches)
@@ -1002,6 +1026,8 @@ priv fn draw_menu_overlay(
                 }
                 .View => {
                     draw_menu_item(mut v, p, "mv_pal", "Command Palette…", "${mk}K", false, .OpenCommandPalette)
+                    draw_menu_item(mut v, p, "mv_wsbar", "Workspace Sidebar", "${mk}B", s.workspace.open, .ToggleWorkspaceSidebar)
+                    draw_menu_item(mut v, p, "mv_outline", "Symbol Outline", "${smk}O", s.outline_open, .ToggleOutlineSidebar)
                     draw_menu_divider(mut v, p, "mv_d0")
                     draw_menu_item(mut v, p, "mv_wrap", "Word Wrap", "", s.word_wrap, .ToggleWordWrap)
                     draw_menu_item(mut v, p, "mv_ws", "Show Whitespace & EOL", "", s.show_whitespace, .ToggleWhitespace)
@@ -2009,6 +2035,10 @@ priv fn draw_editor_pane(
     }
 
     v.row("editor_body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        if s.workspace.open && !s.workspace.root_path.is_empty() {
+            draw_workspace_sidebar(mut v, p, s)
+            v.rect("ws_vrule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+        }
         v.col("code_col", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
             v.col("code_surface", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: surface_st }) { mut v =>
                 let visual_slot: u64 = 0u64
@@ -2341,7 +2371,10 @@ priv fn draw_editor_pane(
                                         else if ch == ',' { .Send(.OpenSettings) }
                                         else if ch == 'l' { .Send(.SelectLine) }
                                         else if ch == 'm' { .Send(.JumpToMatchingBracket) }
-                                        else if ch == 'o' { .Send(.RequestOpenFile) }
+                                        else if ch == 'b' { .Send(.ToggleWorkspaceSidebar) }
+                                        else if ch == 'o' { if sh { .Send(.ToggleOutlineSidebar) } else { .Send(.RequestOpenFile) } }
+                                        else if ch == 'r' && sh { .Send(.ToggleMacroRecording) }
+                                        else if ch == 'p' && sh { .Send(.PlayLastMacro) }
                                         else if ch == 's' { if sh { .Send(.RequestSaveAs) } else { .Send(.RequestSave) } }
                                         else if ch == 'w' { .Send(.CloseTab { idx: s.active_tab }) }
                                         else if ch == 'z' { if sh { .Send(.Redo) } else { .Send(.Undo) } }
@@ -2368,6 +2401,8 @@ priv fn draw_editor_pane(
                                         else if ch == '-' { .Send(.ZoomOut) }
                                         else if ch == '0' { .Send(.ZoomReset) }
                                         else { .Pass }
+                                    } else if ctrl && opt && ch == 'i' {
+                                        .Send(.OpenIncrementalSearch)
                                     } else if is_mac && ctrl && !opt && s.settings.macos_emacs_ctrl {
                                         // Native macOS Emacs-style Control line/character bindings (⌃A/E/K/B/F/P/N/H/D)
                                         if ch == 'a' { .Send(.MoveLineHome { extend: sh }) }
@@ -2492,6 +2527,281 @@ priv fn draw_editor_pane(
                 }
             }
         }
+        if s.outline_open {
+            v.rect("out_vrule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+            draw_outline_sidebar(mut v, p, s)
+        }
+    }
+}
+
+/// Left-side collapsible Folder as Workspace tree explorer.
+priv fn draw_workspace_sidebar(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    s: bloodpad.model.EditorState,
+) {
+    let side_st = v.style(ui.Style {
+        bg: .Some(p.toolbar_bg)
+        clip_children: true
+    })
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(p.titlebar_bg)
+        pad: ui.Insets.xy(10.0, 0.0)
+    })
+    let inp_st = v.style(ui.Style {
+        bg: .Some(p.input_bg)
+        border_w: 1.0
+        border: .Some(p.hairline)
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 3.0)
+        font: font_sans(11.5)
+        color: .Some(p.ink)
+    })
+    let inp_spec = ui.FieldSpec {
+        w: .Fill
+        h: .Fixed { pt: 24.0 }
+        font: .Some(font_sans(11.5))
+        style: inp_st
+    }
+    let dir_txt_st = v.style(ui.Style { font: font_semibold(11.5), color: .Some(p.ink), text_trim: .Cap })
+    let file_txt_st = v.style(ui.Style { font: font_sans(11.5), color: .Some(p.ink_soft), text_trim: .Cap })
+    let act_txt_st = v.style(ui.Style { font: font_semibold(11.5), color: .Some(p.accent), text_trim: .Cap })
+    let chev_st = v.style(ui.Style { font: font_mono(10.5), color: .Some(p.muted) })
+
+    v.col("workspace_sidebar", ui.Box { w: .Fixed { pt: 228.0 }, h: .Fill, gap: 0.0, style: side_st }) { mut v =>
+        v.row("ws_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, justify: .SpaceBetween, align: .Center, style: hdr_st }) { mut v =>
+            v.row("ws_hl", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                sf_icon(mut v, "ws_ico", "folder", 12.0, p.accent)
+                v.text("ws_title", ui.tokens.fit(s.workspace.root_name, 16, .Right), v.style(ui.Style { font: font_semibold(11.0), color: .Some(p.ink), text_trim: .Cap }))
+            }
+            v.row("ws_hr", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                draw_tb_btn(mut v, p, "ws_find", "magnifyingglass", "", false, .WorkspaceSearchInFolder)
+                draw_tb_btn(mut v, p, "ws_ref", "arrow.clockwise", "", false, .RequestRefreshWorkspace)
+                draw_tb_btn(mut v, p, "ws_col", "rectangle.compress.vertical", "", false, .WorkspaceCollapseAll)
+                draw_tb_btn(mut v, p, "ws_hid", "eye", "", s.workspace.show_hidden, .ToggleWorkspaceHidden)
+                draw_tb_btn(mut v, p, "ws_cls", "xmark", "", false, .ToggleWorkspaceSidebar)
+            }
+        }
+        v.rect("ws_hrule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+        v.row("ws_filt_wrap", ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0) }) }) { mut v =>
+            v.field("ws_filter", "Filter files…", s.workspace.filter, inp_spec) { move txt => .SetWorkspaceFilter { text: move txt } }
+            v.on_key(.Escape, ui.Mods {}, .SetWorkspaceFilter { text: "" })
+        }
+        v.scroll("ws_scroll", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            v.col("ws_rows", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                if s.workspace_visible_rows.is_empty() {
+                    v.text("ws_empty", "No matching files.", v.style(ui.Style { font: font_sans(11.5), color: .Some(p.muted), pad: ui.Insets.xy(12.0, 10.0) }))
+                } else {
+                    let cap = if s.workspace_visible_rows.len() > 300u64 { 300u64 } else { s.workspace_visible_rows.len() }
+                    for ri in 0u64..cap {
+                        let row = s.workspace_visible_rows[ri]
+                        let is_sel = ri == s.workspace.selected_idx
+                        let indent = 8.0 + (row.depth.to_f32() * 14.0)
+                        let r_st = v.style(ui.Style {
+                            bg: .Some(if row.is_active { p.accent_soft } else if is_sel { p.tab_hover_bg } else { ui.Color.clear() })
+                            hover_bg: .Some(p.tab_hover_bg)
+                            pad: ui.Insets { left: indent, top: 3.0, right: 8.0, bottom: 3.0 }
+                        })
+                        v.row("ws_r_$ri", ui.Box { w: .Fill, h: .Fixed { pt: 23.0 }, gap: 5.0, align: .Center, style: r_st }) { mut v =>
+                            v.on_click(.WorkspaceClickRow { idx: ri })
+                            if row.is_dir {
+                                v.text("ws_ch_$ri", if row.expanded { "▾" } else { "▸" }, chev_st)
+                                sf_icon(mut v, "ws_fi_$ri", if row.expanded { "folder.fill" } else { "folder" }, 11.5, p.accent.with_alpha(0.85))
+                                v.text("ws_nm_$ri", row.name, dir_txt_st)
+                            } else {
+                                v.rect("ws_bar_$ri", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: 12.0 }, style: v.style(ui.Style { bg: .Some(if row.is_active { p.accent } else { ui.Color.clear() }), radius: 1.0 }) })
+                                sf_icon(mut v, "ws_di_$ri", "doc.text", 11.0, if row.is_active { p.accent } else { p.muted })
+                                v.text("ws_nm_$ri", row.name, if row.is_active { act_txt_st } else { file_txt_st })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Right-side Function List / Symbol Outline sidebar extracted from active buffer scopes.
+priv fn draw_outline_sidebar(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    s: bloodpad.model.EditorState,
+) {
+    let filtered = bloodpad.outline.filter_and_sort_outline(
+        s.outline_symbols.view_of(),
+        s.outline_filter,
+        s.outline_sort_alpha,
+    )
+    let cur_line = if s.active_tab < s.tabs.len() {
+        let (ln, _) = s.tabs[s.active_tab].buf.offset_to_line_col(s.tabs[s.active_tab].cursor)
+        ln
+    } else {
+        0u64
+    }
+    let active_sym = bloodpad.outline.active_symbol_index(filtered.view_of(), cur_line)
+
+    let side_st = v.style(ui.Style {
+        bg: .Some(p.toolbar_bg)
+        clip_children: true
+    })
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(p.titlebar_bg)
+        pad: ui.Insets.xy(10.0, 0.0)
+    })
+    let inp_st = v.style(ui.Style {
+        bg: .Some(p.input_bg)
+        border_w: 1.0
+        border: .Some(p.hairline)
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 3.0)
+        font: font_sans(11.5)
+        color: .Some(p.ink)
+    })
+    let inp_spec = ui.FieldSpec {
+        w: .Fill
+        h: .Fixed { pt: 24.0 }
+        font: .Some(font_sans(11.5))
+        style: inp_st
+    }
+    let cnt_st = v.style(ui.Style {
+        bg: .Some(p.accent_soft)
+        corners: .Capsule
+        pad: ui.Insets.xy(6.0, 1.0)
+    })
+    let cnt_txt = v.style(ui.Style { font: font_mono(10.0), color: .Some(p.accent) })
+    let ln_st = v.style(ui.Style { font: font_mono(10.0), color: .Some(p.muted) })
+
+    v.col("outline_sidebar", ui.Box { w: .Fixed { pt: 236.0 }, h: .Fill, gap: 0.0, style: side_st }) { mut v =>
+        v.row("out_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, justify: .SpaceBetween, align: .Center, style: hdr_st }) { mut v =>
+            v.row("out_hl", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                sf_icon(mut v, "out_ico", "list.bullet.indent", 12.0, p.accent)
+                v.text("out_title", "OUTLINE", v.style(ui.Style { font: font_semibold(10.5), color: .Some(p.ink) }))
+                v.row("out_cnt_w", ui.Box { w: .Hug, h: .Hug, style: cnt_st }) { mut v =>
+                    v.text("out_cnt_t", "${filtered.len()}", cnt_txt)
+                }
+            }
+            v.row("out_hr", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                draw_text_pill(mut v, p, "out_sort", if s.outline_sort_alpha { "A–Z" } else { "File" }, s.outline_sort_alpha, .ToggleOutlineSort)
+                draw_tb_btn(mut v, p, "out_cls", "xmark", "", false, .ToggleOutlineSidebar)
+            }
+        }
+        v.rect("out_hrule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+        v.row("out_filt_wrap", ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0) }) }) { mut v =>
+            v.field("outline_filter", "Filter symbols…", s.outline_filter, inp_spec) { move txt => .SetOutlineFilter { text: move txt } }
+            v.on_key(.Up, ui.Mods {}, .OutlineMoveSelection { delta: -1 })
+            v.on_key(.Down, ui.Mods {}, .OutlineMoveSelection { delta: 1 })
+            v.on_key(.Enter, ui.Mods {}, .OutlineActivateSelected)
+            v.on_key(.Escape, ui.Mods {}, .ToggleOutlineSidebar)
+        }
+        if s.outline_truncated {
+            v.text("out_trunc", "Showing first ${s.outline_symbols.len()} symbols (large file)", v.style(ui.Style { font: font_sans(10.0), color: .Some(p.dirty_dot), pad: ui.Insets.xy(10.0, 2.0) }))
+        }
+        v.scroll("out_scroll", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            v.col("out_rows", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                if filtered.is_empty() {
+                    v.text("out_empty", "No symbols found.", v.style(ui.Style { font: font_sans(11.5), color: .Some(p.muted), pad: ui.Insets.xy(12.0, 10.0) }))
+                } else {
+                    let cap = if filtered.len() > 300u64 { 300u64 } else { filtered.len() }
+                    for si in 0u64..cap {
+                        let sym = filtered[si]
+                        let is_act = match active_sym {
+                            .Some(ai) => ai == si
+                            .None => false
+                        }
+                        let is_sel = si == s.outline_selected
+                        let indent = 8.0 + (sym.depth.to_f32() * 12.0)
+                        let r_st = v.style(ui.Style {
+                            bg: .Some(if is_act { p.accent_soft } else if is_sel { p.tab_hover_bg } else { ui.Color.clear() })
+                            hover_bg: .Some(p.tab_hover_bg)
+                            pad: ui.Insets { left: indent, top: 3.0, right: 8.0, bottom: 3.0 }
+                        })
+                        let badge_col = match sym.kind {
+                            .Function | .Method => p.syn_function
+                            .Struct | .Enum | .Trait | .Impl | .Class | .Interface => p.syn_type
+                            .Heading => p.syn_heading
+                            .Constant => p.syn_constant
+                            .Key => p.syn_property
+                        }
+                        let b_st = v.style(ui.Style {
+                            bg: .Some(badge_col.with_alpha(0.18))
+                            radius: 3.0
+                            pad: ui.Insets.xy(4.0, 0.5)
+                        })
+                        let b_txt = v.style(ui.Style { font: font_mono(9.5), color: .Some(badge_col) })
+                        let nm_st = v.style(ui.Style {
+                            font: if is_act { font_semibold(11.5) } else { font_sans(11.5) }
+                            color: .Some(if is_act { p.ink } else { p.ink_soft })
+                            text_trim: .Cap
+                        })
+                        v.row("out_r_$si", ui.Box { w: .Fill, h: .Fixed { pt: 23.0 }, justify: .SpaceBetween, align: .Center, gap: 6.0, style: r_st }) { mut v =>
+                            v.on_click(.OutlineJumpTo { line: sym.line, col: sym.col })
+                            v.row("out_rl_$si", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                                v.row("out_b_$si", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 15.0 }, justify: .Center, align: .Center, style: b_st }) { mut v =>
+                                    v.text("out_bt_$si", sym.kind.badge(), b_txt)
+                                }
+                                v.text("out_nm_$si", sym.name, nm_st)
+                            }
+                            v.text("out_ln_$si", ":${sym.line + 1u64}", ln_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Slim bottom Incremental Search Bar (`Ctrl+Alt+I` / `⌃⌥I`) docked above the status bar.
+priv fn draw_incremental_search_bar(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    s: bloodpad.model.EditorState,
+) {
+    if !s.inc_search_open { return }
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.toolbar_bg)
+        pad: ui.Insets.xy(10.0, 4.0)
+    })
+    let inp_border = if s.inc_search_not_found { p.syn_error.with_alpha(0.85) } else { p.accent.with_alpha(0.75) }
+    let inp_st = v.style(ui.Style {
+        bg: .Some(p.input_bg)
+        border_w: 1.0
+        border: .Some(inp_border)
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 3.0)
+        font: font_mono(12.0)
+        color: .Some(p.ink)
+    })
+    let inp_spec = ui.FieldSpec {
+        w: .Fixed { pt: 260.0 }
+        h: .Fixed { pt: 24.0 }
+        font: .Some(font_mono(12.0))
+        style: inp_st
+    }
+    let cnt_lbl = if s.inc_search_query.is_empty() {
+        "Type to jump…"
+    } else if s.inc_search_not_found {
+        "0 matches"
+    } else {
+        "${s.inc_search_match_idx + 1u64} / ${s.inc_search_match_total}"
+    }
+    let cnt_col = if s.inc_search_not_found { p.syn_error } else { p.muted }
+
+    v.rect("inc_top_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.border_strong) }) })
+    v.row("inc_search_bar", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, justify: .SpaceBetween, align: .Center, gap: 8.0, style: bar_st }) { mut v =>
+        v.row("inc_l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            sf_icon(mut v, "inc_ico", "magnifyingglass", 12.0, p.accent)
+            v.text("inc_lbl", "Incremental:", v.style(ui.Style { font: font_semibold(11.5), color: .Some(p.ink_soft) }))
+            v.field("inc_search_input", "Jump as you type…", s.inc_search_query, inp_spec) { move txt => .SetIncSearchQuery { text: move txt } }
+            v.on_key(.Enter, ui.Mods {}, .IncSearchNext)
+            v.on_key(.Enter, ui.Mods { shift: true }, .IncSearchPrev)
+            v.on_key(.Escape, ui.Mods {}, .CloseIncrementalSearch { restore_origin: false })
+            draw_tb_btn(mut v, p, "inc_prev", "chevron.up", "", false, .IncSearchPrev)
+            draw_tb_btn(mut v, p, "inc_next", "chevron.down", "", false, .IncSearchNext)
+            draw_text_pill(mut v, p, "inc_case", "Aa", s.inc_search_case, .ToggleIncSearchCase)
+            draw_text_pill(mut v, p, "inc_hl", "Highlight All", s.inc_search_highlight_all, .ToggleIncSearchHighlightAll)
+            v.text("inc_cnt", cnt_lbl, v.style(ui.Style { font: font_mono(11.0), color: .Some(cnt_col) }))
+        }
+        draw_tb_btn(mut v, p, "inc_close", "xmark", "", false, .CloseIncrementalSearch { restore_origin: false })
     }
 }
 
@@ -2712,6 +3022,20 @@ priv fn draw_status_bar(
             if tab.buf.is_paged() {
                 v.row("sb_paged", ui.Box { w: .Hug, h: .Hug, align: .Center, style: paged_st }) { mut v =>
                     v.text("sb_pg_t", "PAGED 64K · ${tab.buf.cached_pages()}pg", paged_txt_st)
+                }
+            }
+            if s.macro_recording {
+                let rec_col = ui.Color.srgb(235, 58, 74, 1.0)
+                let rec_st = v.style(ui.Style {
+                    bg: .Some(rec_col.with_alpha(0.20))
+                    border_w: 1.0
+                    border: .Some(rec_col.with_alpha(0.75))
+                    corners: .Capsule
+                    pad: ui.Insets.xy(7.0, 1.5)
+                })
+                v.row("sb_macro_rec", ui.Box { w: .Hug, h: .Hug, align: .Center, style: rec_st }) { mut v =>
+                    v.on_click(.ToggleMacroRecording)
+                    v.text("sb_mrec_t", "● REC (${s.macro_steps.len()})", v.style(ui.Style { font: font_semibold(10.0), color: .Some(rec_col) }))
                 }
             }
             for pi in 0u64..5u64 {
@@ -3968,6 +4292,94 @@ priv fn draw_modal(
                     }
                 }
             }
+            .RunMacroMultiple => {
+                let field_st = v.style(ui.Style {
+                    bg: .Some(p.input_bg)
+                    border_w: 1.0
+                    border: .Some(p.accent.with_alpha(0.75))
+                    radius: 6.0
+                    pad: ui.Insets.xy(10.0, 6.0)
+                    font: font_mono(13.0)
+                    color: .Some(p.ink)
+                })
+                let spec = ui.FieldSpec {
+                    w: .Fixed { pt: 140.0 }
+                    h: .Fixed { pt: 32.0 }
+                    font: .Some(font_mono(13.0))
+                    style: field_st
+                }
+                let code_box_st = v.style(ui.Style {
+                    bg: .Some(p.toolbar_bg.with_alpha(0.65))
+                    border_w: 1.0
+                    border: .Some(p.hairline)
+                    radius: 6.0
+                    pad: ui.Insets.xy(10.0, 8.0)
+                })
+                let preview_lines = s.macro_last_lua.lines()
+                v.col("macro_run_card", ui.Box { w: .Fixed { pt: 460.0 }, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+                    v.on_click(.Noop)
+                    v.text("mr_title", "Run Lua Macro Multiple Times", title_st)
+                    v.text("mr_sub", "Executes inside Blood's sandboxed pkg/lua VM (250k step & 4 MiB RAM cap) as a single Undo step.", sub_st)
+                    v.col("mr_prev", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: code_box_st }) { mut v =>
+                        let lim = if preview_lines.len() > 5u64 { 5u64 } else { preview_lines.len() }
+                        for li in 0u64..lim {
+                            v.text("mr_pl_$li", ui.tokens.fit(preview_lines[li], 56, .Right), mono_st)
+                        }
+                        if preview_lines.len() > 5u64 {
+                            v.text("mr_pmore", "… (${preview_lines.len() - 5u64} more line(s))", sub_st)
+                        }
+                    }
+                    v.row("mr_row_cnt", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                        v.text("mr_cnt_l", "Repeat count (1–2000):", v.style(ui.Style { font: font_semibold(12.0), color: .Some(p.ink) }))
+                        v.field("macro_repeat_input", "10", s.macro_repeat_input, spec) { move txt => .SetMacroRepeatInput { text: move txt } }
+                        v.on_key(.Enter, ui.Mods {}, .ConfirmModal)
+                        v.on_key(.Escape, ui.Mods {}, .CancelModal)
+                    }
+                    draw_setting_toggle_row(mut v, p, "mr_eof", "Run Until End of File", "Stops automatically at EOF or if caret stops advancing", s.macro_until_eof, .ToggleMacroUntilEof)
+                    v.row("mr_btns", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                        draw_tb_btn(mut v, p, "mr_edit", "doc.text", "Open in Tab", false, .OpenLastMacroInTab)
+                        v.row("mr_br", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                            draw_tb_btn(mut v, p, "mr_cancel", "xmark", "Cancel", false, .CancelModal)
+                            v.row("mr_ok", ui.Box { w: .Hug, h: .Hug, align: .Center, style: acc_btn_st }) { mut v =>
+                                v.on_click(.ConfirmModal)
+                                v.text("mr_ok_t", if s.macro_until_eof { "Run Until EOF" } else { "Run Macro" }, acc_btn_txt)
+                            }
+                        }
+                    }
+                }
+            }
+            .SaveMacro => {
+                let field_st = v.style(ui.Style {
+                    bg: .Some(p.input_bg)
+                    border_w: 1.0
+                    border: .Some(p.accent.with_alpha(0.75))
+                    radius: 6.0
+                    pad: ui.Insets.xy(10.0, 6.0)
+                    font: font_mono(13.0)
+                    color: .Some(p.ink)
+                })
+                let spec = ui.FieldSpec {
+                    w: .Fill
+                    h: .Fixed { pt: 34.0 }
+                    font: .Some(font_mono(13.0))
+                    style: field_st
+                }
+                v.col("macro_save_card", ui.Box { w: .Fixed { pt: 420.0 }, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+                    v.on_click(.Noop)
+                    v.text("ms_title", "Save Lua Macro", title_st)
+                    v.text("ms_sub", "Saved as an editable .lua script under ~/.config/bloodpad/macros/ and runnable from Cmd+K.", sub_st)
+                    v.field("macro_save_input", "Macro name (e.g. format_todos)", s.macro_save_name, spec) { move txt => .SetMacroSaveName { text: move txt } }
+                    v.on_key(.Enter, ui.Mods {}, .ConfirmModal)
+                    v.on_key(.Escape, ui.Mods {}, .CancelModal)
+                    v.row("ms_btns", ui.Box { w: .Fill, h: .Hug, justify: .End, gap: 8.0 }) { mut v =>
+                        draw_tb_btn(mut v, p, "ms_cancel", "xmark", "Cancel", false, .CancelModal)
+                        v.row("ms_ok", ui.Box { w: .Hug, h: .Hug, align: .Center, style: acc_btn_st }) { mut v =>
+                            v.on_click(.ConfirmModal)
+                            v.text("ms_ok_t", "Save .lua", acc_btn_txt)
+                        }
+                    }
+                }
+            }
             .About => {
                 let badge_st = v.style(ui.Style {
                     bg: .Some(p.accent_soft)
@@ -4173,6 +4585,11 @@ pub fn draw(s: bloodpad.model.EditorState, mut v: ui.View<bloodpad.model.Msg>) {
     v.key(.Char { ch: 'g' }, cmd_m, .OpenGoToLine)
     v.key(.Char { ch: 'k' }, cmd_m, .OpenCommandPalette)
     v.key(.Char { ch: '\\' }, cmd_m, .ToggleSplitView)
+    v.key(.Char { ch: 'b' }, cmd_m, .ToggleWorkspaceSidebar)
+    v.key(.Char { ch: 'o' }, cmd_sh, .ToggleOutlineSidebar)
+    v.key(.Char { ch: 'r' }, cmd_sh, .ToggleMacroRecording)
+    v.key(.Char { ch: 'p' }, cmd_sh, .PlayLastMacro)
+    v.key(.Char { ch: 'i' }, ui.Mods { ctrl: true, opt: true }, .OpenIncrementalSearch)
     if std.os.macos() {
         v.key(.Char { ch: 'i' }, cmd_opt, .ToggleDevTools)
         v.key(.Char { ch: '[' }, cmd_opt, .ToggleFoldAtCursor)
@@ -4202,6 +4619,8 @@ pub fn draw(s: bloodpad.model.EditorState, mut v: ui.View<bloodpad.model.Msg>) {
         .ClearExtraCarets
     } else if s.find_open {
         .CloseFind
+    } else if s.inc_search_open {
+        .CloseIncrementalSearch { restore_origin: false }
     } else if s.search_drawer_open {
         .CloseSearchDrawer
     } else {
@@ -4249,6 +4668,7 @@ pub fn draw(s: bloodpad.model.EditorState, mut v: ui.View<bloodpad.model.Msg>) {
             }
             draw_editor_pane(mut v, p, s)
             draw_search_results_drawer(mut v, p, s)
+            draw_incremental_search_bar(mut v, p, s)
             if s.settings.show_status_bar {
                 draw_status_bar(mut v, p, s)
             }
@@ -5090,6 +5510,71 @@ priv fn process_pending_io(mut s: bloodpad.model.EditorState, mut sh: ui.Window)
                 bloodpad.state.reduce(mut s, .SetToast { text: "Could not move $base to Trash" })
             }
         }
+        .PickWorkspaceFolder => {
+            let picked: Result<Option<Vec<str>>, str> = try {
+                Result.Ok(ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                    title: .Some("Open Folder as Workspace")
+                    can_choose_files: false
+                    can_choose_directories: true
+                })?)
+            } catch {
+                e => Result.Err("Folder picker unavailable: $e")
+            }
+            match move picked {
+                .Err(err) => bloodpad.state.reduce(mut s, .SetToast { text: err })
+                .Ok(.Some(paths)) => {
+                    if paths.len() > 0u64 {
+                        let ws = bloodpad.folder_tree.open_workspace(paths[0].clone(), s.workspace.show_hidden)
+                        bloodpad.state.reduce(mut s, .ApplyWorkspaceState { ws: move ws })
+                    }
+                }
+                .Ok(.None) => {}
+            }
+        }
+        .OpenWorkspaceRoot { path } => {
+            let ws = bloodpad.folder_tree.open_workspace(path, s.workspace.show_hidden)
+            bloodpad.state.reduce(mut s, .ApplyWorkspaceState { ws: move ws })
+        }
+        .ToggleWorkspaceDir { path } => {
+            let _ = bloodpad.folder_tree.toggle_dir(mut s.workspace, path)
+            bloodpad.state.rebuild_workspace_rows(mut s)
+        }
+        .RefreshWorkspace => {
+            bloodpad.folder_tree.refresh_workspace(mut s.workspace)
+            bloodpad.state.rebuild_workspace_rows(mut s)
+            bloodpad.state.reduce(mut s, .SetToast { text: "Refreshed workspace tree" })
+        }
+        .SaveNamedMacro { name, script } => {
+            let res: Result<str, str> = try {
+                Result.Ok(bloodpad.macro_lua.save_lua_macro(name, script)?)
+            } catch {
+                std.sys.IoError { .. } => Result.Err("Failed to save macro $name")
+            }
+            match move res {
+                .Ok(_) => {
+                    let list = bloodpad.macro_lua.list_saved_macros()
+                    bloodpad.state.reduce(mut s, .ApplySavedMacros { macros: move list })
+                    bloodpad.state.reduce(mut s, .SetToast { text: "Saved Lua macro '$name.lua'" })
+                }
+                .Err(err) => bloodpad.state.reduce(mut s, .SetToast { text: err })
+            }
+        }
+        .LoadAndRunSavedMacro { name, path } => {
+            let res: Result<str, str> = try {
+                Result.Ok(bloodpad.macro_lua.load_lua_macro(path)?)
+            } catch {
+                std.sys.IoError { .. } => Result.Err("Failed to read macro $name")
+                std.Malformed { .. } => Result.Err("Macro $name is not valid UTF-8")
+            }
+            match move res {
+                .Ok(script) => bloodpad.state.reduce(mut s, .RunLoadedLuaMacro { name, script: move script })
+                .Err(err) => bloodpad.state.reduce(mut s, .SetToast { text: err })
+            }
+        }
+        .RefreshSavedMacros => {
+            let list = bloodpad.macro_lua.list_saved_macros()
+            bloodpad.state.reduce(mut s, .ApplySavedMacros { macros: move list })
+        }
     }
 }
 
@@ -5138,6 +5623,8 @@ priv fn apply_live_msg(
     let prev_theme = state.theme
     let prev_modal = state.modal
     let prev_find_open = state.find_open
+    let prev_inc_open = state.inc_search_open
+    let prev_out_open = state.outline_open
     let prev_cat = state.settings_cat
     let prev_font = state.font_family.clone()
     let prev_fw = state.settings.font_weight
@@ -5262,6 +5749,16 @@ priv fn apply_live_msg(
                 sink.focus(rn_id)
                 pending_focus = .Some(rn_id)
             }
+            .RunMacroMultiple => {
+                let mr_id = modal_id.child("macro_run_card").child("mr_row_cnt").child("macro_repeat_input")
+                sink.focus(mr_id)
+                pending_focus = .Some(mr_id)
+            }
+            .SaveMacro => {
+                let ms_id = modal_id.child("macro_save_card").child("macro_save_input")
+                sink.focus(ms_id)
+                pending_focus = .Some(ms_id)
+            }
             .Settings | .LanguagePicker | .ScopeInspector | .About | .EncodingPicker | .DocumentSummary => {
                 sink.focus(modal_id)
                 pending_focus = .Some(modal_id)
@@ -5276,6 +5773,15 @@ priv fn apply_live_msg(
         let target = if state.find_open { find_input_id } else { code_id }
         sink.focus(target)
         pending_focus = .Some(target)
+    } else if state.modal is .None && state.inc_search_open != prev_inc_open {
+        let inc_id = ui.key("root").child("shell").child("inc_search_bar").child("inc_l").child("inc_search_input")
+        let target = if state.inc_search_open { inc_id } else { code_id }
+        sink.focus(target)
+        pending_focus = .Some(target)
+    } else if state.modal is .None && state.outline_open && !prev_out_open {
+        let out_id = ui.key("root").child("shell").child("editor_body").child("outline_sidebar").child("out_filt_wrap").child("outline_filter")
+        sink.focus(out_id)
+        pending_focus = .Some(out_id)
     }
     sync_macos_menu_checks(state)
     ui.dispatch_commit(mut scene, move sink)
@@ -5357,6 +5863,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
 
     bloodpad.config.load_into_state(mut state)
     state.catalog = bloodpad.linguist.load_catalog()
+    state.macro_saved = bloodpad.macro_lua.list_saved_macros()
     let _ = bloodpad.config.load_pluggable_grammars(mut state)
     if open_paths.len() == 0u64 && state.settings.remember_session {
         if bloodpad.config.restore_session(mut state) {
@@ -5892,7 +6399,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
 // =============================================================================
 
 pub fn list_scenes() -> str {
-    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\ncode-folding\nsplit-view\nsummary-modal\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\nsettings-modal\nsettings-typography\nfile-menu\nnarrow-1024\n"
+    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\ncode-folding\nsplit-view\nsummary-modal\ntier3-sidebars\nmacro-modal\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\nsettings-modal\nsettings-typography\nfile-menu\nnarrow-1024\n"
 }
 
 /// Captures one settled Retina 2x offscreen GPU screenshot (with `.Tick` animation settle).
@@ -5983,6 +6490,25 @@ pub fn render_single_scene(
         bloodpad.state.reduce(mut state, .ClickPosition { line: 10u64, col: 0u64, extend: false })
         bloodpad.state.reduce(mut state, .ClickPosition { line: 16u64, col: 1u64, extend: true })
         bloodpad.state.reduce(mut state, .OpenDocumentSummary)
+    } else if scene_name == "tier3-sidebars" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        let ws = bloodpad.folder_tree.open_workspace(".", false)
+        if ws.root_name == "." { ws.root_name = "bloodpad" }
+        bloodpad.state.reduce(mut state, .ApplyWorkspaceState { ws: move ws })
+        bloodpad.state.reduce(mut state, .ToggleOutlineSidebar)
+        bloodpad.state.reduce(mut state, .ToggleMacroRecording)
+        bloodpad.state.reduce(mut state, .MoveDown { extend: false })
+        bloodpad.state.reduce(mut state, .SelectLine)
+        bloodpad.state.reduce(mut state, .OpenIncrementalSearch)
+        bloodpad.state.reduce(mut state, .SetIncSearchQuery { text: "piece" })
+    } else if scene_name == "macro-modal" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        bloodpad.state.reduce(mut state, .ToggleMacroRecording)
+        bloodpad.state.reduce(mut state, .SelectLine)
+        bloodpad.state.reduce(mut state, .TransformCase { op: .Upper })
+        bloodpad.state.reduce(mut state, .MoveDown { extend: false })
+        bloodpad.state.reduce(mut state, .ToggleMacroRecording)
+        bloodpad.state.reduce(mut state, .OpenRunMacroModal)
     } else if scene_name == "blood-crimson" {
         bloodpad.state.reduce(mut state, .SetTheme { id: .BloodCrimson })
         bloodpad.state.reduce(mut state, .ClickPosition { line: 24u64, col: 10u64, extend: false })

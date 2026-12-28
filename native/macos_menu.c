@@ -391,6 +391,7 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     id file_menu = bp_make_menu("File");
     bp_add_item(file_menu, "New File", "n", BP_MOD_COMMAND, 10u);
     bp_add_item(file_menu, "Open\xe2\x80\xa6", "o", BP_MOD_COMMAND, 11u);
+    bp_add_item(file_menu, "Open Folder as Workspace\xe2\x80\xa6", "", 0UL, 171u);
     id recent_menu = bp_make_menu("Open Recent");
     g_recent_menu = recent_menu;
     {
@@ -461,6 +462,16 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     bp_add_sep(edit_menu);
     bp_add_item(edit_menu, "Toggle Read-Only Lock", "", 0UL, 166u);
     bp_add_item(edit_menu, "Encoding\xe2\x80\xa6", "", 0UL, 165u);
+    bp_add_sep(edit_menu);
+    id macro_menu = bp_make_menu("Macro (Lua)");
+    bp_add_item(macro_menu, "Start / Stop Recording Macro", "r", BP_MOD_COMMAND | BP_MOD_SHIFT, 172u);
+    bp_add_item(macro_menu, "Playback Last Macro", "p", BP_MOD_COMMAND | BP_MOD_SHIFT, 173u);
+    bp_add_item(macro_menu, "Run Macro Multiple Times\xe2\x80\xa6", "", 0UL, 174u);
+    bp_add_sep(macro_menu);
+    bp_add_item(macro_menu, "Save Last Macro as Lua\xe2\x80\xa6", "", 0UL, 175u);
+    bp_add_item(macro_menu, "Open Last Macro in Tab", "", 0UL, 176u);
+    bp_add_item(macro_menu, "Run Current Buffer as Lua Script", "", 0UL, 177u);
+    bp_attach_submenu(edit_menu, "Macro (Lua)", macro_menu);
     bp_attach_submenu(main_bar, "Edit", edit_menu);
 
     // 4. Selection
@@ -492,6 +503,7 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     bp_add_item(search_menu, "Find & Replace\xe2\x80\xa6", "f", BP_MOD_COMMAND | BP_MOD_OPTION, 71u);
     bp_add_item(search_menu, "Find in All Open Tabs\xe2\x80\xa6", "f", BP_MOD_COMMAND | BP_MOD_SHIFT, 78u);
     bp_add_item(search_menu, "Find in Files\xe2\x80\xa6", "", 0UL, 148u);
+    bp_add_item(search_menu, "Incremental Search", "i", BP_MOD_CONTROL | BP_MOD_OPTION, 178u);
     bp_add_item(search_menu, "Find Next", "", 0UL, 72u);
     bp_add_item(search_menu, "Find Previous", "", 0UL, 73u);
     bp_add_item(search_menu, "Bookmark All Matching Lines", "", 0UL, 149u);
@@ -522,6 +534,10 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     // 6. View
     id view_menu = bp_make_menu("View");
     bp_add_item(view_menu, "Command Palette\xe2\x80\xa6", "k", BP_MOD_COMMAND, 79u);
+    bp_add_sep(view_menu);
+    bp_add_item(view_menu, "Workspace Sidebar", "b", BP_MOD_COMMAND, 180u);
+    bp_add_item(view_menu, "Symbol Outline", "o", BP_MOD_COMMAND | BP_MOD_SHIFT, 179u);
+    bp_add_item(view_menu, "Close Workspace", "", 0UL, 181u);
     bp_add_sep(view_menu);
     bp_add_item(view_menu, "Word Wrap", "z", BP_MOD_OPTION, 80u);
     bp_add_item(view_menu, "Show Whitespace & EOL", "", 0UL, 81u);

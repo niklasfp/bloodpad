@@ -1,0 +1,467 @@
+namespace bloodpad.folder_tree
+
+/// Maximum number of entries loaded per directory to keep large folders responsive.
+priv const MAX_DIR_ENTRIES: u64 = 500u64
+
+/// Maximum directory depth automatically re-expanded on workspace refresh.
+priv const MAX_REFRESH_DEPTH: u16 = 8u16
+
+/// Upper bound on stored node depth to prevent `u16` arithmetic overflow.
+priv const MAX_NODE_DEPTH: u16 = 65_535u16
+
+/// One lazily loaded file or directory entry inside BloodPad's Folder-as-Workspace tree.
+pub struct WorkspaceNode {
+    pub path: str
+    pub name: str
+    pub is_dir: bool
+    pub depth: u16
+    pub expanded: bool
+    pub loaded: bool
+    pub children: Vec<WorkspaceNode>
+}
+
+/// Flattened visible tree row emitted for virtualized sidebar rendering.
+pub struct VisibleTreeRow {
+    pub path: str
+    pub name: str
+    pub is_dir: bool
+    pub depth: u16
+    pub expanded: bool
+    pub is_active: bool
+}
+
+/// Full state for BloodPad's Folder-as-Workspace sidebar directory tree.
+pub struct WorkspaceState {
+    pub open: bool
+    pub root_path: str
+    pub root_name: str
+    pub nodes: Vec<WorkspaceNode>
+    pub show_hidden: bool
+    pub filter: str
+    pub selected_idx: u64
+    pub scroll_row: u64
+}
+
+/// Returns an empty, closed workspace state.
+pub fn WorkspaceState.empty() -> WorkspaceState {
+    WorkspaceState {
+        open: false
+        root_path: ""
+        root_name: ""
+        nodes: []
+        show_hidden: false
+        filter: ""
+        selected_idx: 0u64
+        scroll_row: 0u64
+    }
+}
+
+/// Returns `true` when `name` should be excluded from the workspace tree.
+/// Always skips empty names, `"."`, and `".."`. When `show_hidden` is `false`,
+/// skips dotfiles and common dependency/build directories (`node_modules`,
+/// `target`, `__pycache__`, `dist`, `build`).
+pub fn is_default_ignored(name: str, show_hidden: bool) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return true
+    }
+    if show_hidden {
+        return false
+    }
+    if name.starts_with(".") {
+        return true
+    }
+    name == "node_modules"
+        || name == "target"
+        || name == "__pycache__"
+        || name == "dist"
+        || name == "build"
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn is_ascii_str(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) >= 128u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cmp_ascii_case_insensitive(a: str, b: str) -> Ordering {
+    let al = a.len()
+    let bl = b.len()
+    let n = if al < bl { al } else { bl }
+    for i in 0u64..n {
+        let ca = ascii_lower_byte(a.byte(i))
+        let cb = ascii_lower_byte(b.byte(i))
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    if al < bl {
+        .Less
+    } else if al > bl {
+        .Greater
+    } else {
+        std.text.cmp(a, b)
+    }
+}
+
+priv fn cmp_workspace_nodes(a: WorkspaceNode, b: WorkspaceNode) -> Ordering {
+    if a.is_dir && !b.is_dir {
+        .Less
+    } else if !a.is_dir && b.is_dir {
+        .Greater
+    } else {
+        cmp_ascii_case_insensitive(a.name, b.name)
+    }
+}
+
+/// Extracts the display basename of `p`, stripping trailing separators while keeping roots like `"/"`.
+priv fn path_basename(p: str) -> str {
+    let trimmed = p.trim()
+    let end = trimmed.len()
+    if end == 0u64 {
+        return ""
+    }
+    while end > 1u64 {
+        let b = trimmed.byte(end - 1u64)
+        if b == '/' || b == '\\' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if end == 1u64 && (trimmed.byte(0u64) == '/' || trimmed.byte(0u64) == '\\') {
+        let root_seg: view str = trimmed[0u64..1u64]
+        return root_seg.to_owned()
+    }
+    let start = end
+    while start > 0u64 {
+        let b = trimmed.byte(start - 1u64)
+        if b == '/' || b == '\\' {
+            break
+        }
+        start -= 1u64
+    }
+    let seg: view str = trimmed[start..end]
+    seg.to_owned()
+}
+
+/// Lists immediate children of `dir_path` at tree `depth`, filtering ignored entries,
+/// sorting directories before files case-insensitively by name, and capping at 500 entries.
+/// Returns `[]` gracefully if `dir_path` cannot be read.
+pub fn load_dir_entries(
+    dir_path: str,
+    depth: u16,
+    show_hidden: bool,
+) -> Vec<WorkspaceNode> needs { std.sys.Fs } {
+    if dir_path.is_empty() {
+        return []
+    }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(entries) = entries_opt else { return [] }
+
+    let cap = if entries.len() < MAX_DIR_ENTRIES { entries.len() } else { MAX_DIR_ENTRIES }
+    let nodes: Vec<WorkspaceNode> = Vec.with_capacity(cap)
+    for entry in move entries {
+        let is_hidden = entry.hidden
+        let is_dir = entry.kind is .Dir
+        if is_default_ignored(entry.name, show_hidden) || (!show_hidden && is_hidden) {
+            continue
+        }
+        let full_path = std.path.join(dir_path, entry.name)
+        nodes.push(WorkspaceNode {
+            path: move full_path
+            name: move entry.name
+            is_dir
+            depth
+            expanded: false
+            loaded: false
+            children: []
+        })
+    }
+
+    nodes.sort_by { a, b => cmp_workspace_nodes(a, b) }
+    if nodes.len() > MAX_DIR_ENTRIES {
+        nodes.truncate(MAX_DIR_ENTRIES)
+    }
+    move nodes
+}
+
+/// Opens a folder as a workspace, loading its top-level entries at `depth: 0`.
+pub fn open_workspace(root_path: str, show_hidden: bool) -> WorkspaceState needs { std.sys.Fs } {
+    let clean_root = root_path.trim()
+    if clean_root.is_empty() {
+        let ws = WorkspaceState.empty()
+        ws.show_hidden = show_hidden
+        return move ws
+    }
+    let root_name = path_basename(clean_root)
+    let nodes = load_dir_entries(clean_root, 0u16, show_hidden)
+    WorkspaceState {
+        open: true
+        root_path: move clean_root
+        root_name: move root_name
+        nodes: move nodes
+        show_hidden
+        filter: ""
+        selected_idx: 0u64
+        scroll_row: 0u64
+    }
+}
+
+priv fn toggle_dir_in_nodes(
+    mut nodes: Vec<WorkspaceNode>,
+    target_path: str,
+    show_hidden: bool,
+) -> bool needs { std.sys.Fs } {
+    for i in 0u64..nodes.len() {
+        if nodes[i].path == target_path {
+            if !nodes[i].is_dir {
+                return false
+            }
+            if nodes[i].expanded {
+                nodes[i].expanded = false
+            } else {
+                if !nodes[i].loaded {
+                    let next_depth: u16 = if nodes[i].depth < MAX_NODE_DEPTH {
+                        nodes[i].depth + 1u16
+                    } else {
+                        MAX_NODE_DEPTH
+                    }
+                    let children = load_dir_entries(nodes[i].path, next_depth, show_hidden)
+                    nodes[i].children = move children
+                    nodes[i].loaded = true
+                }
+                nodes[i].expanded = true
+            }
+            return true
+        }
+        if nodes[i].is_dir && nodes[i].children.len() > 0u64 {
+            if toggle_dir_in_nodes(mut nodes[i].children, target_path, show_hidden) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Toggles the expanded state of the directory at `target_path`, lazily loading its children
+/// on first expansion. Returns `true` if a matching directory was toggled, `false` otherwise.
+pub fn toggle_dir(mut ws: WorkspaceState, target_path: str) -> bool needs { std.sys.Fs } {
+    if !ws.open || target_path.is_empty() {
+        return false
+    }
+    let show_hidden = ws.show_hidden
+    toggle_dir_in_nodes(mut ws.nodes, target_path, show_hidden)
+}
+
+priv fn collapse_nodes(mut nodes: Vec<WorkspaceNode>) {
+    for i in 0u64..nodes.len() {
+        if nodes[i].expanded {
+            nodes[i].expanded = false
+        }
+        if nodes[i].children.len() > 0u64 {
+            collapse_nodes(mut nodes[i].children)
+        }
+    }
+}
+
+/// Recursively collapses all expanded directories in the workspace tree.
+pub fn collapse_all(mut ws: WorkspaceState) {
+    collapse_nodes(mut ws.nodes)
+}
+
+priv fn collect_expanded_paths(nodes: [WorkspaceNode], mut expanded: Set<str>) {
+    for i in 0u64..nodes.len() {
+        if nodes[i].is_dir && nodes[i].expanded {
+            let _ = expanded.insert(nodes[i].path.clone())
+            if nodes[i].children.len() > 0u64 {
+                collect_expanded_paths(nodes[i].children.view_of(), mut expanded)
+            }
+        }
+    }
+}
+
+priv fn reexpand_nodes(
+    mut nodes: Vec<WorkspaceNode>,
+    expanded: Set<str>,
+    show_hidden: bool,
+) needs { std.sys.Fs } {
+    if expanded.is_empty() {
+        return
+    }
+    for i in 0u64..nodes.len() {
+        if nodes[i].is_dir && nodes[i].depth < MAX_REFRESH_DEPTH && expanded.contains(nodes[i].path) {
+            let next_depth = nodes[i].depth + 1u16
+            let children = load_dir_entries(nodes[i].path, next_depth, show_hidden)
+            nodes[i].children = move children
+            nodes[i].loaded = true
+            nodes[i].expanded = true
+            if nodes[i].children.len() > 0u64 {
+                reexpand_nodes(mut nodes[i].children, expanded, show_hidden)
+            }
+        }
+    }
+}
+
+/// Reloads the workspace root from disk using `ws.show_hidden`, preserving previously expanded
+/// directories up to depth 8.
+pub fn refresh_workspace(mut ws: WorkspaceState) needs { std.sys.Fs } {
+    if !ws.open || ws.root_path.is_empty() {
+        return
+    }
+    let expanded: Set<str> = Set.new()
+    collect_expanded_paths(ws.nodes.view_of(), mut expanded)
+    let show_hidden = ws.show_hidden
+    let fresh = load_dir_entries(ws.root_path, 0u16, show_hidden)
+    if !expanded.is_empty() {
+        reexpand_nodes(mut fresh, expanded, show_hidden)
+    }
+    ws.nodes = move fresh
+    if ws.nodes.is_empty() {
+        ws.selected_idx = 0u64
+        ws.scroll_row = 0u64
+    }
+}
+
+priv fn matches_ascii_ci_at(haystack: str, start: u64, needle_lower: str) -> bool {
+    for j in 0u64..needle_lower.len() {
+        if ascii_lower_byte(haystack.byte(start + j)) != needle_lower.byte(j) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn contains_ascii_ci(haystack: str, needle_lower: str) -> bool {
+    let nlen = needle_lower.len()
+    if nlen == 0u64 {
+        return true
+    }
+    let hlen = haystack.len()
+    if nlen > hlen {
+        return false
+    }
+    let limit = hlen - nlen + 1u64
+    for start in 0u64..limit {
+        if matches_ascii_ci_at(haystack, start, needle_lower) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn matches_filter(name: str, needle_lower: str, needle_ascii: bool) -> bool {
+    if needle_ascii && is_ascii_str(name) {
+        contains_ascii_ci(name, needle_lower)
+    } else {
+        name.lower().contains(needle_lower)
+    }
+}
+
+priv fn flatten_unfiltered(
+    nodes: [WorkspaceNode],
+    active_file_path: str,
+    mut out: Vec<VisibleTreeRow>,
+) {
+    let has_active = !active_file_path.is_empty()
+    for i in 0u64..nodes.len() {
+        let is_active = !nodes[i].is_dir && has_active && nodes[i].path == active_file_path
+        out.push(VisibleTreeRow {
+            path: nodes[i].path.clone()
+            name: nodes[i].name.clone()
+            is_dir: nodes[i].is_dir
+            depth: nodes[i].depth
+            expanded: nodes[i].expanded
+            is_active
+        })
+        if nodes[i].is_dir && nodes[i].expanded && nodes[i].children.len() > 0u64 {
+            flatten_unfiltered(nodes[i].children.view_of(), active_file_path, mut out)
+        }
+    }
+}
+
+priv fn flatten_filtered(
+    nodes: [WorkspaceNode],
+    needle_lower: str,
+    needle_ascii: bool,
+    active_file_path: str,
+    mut out: Vec<VisibleTreeRow>,
+) {
+    let has_active = !active_file_path.is_empty()
+    for i in 0u64..nodes.len() {
+        let self_match = matches_filter(nodes[i].name, needle_lower, needle_ascii)
+        let is_active = !nodes[i].is_dir && has_active && nodes[i].path == active_file_path
+        if self_match {
+            out.push(VisibleTreeRow {
+                path: nodes[i].path.clone()
+                name: nodes[i].name.clone()
+                is_dir: nodes[i].is_dir
+                depth: nodes[i].depth
+                expanded: nodes[i].expanded
+                is_active
+            })
+            if nodes[i].is_dir && nodes[i].expanded && nodes[i].children.len() > 0u64 {
+                flatten_filtered(
+                    nodes[i].children.view_of(),
+                    needle_lower,
+                    needle_ascii,
+                    active_file_path,
+                    mut out,
+                )
+            }
+        } else if nodes[i].is_dir && nodes[i].expanded && nodes[i].children.len() > 0u64 {
+            let saved_len = out.len()
+            out.push(VisibleTreeRow {
+                path: nodes[i].path.clone()
+                name: nodes[i].name.clone()
+                is_dir: true
+                depth: nodes[i].depth
+                expanded: true
+                is_active: false
+            })
+            flatten_filtered(
+                nodes[i].children.view_of(),
+                needle_lower,
+                needle_ascii,
+                active_file_path,
+                mut out,
+            )
+            if out.len() == saved_len + 1u64 {
+                out.truncate(saved_len)
+            }
+        }
+    }
+}
+
+/// Flattens the visible portion of `ws.nodes` in pre-order for sidebar display.
+/// When `ws.filter` is non-empty, applies a case-insensitive substring filter while keeping
+/// ancestor directories of any matching descendant. Marks the active file via `active_file_path`.
+pub fn flatten_visible_rows(ws: WorkspaceState, active_file_path: str) -> Vec<VisibleTreeRow> {
+    if !ws.open || ws.nodes.is_empty() {
+        return []
+    }
+    let out: Vec<VisibleTreeRow> = Vec.with_capacity(ws.nodes.len())
+    if ws.filter.is_empty() {
+        flatten_unfiltered(ws.nodes.view_of(), active_file_path, mut out)
+    } else {
+        let needle_lower = ws.filter.lower()
+        let needle_ascii = is_ascii_str(needle_lower)
+        flatten_filtered(
+            ws.nodes.view_of(),
+            needle_lower,
+            needle_ascii,
+            active_file_path,
+            mut out,
+        )
+    }
+    move out
+}

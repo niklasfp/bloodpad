@@ -537,3 +537,69 @@ test "E2E UI: Word Wrap continuation rows click-to-cursor hit testing and select
     assert !(run.kinds[5] is .Idle)
     assert state.tabs[0].buf.total_bytes == bytes_before_tape
 }
+
+// =============================================================================
+// 6. Tier 3 Sidebars, Incremental Search Bar & Lua Macro Recording E2E
+// =============================================================================
+
+test "E2E UI: Tier 3 Workspace sidebar, Symbol Outline click-to-jump, Incremental Search bar, and Lua Macro modal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_e2e_t3_")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let root = tmp.path()
+        let f1 = std.path.join(root, "hello.blood")
+        std.sys.write_text(f1, "pub fn alpha() {}\npub fn beta() {}\n")?
+
+        let state = bloodpad.state.initial_state()
+        bloodpad.state.reduce(mut state, .SetViewportSize { w: 1380.0, h: 860.0 })
+        let ws = bloodpad.folder_tree.open_workspace(root, false)
+        bloodpad.state.reduce(mut state, .ApplyWorkspaceState { ws: move ws })
+        bloodpad.state.reduce(mut state, .ToggleOutlineSidebar)
+        bloodpad.state.reduce(mut state, .ToggleMacroRecording)
+        bloodpad.state.reduce(mut state, .OpenIncrementalSearch)
+        bloodpad.state.reduce(mut state, .SetIncSearchQuery { text: "piece" })
+
+        let scene = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1380.0, 860.0)
+        let sh = ui.FakeShell {}
+        step_scene(mut scene, state, mut sh)
+
+        let shell_id = ui.key("root").child("shell")
+        let body_id = shell_id.child("editor_body")
+        let ws_id = body_id.child("workspace_sidebar")
+        let out_id = body_id.child("outline_sidebar")
+        let inc_id = shell_id.child("inc_search_bar")
+        let rec_id = shell_id.child("status_bar").child("sb_left").child("sb_macro_rec")
+
+        assert scene.rect_of(ws_id).is_some()
+        assert scene.rect_of(out_id).is_some()
+        assert scene.rect_of(inc_id).is_some()
+        assert scene.rect_of(rec_id).is_some()
+
+        // Click rendered Outline symbol row #1 -> jumps caret to that symbol's line!
+        let out_r1 = out_id.child("out_scroll").child("out_rows").child("out_r_1")
+        assert scene.rect_of(out_r1).is_some()
+        let expected_line = state.outline_symbols[1].line
+        click_widget(mut scene, mut state, out_r1)
+        let (cln, _) = state.tabs[0].buf.offset_to_line_col(state.tabs[0].cursor)
+        assert cln == expected_line
+
+        // Click rendered Workspace row #0 (`hello.blood`) -> queues OpenSpecificPath
+        step_scene(mut scene, state, mut sh)
+        let ws_r0 = ws_id.child("ws_scroll").child("ws_rows").child("ws_r_0")
+        assert scene.rect_of(ws_r0).is_some()
+        click_widget(mut scene, mut state, ws_r0)
+        assert state.pending_io == .OpenSpecificPath { path: f1 }
+
+        // Click status bar `● REC` pill -> stops recording & emits Lua script
+        step_scene(mut scene, state, mut sh)
+        click_widget(mut scene, mut state, rec_id)
+        assert !state.macro_recording
+
+        // Close Incremental Search bar via rendered `×` button
+        step_scene(mut scene, state, mut sh)
+        let inc_cls = inc_id.child("inc_close")
+        assert scene.rect_of(inc_cls).is_some()
+        click_widget(mut scene, mut state, inc_cls)
+        assert !state.inc_search_open
+    }
+}
