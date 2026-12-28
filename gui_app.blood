@@ -229,6 +229,13 @@ priv fn map_macos_menu_cmd(cmd: u32, s: bloodpad.model.EditorState) -> Option<bl
         148u32 => .Some(.OpenFindInFiles)
         149u32 => .Some(.BookmarkAllMatches)
         150u32 => .Some(.ToggleSearchDrawer)
+        151u32 => .Some(.ToggleFoldAtCursor)
+        152u32 => .Some(.FoldAll)
+        153u32 => .Some(.UnfoldAll)
+        154u32 => .Some(.FoldLevel { level: 1u64 })
+        155u32 => .Some(.FoldLevel { level: 2u64 })
+        156u32 => .Some(.FoldLevel { level: 3u64 })
+        157u32 => .Some(.FoldLevel { level: 4u64 })
         c if c >= 200u32 && c <= 455u32 => .Some(.SelectGrammar { idx: (c - 200u32).to_u64() })
         c if c >= 500u32 && c <= 511u32 => {
             let ri = (c - 500u32).to_u64()
@@ -392,7 +399,7 @@ priv fn gutter_width_pt(total_lines: u64, font_pt: f32) -> f32 {
         3u64
     }
     let char_w = font_pt * 0.61
-    22.0 + (digits.to_f32() * char_w) + 12.0
+    22.0 + (digits.to_f32() * char_w) + 26.0
 }
 
 priv fn line_height_pt(font_pt: f32, pct: u64) -> f32 {
@@ -972,6 +979,12 @@ priv fn draw_menu_overlay(
                     draw_menu_item(mut v, p, "mv_ln", "Show Line Numbers", "", s.settings.show_line_numbers, .ToggleShowLineNumbers)
                     draw_menu_item(mut v, p, "mv_hl", "Highlight Current Line", "", s.settings.highlight_current_line, .ToggleHighlightCurrentLine)
                     draw_menu_item(mut v, p, "mv_sb", "Show Status Bar", "", s.settings.show_status_bar, .ToggleShowStatusBar)
+                    draw_menu_divider(mut v, p, "mv_dfold")
+                    draw_menu_item(mut v, p, "mv_ftog", "Toggle Fold at Line", "${smk}[", false, .ToggleFoldAtCursor)
+                    draw_menu_item(mut v, p, "mv_fall", "Fold All", "", false, .FoldAll)
+                    draw_menu_item(mut v, p, "mv_ufall", "Unfold All", "", false, .UnfoldAll)
+                    draw_menu_item(mut v, p, "mv_fl1", "Fold Level 1", "", false, .FoldLevel { level: 1u64 })
+                    draw_menu_item(mut v, p, "mv_fl2", "Fold Level 2", "", false, .FoldLevel { level: 2u64 })
                     draw_menu_divider(mut v, p, "mv_d1")
                     draw_menu_item(mut v, p, "mv_zin", "Zoom In", "${mk}=", false, .ZoomIn)
                     draw_menu_item(mut v, p, "mv_zout", "Zoom Out", "${mk}-", false, .ZoomOut)
@@ -1216,6 +1229,8 @@ priv fn draw_code_line(
     line_byte_start: u64,
     line_matches: [LineMatchSpan],
     bracket_col: Option<u64>,
+    can_fold: bool,
+    fold_hidden_n: u64,
 ) {
     let row_bg = if is_cur_line && s.settings.highlight_current_line { p.current_line_bg } else { ui.Color.clear() }
     let row_st = v.style(ui.Style {
@@ -1224,7 +1239,7 @@ priv fn draw_code_line(
     })
     let gut_st = v.style(ui.Style {
         bg: .Some(if is_cur_line && s.settings.highlight_current_line { p.current_line_bg } else { p.gutter_bg })
-        pad: ui.Insets { left: 6.0, top: 0.0, right: 8.0, bottom: 0.0 }
+        pad: ui.Insets { left: 6.0, top: 0.0, right: 4.0, bottom: 0.0 }
         clip_children: true
     })
     let num_st = v.style(ui.Style {
@@ -1289,15 +1304,34 @@ priv fn draw_code_line(
     let has_guides = s.settings.indent_guides && !is_continuation && leading_cols >= s.settings.tab_size && s.settings.tab_size > 0u64
 
     v.row_ix(row_slot, ui.Box { w: .Fill, h: .Fixed { pt: row_h }, align: .Center, style: row_st }) { mut v =>
-        // Left Gutter: Bookmark dot + optional Line Number (or `↪` on wrapped continuation rows)
+        // Left Gutter: Bookmark dot + optional Line Number (or `↪` on wrapped continuation rows) + Fold chevron column
         if s.settings.show_line_numbers {
             v.row("g", ui.Box { w: .Fixed { pt: gutter_w }, h: .Fill, align: .Center, justify: .SpaceBetween, style: gut_st }) { mut v =>
                 v.on_click(.ToggleBookmark { line: hl.line_idx })
                 v.rect("bm", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: bm_dot_st })
-                if is_continuation {
-                    v.text("ln", "↪", wrap_mark_st)
-                } else {
-                    v.text("ln", format_line_no(hl.line_idx + 1u64, line_digits), num_st)
+                v.row("g_rhs", ui.Box { w: .Hug, h: .Fill, gap: 4.0, align: .Center }) { mut v =>
+                    if is_continuation {
+                        v.text("ln", "↪", wrap_mark_st)
+                    } else {
+                        v.text("ln", format_line_no(hl.line_idx + 1u64, line_digits), num_st)
+                    }
+                    let is_folded = fold_hidden_n > 0u64
+                    if !is_continuation && (can_fold || is_folded) {
+                        let fbtn_st = v.style(ui.Style {
+                            bg: .Some(if is_folded { p.accent_soft } else { ui.Color.clear() })
+                            hover_bg: .Some(p.tab_hover_bg)
+                            radius: 3.0
+                        })
+                        v.row("fc", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 15.0 }, justify: .Center, align: .Center, style: fbtn_st }) { mut v =>
+                            v.on_click(.ToggleFoldAtLine { line: hl.line_idx })
+                            v.text("fct", if is_folded { "▸" } else { "▾" }, v.style(ui.Style {
+                                font: font_mono(11.0)
+                                color: .Some(if is_folded { p.accent } else { p.muted.with_alpha(0.75) })
+                            }))
+                        }
+                    } else {
+                        v.rect("fc_sp", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 1.0 } })
+                    }
                 }
             }
             v.rect("gsep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.hairline.with_alpha(0.55)) }) })
@@ -1437,6 +1471,24 @@ priv fn draw_code_line(
                         v.text("eol", "↵", v.style(ui.Style { font: cfont, color: .Some(p.whitespace_color) }))
                     }
                 }
+                if fold_hidden_n > 0u64 && !is_continuation && eff_hi >= line_len {
+                    let pill_lbl = if fold_hidden_n == 1u64 { "… (1 line)" } else { "… ($fold_hidden_n lines)" }
+                    let fpill_wrap = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 } })
+                    let fpill_st = v.style(ui.Style {
+                        bg: .Some(p.accent_soft)
+                        hover_bg: .Some(p.accent.with_alpha(0.28))
+                        border_w: 1.0
+                        border: .Some(p.accent.with_alpha(0.45))
+                        corners: .Capsule
+                        pad: ui.Insets.xy(7.0, 1.0)
+                    })
+                    v.row("fpill_w", ui.Box { w: .Hug, h: .Hug, align: .Center, style: fpill_wrap }) { mut v =>
+                        v.row("fpill", ui.Box { w: .Hug, h: .Hug, align: .Center, style: fpill_st }) { mut v =>
+                            v.on_click(.ToggleFoldAtLine { line: hl.line_idx })
+                            v.text("fpill_t", pill_lbl, v.style(ui.Style { font: font_mono(s.font_pt - 2.5), color: .Some(p.accent) }))
+                        }
+                    }
+                }
             }
         }
     }
@@ -1511,7 +1563,10 @@ priv fn draw_minimap_and_scrollbar(
     s: bloodpad.model.EditorState,
     tab: bloodpad.model.TabDoc,
 ) {
-    let total = if tab.buf.total_lines > 0u64 { tab.buf.total_lines } else { 1u64 }
+    let raw_total = if tab.buf.total_lines > 0u64 { tab.buf.total_lines } else { 1u64 }
+    let has_folds = !tab.fold_hidden.is_empty()
+    let total = if has_folds { bloodpad.folding.visible_line_count(raw_total, tab.fold_hidden.view_of()) } else { raw_total }
+    let vis_scroll = if has_folds { bloodpad.folding.logical_to_visible(tab.scroll_line, tab.fold_hidden.view_of()) } else { tab.scroll_line }
     let vis = if s.viewport_rows > 0u64 { s.viewport_rows } else { 36u64 }
     let max_off = if s.settings.scroll_past_end {
         if total > 1u64 { total - 1u64 } else { 0u64 }
@@ -1523,11 +1578,12 @@ priv fn draw_minimap_and_scrollbar(
     let chrome_h: f32 = 38.0 + 32.0 + 3.0
         + (if show_in_window_menu(s) { 27.0 } else { 0.0 })
         + (if s.settings.show_status_bar { 25.0 } else { 0.0 })
-        + (if s.find_open { if s.replace_open { 86.0 } else { 52.0 } } else { 0.0 })
+        + (if s.find_open { if s.replace_open || (s.find_scope is .InFiles) { 86.0 } else { 52.0 } } else { 0.0 })
+        + (if s.search_drawer_open { s.search_drawer_h + 1.0 } else { 0.0 })
     let track_h: f32 = if s.viewport_h > chrome_h + 80.0 { s.viewport_h - chrome_h } else { 240.0 }
 
     let pos_frac: f32 = if max_off == 0u64 { 0.0 } else {
-        let c = if tab.scroll_line > max_off { max_off } else { tab.scroll_line }
+        let c = if vis_scroll > max_off { max_off } else { vis_scroll }
         (c.to_f64() / max_off.to_f64()).to_f32()
     }
 
@@ -1554,7 +1610,7 @@ priv fn draw_minimap_and_scrollbar(
             let lh_raw = (vis.to_f32()) * pitch
             let max_content_h = (if total < map_slots { total } else { map_slots }).to_f32() * pitch
             let lh = if lh_raw < 18.0 { 18.0 } else if lh_raw > map_h { map_h } else { lh_raw }
-            let rel_ln = if tab.scroll_line > map_start { tab.scroll_line - map_start } else { 0u64 }
+            let rel_ln = if vis_scroll > map_start { vis_scroll - map_start } else { 0u64 }
             let lt_raw = (rel_ln.to_f32()) * pitch
             let lt_cap = if map_h > lh { map_h - lh } else { 0.0 }
             let lt = if lt_raw > lt_cap { lt_cap } else if max_content_h <= lh { 0.0 } else { lt_raw }
@@ -1607,7 +1663,8 @@ priv fn draw_minimap_and_scrollbar(
                         0u64
                     }
                     for mi in 0u64..count {
-                        let ln = map_start + mi
+                        let vis_i = map_start + mi
+                        let ln = if has_folds { bloodpad.folding.visible_to_logical(vis_i, raw_total, tab.fold_hidden.view_of()) } else { vis_i }
                         let txt = tab.buf.line_text(ln)
                         if txt.is_empty() { continue }
                         let indent: u64 = 0u64
@@ -1906,6 +1963,10 @@ priv fn draw_editor_pane(
                         .None
                     }
 
+                    let can_fold = bloodpad.folding.fold_range_at_start(tab.fold_ranges.view_of(), ln).is_some()
+                    let is_folded_ln = can_fold && bloodpad.folding.is_folded_start(tab.folded_starts.view_of(), ln)
+                    let fold_hidden_n = if is_folded_ln { bloodpad.folding.hidden_lines_for_start(tab.fold_ranges.view_of(), ln) } else { 0u64 }
+
                     if s.word_wrap {
                         let segs = compute_wrap_segments(hl.text, vis_cols)
                         for si in 0u64..segs.len() {
@@ -1931,6 +1992,8 @@ priv fn draw_editor_pane(
                                 lb_start,
                                 row_matches.view_of(),
                                 br_col,
+                                can_fold,
+                                fold_hidden_n,
                             )
                             visual_slot += 1u64
                         }
@@ -1955,6 +2018,8 @@ priv fn draw_editor_pane(
                             lb_start,
                             row_matches.view_of(),
                             br_col,
+                            can_fold,
+                            fold_hidden_n,
                         )
                         visual_slot += 1u64
                     }
@@ -1980,13 +2045,21 @@ priv fn draw_editor_pane(
                             (scroll_top + row_click, scroll_col)
                         }
                         if ev.x < gutter_w {
-                            .Send(.ToggleBookmark { line: target_line })
+                            let is_fold_col = ev.x >= gutter_w - 20.0 && bloodpad.folding.fold_range_at_start(tab.fold_ranges.view_of(), target_line).is_some()
+                            if is_fold_col {
+                                .Send(.ToggleFoldAtLine { line: target_line })
+                            } else {
+                                .Send(.ToggleBookmark { line: target_line })
+                            }
                         } else {
                             let code_left = if s.settings.show_line_numbers { gutter_w + 11.0 } else { 10.0 }
                             let code_x = ev.x - code_left
                             let rel_col = if code_x > 0.0 { ((code_x + char_w * 0.4) / char_w).to_u64() } else { 0u64 }
                             let target_col = col_base + rel_col
-                            if clicks >= 3u32 {
+                            let is_folded_pill_click = bloodpad.folding.is_folded_start(tab.folded_starts.view_of(), target_line) && target_col > tab.buf.line_text(target_line).len()
+                            if is_folded_pill_click {
+                                .Send(.ToggleFoldAtLine { line: target_line })
+                            } else if clicks >= 3u32 {
                                 .Send(.TripleClickLine { line: target_line })
                             } else if clicks == 2u32 {
                                 .Send(.DoubleClickWord { line: target_line, col: target_col })
@@ -3698,8 +3771,10 @@ pub fn draw(s: bloodpad.model.EditorState, mut v: ui.View<bloodpad.model.Msg>) {
     v.key(.Char { ch: 'k' }, cmd_m, .OpenCommandPalette)
     if std.os.macos() {
         v.key(.Char { ch: 'i' }, cmd_opt, .ToggleDevTools)
+        v.key(.Char { ch: '[' }, cmd_opt, .ToggleFoldAtCursor)
     } else {
         v.key(.Char { ch: 'i' }, cmd_sh, .ToggleDevTools)
+        v.key(.Char { ch: '[' }, cmd_sh, .ToggleFoldAtCursor)
     }
     if s.modal is .CommandPalette {
         v.key(.Up, ui.Mods {}, .PaletteMoveSelection { delta: -1 })
@@ -5251,7 +5326,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
 // =============================================================================
 
 pub fn list_scenes() -> str {
-    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\nsettings-modal\nsettings-typography\nfile-menu\nnarrow-1024\n"
+    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\ncode-folding\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\nsettings-modal\nsettings-typography\nfile-menu\nnarrow-1024\n"
 }
 
 /// Captures one settled Retina 2x offscreen GPU screenshot (with `.Tick` animation settle).
@@ -5325,6 +5400,11 @@ pub fn render_single_scene(
         bloodpad.state.reduce(mut state, .SearchDrawerMoveSelection { delta: 1 })
         let usable_sr = if h > 390.0 { h - 390.0 } else { 140.0 }
         bloodpad.state.reduce(mut state, .SetViewportRows { rows: (usable_sr / line_height_pt(state.font_pt, state.settings.line_height_pct)).to_u64() })
+    } else if scene_name == "code-folding" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        bloodpad.state.reduce(mut state, .ToggleFoldAtLine { line: 5u64 })
+        bloodpad.state.reduce(mut state, .ToggleFoldAtLine { line: 10u64 })
+        bloodpad.state.reduce(mut state, .ClickPosition { line: 19u64, col: 10u64, extend: false })
     } else if scene_name == "blood-crimson" {
         bloodpad.state.reduce(mut state, .SetTheme { id: .BloodCrimson })
         bloodpad.state.reduce(mut state, .ClickPosition { line: 24u64, col: 10u64, extend: false })

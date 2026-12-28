@@ -343,15 +343,78 @@ pub fn find_matching_bracket(tab: bloodpad.model.TabDoc) -> Option<(u64, u64)> {
     .None
 }
 
+/// Recomputes `fold_hidden` from `fold_ranges` and `folded_starts`, clamping `scroll_line` to a visible line.
+priv fn rebuild_fold_hidden(mut tab: bloodpad.model.TabDoc) {
+    tab.fold_hidden = bloodpad.folding.build_hidden_spans(tab.fold_ranges.view_of(), tab.folded_starts.view_of())
+    if !tab.fold_hidden.is_empty() && bloodpad.folding.is_line_hidden(tab.scroll_line, tab.fold_hidden.view_of()) {
+        let vis = bloodpad.folding.logical_to_visible(tab.scroll_line, tab.fold_hidden.view_of())
+        tab.scroll_line = bloodpad.folding.visible_to_logical(vis, tab.buf.total_lines, tab.fold_hidden.view_of())
+    }
+    tab.hl_valid = false
+}
+
+/// Synchronizes `tab.fold_ranges` and `tab.fold_hidden` when the buffer revision or grammar changes.
+/// Automatically unfolds any collapsed block whose interior is edited or contains the caret.
+pub fn sync_tab_folds(mut tab: bloodpad.model.TabDoc, grammars: [bloodpad.textmate.TmGrammar]) {
+    let rev_changed = tab.fold_rev != tab.buf.rev
+    let gram_changed = tab.fold_grammar != tab.grammar_idx
+    if !rev_changed && !gram_changed { return }
+
+    let (cur_ln, _) = tab.buf.offset_to_line_col(tab.cursor)
+    if rev_changed && !tab.folded_starts.is_empty() {
+        let _ = bloodpad.folding.unfold_containing(mut tab.folded_starts, tab.fold_ranges.view_of(), cur_ln)
+    }
+
+    let scope = if tab.grammar_idx < grammars.len() { grammars[tab.grammar_idx].scope_name.clone() } else { "text.plain" }
+    tab.fold_ranges = bloodpad.folding.compute_fold_ranges(tab.buf, scope, 12_000u64)
+
+    // Keep only folded_starts that still correspond to a valid fold range start.
+    if !tab.folded_starts.is_empty() {
+        let kept: Vec<u64> = []
+        for fi in 0u64..tab.folded_starts.len() {
+            let st_ln = tab.folded_starts[fi]
+            if bloodpad.folding.fold_range_at_start(tab.fold_ranges.view_of(), st_ln).is_some() {
+                kept.push(st_ln)
+            }
+        }
+        tab.folded_starts = move kept
+    }
+    tab.fold_hidden = bloodpad.folding.build_hidden_spans(tab.fold_ranges.view_of(), tab.folded_starts.view_of())
+    if rev_changed && !tab.fold_hidden.is_empty() && bloodpad.folding.is_line_hidden(cur_ln, tab.fold_hidden.view_of()) {
+        if bloodpad.folding.unfold_containing(mut tab.folded_starts, tab.fold_ranges.view_of(), cur_ln) {
+            tab.fold_hidden = bloodpad.folding.build_hidden_spans(tab.fold_ranges.view_of(), tab.folded_starts.view_of())
+        }
+    }
+    tab.fold_rev = tab.buf.rev
+    tab.fold_grammar = tab.grammar_idx
+}
+
 /// Ensures the active tab's `scroll_line` (and `scroll_col` when wrap is off) keeps the cursor visible.
 priv fn ensure_cursor_visible(mut tab: bloodpad.model.TabDoc, viewport_rows: u64, viewport_cols: u64 = 100u64, word_wrap: bool = false) {
     let rows = if viewport_rows < 6u64 { 6u64 } else { viewport_rows }
     let (cur_line, cur_col) = tab.buf.offset_to_line_col(tab.cursor)
+    // Auto-unfold if the caret landed inside a collapsed interior (e.g. GoToLine / Find / Edit).
+    if !tab.fold_hidden.is_empty() && bloodpad.folding.is_line_hidden(cur_line, tab.fold_hidden.view_of()) {
+        if bloodpad.folding.unfold_containing(mut tab.folded_starts, tab.fold_ranges.view_of(), cur_line) {
+            rebuild_fold_hidden(mut tab)
+        }
+    }
     let old_scroll = tab.scroll_line
-    if cur_line < tab.scroll_line {
-        tab.scroll_line = cur_line
-    } else if cur_line >= tab.scroll_line + rows {
-        tab.scroll_line = cur_line - rows + 1u64
+    if tab.fold_hidden.is_empty() {
+        if cur_line < tab.scroll_line {
+            tab.scroll_line = cur_line
+        } else if cur_line >= tab.scroll_line + rows {
+            tab.scroll_line = cur_line - rows + 1u64
+        }
+    } else {
+        let cur_vis = bloodpad.folding.logical_to_visible(cur_line, tab.fold_hidden.view_of())
+        let scr_vis = bloodpad.folding.logical_to_visible(tab.scroll_line, tab.fold_hidden.view_of())
+        if cur_vis < scr_vis {
+            tab.scroll_line = bloodpad.folding.visible_to_logical(cur_vis, tab.buf.total_lines, tab.fold_hidden.view_of())
+        } else if cur_vis >= scr_vis + rows {
+            let want_vis = cur_vis - rows + 1u64
+            tab.scroll_line = bloodpad.folding.visible_to_logical(want_vis, tab.buf.total_lines, tab.fold_hidden.view_of())
+        }
     }
     if word_wrap {
         tab.scroll_col = 0u64
@@ -512,10 +575,12 @@ priv fn grammar_has_multiline(g: bloodpad.textmate.TmGrammar) -> bool {
 pub fn refresh_active_highlights(mut s: bloodpad.model.EditorState) {
     if s.tabs.len() == 0u64 || s.active_tab >= s.tabs.len() { return }
     let idx = s.active_tab
+    sync_tab_folds(mut s.tabs[idx], s.grammars.view_of())
     let want_count = s.viewport_rows + 8u64
     let tab_rev = s.tabs[idx].buf.rev
     let tab_g = s.tabs[idx].grammar_idx
     let first = s.tabs[idx].scroll_line
+    let has_folds = !s.tabs[idx].fold_hidden.is_empty()
     let need_rehl = !s.tabs[idx].hl_valid ||
         s.tabs[idx].hl_rev != tab_rev ||
         s.tabs[idx].hl_grammar != tab_g ||
@@ -527,9 +592,69 @@ pub fn refresh_active_highlights(mut s: bloodpad.model.EditorState) {
 
     if need_rehl && s.grammars.len() > 0u64 {
         let total = s.tabs[idx].buf.total_lines
+        let is_multiline = grammar_has_multiline(s.grammars[g_idx])
+
+        if has_folds {
+            // Visible-line pass when code blocks are collapsed: collect `want_count` visible logical lines
+            // via O(log F) `visible_to_logical` so scrolling, line numbers & syntax stay 100% aligned!
+            let vis_total = bloodpad.folding.visible_line_count(total, s.tabs[idx].fold_hidden.view_of())
+            let first_vis = bloodpad.folding.logical_to_visible(first, s.tabs[idx].fold_hidden.view_of())
+            let vis_end = if first_vis + want_count < vis_total { first_vis + want_count } else { vis_total }
+            let want_vis_n = if vis_end > first_vis { vis_end - first_vis } else { 0u64 }
+            let cached: Vec<bloodpad.model.CachedHighlightLine> = Vec.with_capacity(want_vis_n)
+            if want_vis_n > 0u64 {
+                let first_log = bloodpad.folding.visible_to_logical(first_vis, total, s.tabs[idx].fold_hidden.view_of())
+                let last_log = bloodpad.folding.visible_to_logical(vis_end - 1u64, total, s.tabs[idx].fold_hidden.view_of())
+                let warm_lines: u64 = if is_multiline { 64u64 } else { 0u64 }
+                let warm_start = if first_log > warm_lines { first_log - warm_lines } else { 0u64 }
+                let span_lines = if last_log >= warm_start { last_log - warm_start + 1u64 } else { 0u64 }
+                if !is_multiline || span_lines > 4096u64 {
+                    let st = bloodpad.textmate.LineState.initial()
+                    for vi in first_vis..vis_end {
+                        let ln = bloodpad.folding.visible_to_logical(vi, total, s.tabs[idx].fold_hidden.view_of())
+                        let b_start = s.tabs[idx].buf.line_start_offset(ln)
+                        let txt = s.tabs[idx].buf.line_text(ln)
+                        let (spans, next_st) = bloodpad.textmate.tokenize_line(s.grammars[g_idx], txt, st)
+                        st = move next_st
+                        cached.push(bloodpad.model.CachedHighlightLine {
+                            line_idx: ln
+                            byte_start: b_start
+                            text: move txt
+                            spans: move spans
+                        })
+                    }
+                } else {
+                    let batch = s.tabs[idx].buf.read_lines_batch(warm_start, span_lines)
+                    let st = bloodpad.textmate.LineState.initial()
+                    for bi in 0u64..batch.len() {
+                        let ln = warm_start + bi
+                        let b_start = batch[bi].0
+                        let txt = batch[bi].1.clone()
+                        if ln < first_log || bloodpad.folding.is_line_hidden(ln, s.tabs[idx].fold_hidden.view_of()) {
+                            let (_, next_st) = bloodpad.textmate.tokenize_line(s.grammars[g_idx], txt, st)
+                            st = move next_st
+                        } else {
+                            let (spans, next_st) = bloodpad.textmate.tokenize_line(s.grammars[g_idx], txt, st)
+                            st = move next_st
+                            cached.push(bloodpad.model.CachedHighlightLine {
+                                line_idx: ln
+                                byte_start: b_start
+                                text: move txt
+                                spans: move spans
+                            })
+                        }
+                    }
+                }
+            }
+            s.tabs[idx].hl_lines = move cached
+            s.tabs[idx].hl_rev = tab_rev
+            s.tabs[idx].hl_grammar = tab_g
+            s.tabs[idx].hl_first_line = first
+            s.tabs[idx].hl_count = want_count
+            s.tabs[idx].hl_valid = true
+        } else {
         let end_line = if first + want_count < total { first + want_count } else { total }
         let need_n = if end_line > first { end_line - first } else { 0u64 }
-        let is_multiline = grammar_has_multiline(s.grammars[g_idx])
 
         // Fast rolling-window reuse when scrolling a single-line grammar (or valid unchanged buffer):
         // carry over overlapping cached lines and ONLY tokenize newly revealed edge lines!
@@ -641,19 +766,20 @@ pub fn refresh_active_highlights(mut s: bloodpad.model.EditorState) {
             s.tabs[idx].hl_count = want_count
             s.tabs[idx].hl_valid = true
         }
+        }
     }
 
     // Update live TextMate scope under the caret for the status bar & Scope Inspector.
     let fallback_scope = if g_idx < s.grammars.len() { s.grammars[g_idx].scope_name.clone() } else { "text.plain" }
     let found_scope = fallback_scope.clone()
-    if cur_line >= s.tabs[idx].hl_first_line {
-        let rel = cur_line - s.tabs[idx].hl_first_line
-        if rel < s.tabs[idx].hl_lines.len() {
+    for hi in 0u64..s.tabs[idx].hl_lines.len() {
+        if s.tabs[idx].hl_lines[hi].line_idx == cur_line {
             found_scope = bloodpad.textmate.scope_at_col(
-                s.tabs[idx].hl_lines[rel].spans.view_of(),
+                s.tabs[idx].hl_lines[hi].spans.view_of(),
                 cur_col,
                 fallback_scope,
             )
+            break
         }
     }
     s.tabs[idx].cursor_scope = move found_scope
@@ -1817,7 +1943,8 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             let base = if !extend && hi > lo { lo } else { s.tabs[idx].cursor }
             let (ln, _) = s.tabs[idx].buf.offset_to_line_col(base)
             let next_pos = if ln > 0u64 {
-                s.tabs[idx].buf.line_col_to_offset(ln - 1u64, s.tabs[idx].preferred_col)
+                let prev_ln = bloodpad.folding.prev_visible_line(ln, s.tabs[idx].fold_hidden.view_of())
+                s.tabs[idx].buf.line_col_to_offset(prev_ln, s.tabs[idx].preferred_col)
             } else {
                 s.tabs[idx].preferred_col = 0u64
                 0u64
@@ -1833,9 +1960,10 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             let (lo, hi) = selection_range(s.tabs[idx])
             let base = if !extend && hi > lo { hi } else { s.tabs[idx].cursor }
             let (ln, _) = s.tabs[idx].buf.offset_to_line_col(base)
-            let max_ln = if s.tabs[idx].buf.total_lines > 0u64 { s.tabs[idx].buf.total_lines - 1u64 } else { 0u64 }
-            let next_pos = if ln < max_ln {
-                s.tabs[idx].buf.line_col_to_offset(ln + 1u64, s.tabs[idx].preferred_col)
+            let total = s.tabs[idx].buf.total_lines
+            let next_ln = bloodpad.folding.next_visible_line(ln, total, s.tabs[idx].fold_hidden.view_of())
+            let next_pos = if next_ln > ln {
+                s.tabs[idx].buf.line_col_to_offset(next_ln, s.tabs[idx].preferred_col)
             } else {
                 let end_off = s.tabs[idx].buf.total_bytes
                 let (_, ec) = s.tabs[idx].buf.offset_to_line_col(end_off)
@@ -1908,9 +2036,19 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             if s.active_tab >= s.tabs.len() { return }
             let idx = s.active_tab
             let step = if s.viewport_rows > 4u64 { s.viewport_rows - 2u64 } else { 10u64 }
+            let total = s.tabs[idx].buf.total_lines
             let (ln, _) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
-            let next_ln = if ln >= step { ln - step } else { 0u64 }
-            s.tabs[idx].scroll_line = if s.tabs[idx].scroll_line >= step { s.tabs[idx].scroll_line - step } else { 0u64 }
+            let next_ln = if s.tabs[idx].fold_hidden.is_empty() {
+                s.tabs[idx].scroll_line = if s.tabs[idx].scroll_line >= step { s.tabs[idx].scroll_line - step } else { 0u64 }
+                if ln >= step { ln - step } else { 0u64 }
+            } else {
+                let cv = bloodpad.folding.logical_to_visible(ln, s.tabs[idx].fold_hidden.view_of())
+                let sv = bloodpad.folding.logical_to_visible(s.tabs[idx].scroll_line, s.tabs[idx].fold_hidden.view_of())
+                let nsv = if sv >= step { sv - step } else { 0u64 }
+                s.tabs[idx].scroll_line = bloodpad.folding.visible_to_logical(nsv, total, s.tabs[idx].fold_hidden.view_of())
+                let ncv = if cv >= step { cv - step } else { 0u64 }
+                bloodpad.folding.visible_to_logical(ncv, total, s.tabs[idx].fold_hidden.view_of())
+            }
             if s.tabs[idx].buf.is_paged() { s.tabs[idx].needs_prefetch = true }
             let next_pos = s.tabs[idx].buf.line_col_to_offset(next_ln, s.tabs[idx].preferred_col)
             s.tabs[idx].cursor = next_pos
@@ -1921,12 +2059,25 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             if s.active_tab >= s.tabs.len() { return }
             let idx = s.active_tab
             let step = if s.viewport_rows > 4u64 { s.viewport_rows - 2u64 } else { 10u64 }
-            let max_ln = if s.tabs[idx].buf.total_lines > 0u64 { s.tabs[idx].buf.total_lines - 1u64 } else { 0u64 }
+            let total = s.tabs[idx].buf.total_lines
+            let max_ln = if total > 0u64 { total - 1u64 } else { 0u64 }
             let (ln, _) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
-            let next_ln = if ln + step < max_ln { ln + step } else { max_ln }
-            let max_scroll = if max_ln >= s.viewport_rows / 2u64 { max_ln - s.viewport_rows / 2u64 } else { 0u64 }
-            let ns = s.tabs[idx].scroll_line + step
-            s.tabs[idx].scroll_line = if ns > max_scroll { max_scroll } else { ns }
+            let next_ln = if s.tabs[idx].fold_hidden.is_empty() {
+                let max_scroll = if max_ln >= s.viewport_rows / 2u64 { max_ln - s.viewport_rows / 2u64 } else { 0u64 }
+                let ns = s.tabs[idx].scroll_line + step
+                s.tabs[idx].scroll_line = if ns > max_scroll { max_scroll } else { ns }
+                if ln + step < max_ln { ln + step } else { max_ln }
+            } else {
+                let vis_total = bloodpad.folding.visible_line_count(total, s.tabs[idx].fold_hidden.view_of())
+                let max_v = if vis_total > 0u64 { vis_total - 1u64 } else { 0u64 }
+                let cv = bloodpad.folding.logical_to_visible(ln, s.tabs[idx].fold_hidden.view_of())
+                let sv = bloodpad.folding.logical_to_visible(s.tabs[idx].scroll_line, s.tabs[idx].fold_hidden.view_of())
+                let max_sv = if max_v >= s.viewport_rows / 2u64 { max_v - s.viewport_rows / 2u64 } else { 0u64 }
+                let nsv = if sv + step > max_sv { max_sv } else { sv + step }
+                s.tabs[idx].scroll_line = bloodpad.folding.visible_to_logical(nsv, total, s.tabs[idx].fold_hidden.view_of())
+                let ncv = if cv + step < max_v { cv + step } else { max_v }
+                bloodpad.folding.visible_to_logical(ncv, total, s.tabs[idx].fold_hidden.view_of())
+            }
             if s.tabs[idx].buf.is_paged() { s.tabs[idx].needs_prefetch = true }
             let next_pos = s.tabs[idx].buf.line_col_to_offset(next_ln, s.tabs[idx].preferred_col)
             s.tabs[idx].cursor = next_pos
@@ -2039,20 +2190,23 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             if s.active_tab >= s.tabs.len() { return }
             let idx = s.active_tab
             let total = s.tabs[idx].buf.total_lines
+            let has_folds = !s.tabs[idx].fold_hidden.is_empty()
+            let vis_total = if has_folds { bloodpad.folding.visible_line_count(total, s.tabs[idx].fold_hidden.view_of()) } else { total }
             let max_top = if s.settings.scroll_past_end {
-                if total > 1u64 { total - 1u64 } else { 0u64 }
+                if vis_total > 1u64 { vis_total - 1u64 } else { 0u64 }
             } else {
-                if total > s.viewport_rows { total - s.viewport_rows } else { 0u64 }
+                if vis_total > s.viewport_rows { vis_total - s.viewport_rows } else { 0u64 }
             }
-            let cur = s.tabs[idx].scroll_line
-            let next = if delta < 0 {
+            let cur_v = if has_folds { bloodpad.folding.logical_to_visible(s.tabs[idx].scroll_line, s.tabs[idx].fold_hidden.view_of()) } else { s.tabs[idx].scroll_line }
+            let next_v = if delta < 0 {
                 let back = (0 - delta).to_u64()
-                if cur > back { cur - back } else { 0u64 }
+                if cur_v > back { cur_v - back } else { 0u64 }
             } else {
                 let fwd = delta.to_u64()
-                if cur + fwd > max_top { max_top } else { cur + fwd }
+                if cur_v + fwd > max_top { max_top } else { cur_v + fwd }
             }
-            if next != cur {
+            let next = if has_folds { bloodpad.folding.visible_to_logical(next_v, total, s.tabs[idx].fold_hidden.view_of()) } else { next_v }
+            if next != s.tabs[idx].scroll_line {
                 s.tabs[idx].scroll_line = next
                 if s.tabs[idx].buf.is_paged() {
                     s.tabs[idx].needs_prefetch = true
@@ -2088,23 +2242,26 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             }
             if lines_delta != 0 {
                 let total = s.tabs[idx].buf.total_lines
+                let has_folds = !s.tabs[idx].fold_hidden.is_empty()
+                let vis_total = if has_folds { bloodpad.folding.visible_line_count(total, s.tabs[idx].fold_hidden.view_of()) } else { total }
                 let max_top = if s.settings.scroll_past_end {
-                    if total > 1u64 { total - 1u64 } else { 0u64 }
+                    if vis_total > 1u64 { vis_total - 1u64 } else { 0u64 }
                 } else {
-                    if total > s.viewport_rows { total - s.viewport_rows } else { 0u64 }
+                    if vis_total > s.viewport_rows { vis_total - s.viewport_rows } else { 0u64 }
                 }
-                let cur = s.tabs[idx].scroll_line
-                let next = if lines_delta < 0 {
+                let cur_v = if has_folds { bloodpad.folding.logical_to_visible(s.tabs[idx].scroll_line, s.tabs[idx].fold_hidden.view_of()) } else { s.tabs[idx].scroll_line }
+                let next_v = if lines_delta < 0 {
                     let back = (0 - lines_delta).to_u64()
-                    if cur > back { cur - back } else { 0u64 }
+                    if cur_v > back { cur_v - back } else { 0u64 }
                 } else {
                     let fwd = lines_delta.to_u64()
-                    if cur + fwd > max_top { max_top } else { cur + fwd }
+                    if cur_v + fwd > max_top { max_top } else { cur_v + fwd }
                 }
-                if next == 0u64 || next == max_top {
+                if next_v == 0u64 || next_v == max_top {
                     s.tabs[idx].scroll_px_acc = 0.0
                 }
-                if next != cur {
+                let next = if has_folds { bloodpad.folding.visible_to_logical(next_v, total, s.tabs[idx].fold_hidden.view_of()) } else { next_v }
+                if next != s.tabs[idx].scroll_line {
                     s.tabs[idx].scroll_line = next
                     if s.tabs[idx].buf.is_paged() {
                         s.tabs[idx].needs_prefetch = true
@@ -2141,8 +2298,16 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
         .ScrollToLine { line } => {
             if s.active_tab >= s.tabs.len() { return }
             let idx = s.active_tab
-            let max_top = if s.tabs[idx].buf.total_lines > 1u64 { s.tabs[idx].buf.total_lines - 1u64 } else { 0u64 }
-            let clamped = if line > max_top { max_top } else { line }
+            let total = s.tabs[idx].buf.total_lines
+            let clamped = if s.tabs[idx].fold_hidden.is_empty() {
+                let max_top = if total > 1u64 { total - 1u64 } else { 0u64 }
+                if line > max_top { max_top } else { line }
+            } else {
+                let vis_total = bloodpad.folding.visible_line_count(total, s.tabs[idx].fold_hidden.view_of())
+                let max_v = if vis_total > 1u64 { vis_total - 1u64 } else { 0u64 }
+                let clamped_v = if line > max_v { max_v } else { line }
+                bloodpad.folding.visible_to_logical(clamped_v, total, s.tabs[idx].fold_hidden.view_of())
+            }
             if clamped != s.tabs[idx].scroll_line {
                 s.tabs[idx].scroll_line = clamped
                 if s.tabs[idx].buf.is_paged() {
@@ -2795,6 +2960,11 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             let target_ln = if parsed_ln > 0u64 { parsed_ln - 1u64 } else { 0u64 }
             let max_ln = if s.tabs[idx].buf.total_lines > 0u64 { s.tabs[idx].buf.total_lines - 1u64 } else { 0u64 }
             let clamped_ln = if target_ln > max_ln { max_ln } else { target_ln }
+            if !s.tabs[idx].fold_hidden.is_empty() && bloodpad.folding.is_line_hidden(clamped_ln, s.tabs[idx].fold_hidden.view_of()) {
+                if bloodpad.folding.unfold_containing(mut s.tabs[idx].folded_starts, s.tabs[idx].fold_ranges.view_of(), clamped_ln) {
+                    rebuild_fold_hidden(mut s.tabs[idx])
+                }
+            }
             let half = s.viewport_rows / 3u64
             s.tabs[idx].scroll_line = if clamped_ln > half { clamped_ln - half } else { 0u64 }
             if s.tabs[idx].buf.is_paged() {
@@ -3011,6 +3181,83 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
         }
         .ToggleOvertype => {
             s.overtype = !s.overtype
+        }
+        // ---- Code Folding ----
+        .ToggleFoldAtLine { line } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            sync_tab_folds(mut s.tabs[idx], s.grammars.view_of())
+            match bloodpad.folding.toggle_fold_at_line(mut s.tabs[idx].folded_starts, s.tabs[idx].fold_ranges.view_of(), line) {
+                .Some(start_ln) => {
+                    rebuild_fold_hidden(mut s.tabs[idx])
+                    let now_folded = bloodpad.folding.is_folded_start(s.tabs[idx].folded_starts.view_of(), start_ln)
+                    let (cur_ln, _) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
+                    if now_folded && bloodpad.folding.is_line_hidden(cur_ln, s.tabs[idx].fold_hidden.view_of()) {
+                        let off = s.tabs[idx].buf.line_start_offset(start_ln)
+                        s.tabs[idx].cursor = off
+                        s.tabs[idx].anchor = off
+                        s.tabs[idx].preferred_col = 0u64
+                    }
+                    refresh_active_highlights(mut s)
+                    if now_folded {
+                        let hn = bloodpad.folding.hidden_lines_for_start(s.tabs[idx].fold_ranges.view_of(), start_ln)
+                        s.status_toast = "Folded Ln ${start_ln + 1u64} ($hn lines)"
+                    } else {
+                        s.status_toast = "Unfolded Ln ${start_ln + 1u64}"
+                    }
+                }
+                .None => {
+                    s.status_toast = "No foldable block at Ln ${line + 1u64}"
+                }
+            }
+        }
+        .ToggleFoldAtCursor => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let (cur_ln, _) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
+            reduce(mut s, .ToggleFoldAtLine { line: cur_ln })
+        }
+        .FoldAll => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            sync_tab_folds(mut s.tabs[idx], s.grammars.view_of())
+            s.tabs[idx].folded_starts = bloodpad.folding.fold_all(s.tabs[idx].fold_ranges.view_of())
+            rebuild_fold_hidden(mut s.tabs[idx])
+            let (cur_ln, _) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
+            if bloodpad.folding.is_line_hidden(cur_ln, s.tabs[idx].fold_hidden.view_of()) {
+                let vis = bloodpad.folding.logical_to_visible(cur_ln, s.tabs[idx].fold_hidden.view_of())
+                let vis_ln = bloodpad.folding.visible_to_logical(vis, s.tabs[idx].buf.total_lines, s.tabs[idx].fold_hidden.view_of())
+                let off = s.tabs[idx].buf.line_start_offset(vis_ln)
+                s.tabs[idx].cursor = off
+                s.tabs[idx].anchor = off
+            }
+            refresh_active_highlights(mut s)
+            s.status_toast = "Folded all (${s.tabs[idx].folded_starts.len()} block(s))"
+        }
+        .UnfoldAll => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            s.tabs[idx].folded_starts.clear()
+            rebuild_fold_hidden(mut s.tabs[idx])
+            refresh_active_highlights(mut s)
+            s.status_toast = "Unfolded all blocks"
+        }
+        .FoldLevel { level } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            sync_tab_folds(mut s.tabs[idx], s.grammars.view_of())
+            s.tabs[idx].folded_starts = bloodpad.folding.fold_level(s.tabs[idx].fold_ranges.view_of(), level)
+            rebuild_fold_hidden(mut s.tabs[idx])
+            let (cur_ln, _) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
+            if bloodpad.folding.is_line_hidden(cur_ln, s.tabs[idx].fold_hidden.view_of()) {
+                let vis = bloodpad.folding.logical_to_visible(cur_ln, s.tabs[idx].fold_hidden.view_of())
+                let vis_ln = bloodpad.folding.visible_to_logical(vis, s.tabs[idx].buf.total_lines, s.tabs[idx].fold_hidden.view_of())
+                let off = s.tabs[idx].buf.line_start_offset(vis_ln)
+                s.tabs[idx].cursor = off
+                s.tabs[idx].anchor = off
+            }
+            refresh_active_highlights(mut s)
+            s.status_toast = "Folded level $level (${s.tabs[idx].folded_starts.len()} block(s))"
         }
         .ToggleShowLineNumbers => {
             s.settings.show_line_numbers = !s.settings.show_line_numbers
@@ -3431,6 +3678,13 @@ pub fn filter_palette_commands(
     push_pal(mut all, "View", "Toggle Line Numbers", "", s.settings.show_line_numbers, .ToggleShowLineNumbers)
     push_pal(mut all, "View", "Toggle Highlight Current Line", "", s.settings.highlight_current_line, .ToggleHighlightCurrentLine)
     push_pal(mut all, "View", "Toggle Status Bar", "", s.settings.show_status_bar, .ToggleShowStatusBar)
+    push_pal(mut all, "View", "Toggle Fold at Line", if std.os.macos() { "${opt_k}${mk}[" } else { "${mk}${sh_k}[" }, false, .ToggleFoldAtCursor)
+    push_pal(mut all, "View", "Fold All", "", false, .FoldAll)
+    push_pal(mut all, "View", "Unfold All", "", false, .UnfoldAll)
+    push_pal(mut all, "View", "Fold Level 1", "", false, .FoldLevel { level: 1u64 })
+    push_pal(mut all, "View", "Fold Level 2", "", false, .FoldLevel { level: 2u64 })
+    push_pal(mut all, "View", "Fold Level 3", "", false, .FoldLevel { level: 3u64 })
+    push_pal(mut all, "View", "Fold Level 4", "", false, .FoldLevel { level: 4u64 })
     push_pal(mut all, "View", "Toggle Insert / Overwrite Mode", "", s.overtype, .ToggleOvertype)
     push_pal(mut all, "View", "Cycle Line Endings (LF / CRLF / CR)", "", false, .CycleEol)
     push_pal(mut all, "View", "Zoom In", "${mk}=", false, .ZoomIn)

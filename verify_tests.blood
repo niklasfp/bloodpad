@@ -1822,3 +1822,156 @@ test "multi-tab search, Find in Files with glob and .git exclusion, bookmark-all
         assert st.active_tab == 1u64
     }
 }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct FoldMaskState {
+    pub mask: u8
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FoldMaskAct {
+    Toggle0
+    Toggle1
+    Toggle2
+    FoldAll
+    UnfoldAll
+}
+
+@derive(Copy)
+pub struct FoldMaskModel {
+    pub total_lines: u64
+}
+
+impl verify.Named<FoldMaskAct> for FoldMaskModel {
+    fn action_name(_m: FoldMaskModel, a: FoldMaskAct) -> str {
+        match a {
+            .Toggle0 => "toggle_0"
+            .Toggle1 => "toggle_1"
+            .Toggle2 => "toggle_2"
+            .FoldAll => "fold_all"
+            .UnfoldAll => "unfold_all"
+        }
+    }
+}
+
+impl verify.Model<FoldMaskState, FoldMaskAct> for FoldMaskModel {
+    fn init(_m: FoldMaskModel, mut out: Vec<FoldMaskState>) {
+        out.push(FoldMaskState { mask: 0u8 })
+    }
+
+    fn actions(_m: FoldMaskModel, _s: FoldMaskState, mut out: Vec<FoldMaskAct>) {
+        out.push(.Toggle0)
+        out.push(.Toggle1)
+        out.push(.Toggle2)
+        out.push(.FoldAll)
+        out.push(.UnfoldAll)
+    }
+
+    fn step(_m: FoldMaskModel, s: FoldMaskState, a: FoldMaskAct) -> Option<FoldMaskState> {
+        let next_mask: u8 = match a {
+            .Toggle0 => s.mask ^ 1u8
+            .Toggle1 => s.mask ^ 2u8
+            .Toggle2 => s.mask ^ 4u8
+            .FoldAll => 7u8
+            .UnfoldAll => 0u8
+        }
+        .Some(FoldMaskState { mask: next_mask })
+    }
+
+    fn check(m: FoldMaskModel, s: FoldMaskState, mut broken: Vec<verify.FailureId>) {
+        let ranges: [bloodpad.folding.FoldRange; 3] = [
+            bloodpad.folding.FoldRange { start_line: 0u64, end_line: 8u64, depth: 1u64 },
+            bloodpad.folding.FoldRange { start_line: 1u64, end_line: 4u64, depth: 2u64 },
+            bloodpad.folding.FoldRange { start_line: 5u64, end_line: 7u64, depth: 2u64 },
+        ]
+        let starts: Vec<u64> = []
+        if (s.mask & 1u8) != 0u8 { starts.push(ranges[0].start_line) }
+        if (s.mask & 2u8) != 0u8 { starts.push(ranges[1].start_line) }
+        if (s.mask & 4u8) != 0u8 { starts.push(ranges[2].start_line) }
+        let hidden = bloodpad.folding.build_hidden_spans(ranges[0u64..3u64], starts.view_of())
+        let vis_n = bloodpad.folding.visible_line_count(m.total_lines, hidden.view_of())
+        for v in 0u64..vis_n {
+            let lg = bloodpad.folding.visible_to_logical(v, m.total_lines, hidden.view_of())
+            if bloodpad.folding.is_line_hidden(lg, hidden.view_of()) {
+                broken.push(verify.FailureId.invariant("fold", .Custom("visible_maps_to_hidden")))
+                return
+            }
+            if bloodpad.folding.logical_to_visible(lg, hidden.view_of()) != v {
+                broken.push(verify.FailureId.invariant("fold", .Custom("vis_log_vis_mismatch")))
+                return
+            }
+        }
+        for lg in 0u64..m.total_lines {
+            if !bloodpad.folding.is_line_hidden(lg, hidden.view_of()) {
+                let v = bloodpad.folding.logical_to_visible(lg, hidden.view_of())
+                if bloodpad.folding.visible_to_logical(v, m.total_lines, hidden.view_of()) != lg {
+                    broken.push(verify.FailureId.invariant("fold", .Custom("log_vis_log_mismatch")))
+                    return
+                }
+            }
+        }
+    }
+}
+
+test "code folding preserves logical<->visible bijection, skips collapsed interiors on navigation, auto-unfolds on edit, and passes pkg/verify invariant" {
+    // 1. Brace/bracket folding + indentation folding (Python)
+    let code = "fn outer() {\n    let a = [\n        1,\n        2,\n    ]\n    if a.len() > 0 {\n        foo()\n    }\n}\nlet tail = 99\n"
+    let buf = bloodpad.buffer.TextBuffer.from_str(code)
+    let ranges = bloodpad.folding.compute_fold_ranges(buf, "source.blood", 1000u64)
+    assert ranges.len() == 3u64
+    assert ranges[0].start_line == 0u64 && ranges[0].end_line == 8u64 && ranges[0].depth == 1u64
+    assert ranges[1].start_line == 1u64 && ranges[1].end_line == 4u64 && ranges[1].depth == 2u64
+    assert ranges[2].start_line == 5u64 && ranges[2].end_line == 7u64 && ranges[2].depth == 2u64
+
+    let py = "def calc(x):\n    if x > 0:\n        return x\n    return 0\n\nprint(calc(5))\n"
+    let py_buf = bloodpad.buffer.TextBuffer.from_str(py)
+    let py_ranges = bloodpad.folding.compute_fold_ranges(py_buf, "source.python", 1000u64)
+    assert py_ranges.len() >= 2u64
+    assert py_ranges[0].start_line == 0u64 && py_ranges[0].end_line == 3u64
+
+    // 2. Formal pkg/verify exhaustive invariant check over ALL 2^3 = 8 fold subsets of `ranges`:
+    //    `logical <-> visible` bijection holds for every unhidden line & every visible row!
+    let fold_sp = verify.spec<FoldMaskModel, FoldMaskState, FoldMaskAct>(FoldMaskModel { total_lines: buf.total_lines })
+    let fold_space = fold_sp.explore(verify.ExploreOptions { name: "bloodpad_fold_bijection", deadlock: true })
+    assert fold_space.states_len() == 8u64
+
+    // 3. Editor reducer: FoldLevel(2), caret skips collapsed interiors, and edit auto-unfolds!
+    let st = bloodpad.state.state_with_tab("fold.blood", "", bloodpad.buffer.TextBuffer.from_str(code))
+    bloodpad.state.reduce(mut st, .FoldLevel { level: 2u64 })
+    assert st.tabs[0].folded_starts.len() == 2u64
+    assert bloodpad.folding.is_folded_start(st.tabs[0].folded_starts.view_of(), 1u64)
+    assert bloodpad.folding.is_folded_start(st.tabs[0].folded_starts.view_of(), 5u64)
+    assert !bloodpad.folding.is_folded_start(st.tabs[0].folded_starts.view_of(), 0u64)
+
+    // Place caret on folded header Ln 1, press MoveDown -> skips collapsed lines 2..4 straight to Ln 5!
+    bloodpad.state.reduce(mut st, .ClickPosition { line: 1u64, col: 0u64, extend: false })
+    bloodpad.state.reduce(mut st, .MoveDown { extend: false })
+    let (ln_after_dn, _) = st.tabs[0].buf.offset_to_line_col(st.tabs[0].cursor)
+    assert ln_after_dn == 5u64
+    // MoveDown again skips lines 6..7 straight to Ln 8!
+    bloodpad.state.reduce(mut st, .MoveDown { extend: false })
+    let (ln_after_dn2, _) = st.tabs[0].buf.offset_to_line_col(st.tabs[0].cursor)
+    assert ln_after_dn2 == 8u64
+    // MoveUp jumps cleanly back to Ln 5!
+    bloodpad.state.reduce(mut st, .MoveUp { extend: false })
+    let (ln_after_up, _) = st.tabs[0].buf.offset_to_line_col(st.tabs[0].cursor)
+    assert ln_after_up == 5u64
+
+    // Go to hidden interior Ln 3 (1-based "4") -> auto-unfolds the Ln 1 block!
+    bloodpad.state.reduce(mut st, .OpenGoToLine)
+    bloodpad.state.reduce(mut st, .SetGoToInput { text: "4" })
+    bloodpad.state.reduce(mut st, .SubmitGoToLine)
+    assert !bloodpad.folding.is_folded_start(st.tabs[0].folded_starts.view_of(), 1u64)
+
+    // Fold All -> edit inside folded block via cursor offset -> auto-unfolds!
+    bloodpad.state.reduce(mut st, .FoldAll)
+    assert st.tabs[0].folded_starts.len() == 3u64
+    st.tabs[0].cursor = st.tabs[0].buf.line_start_offset(6u64)
+    st.tabs[0].anchor = st.tabs[0].cursor
+    bloodpad.state.reduce(mut st, .InsertText { text: "// note\n" })
+    assert !bloodpad.folding.is_line_hidden(6u64, st.tabs[0].fold_hidden.view_of())
+
+    bloodpad.state.reduce(mut st, .UnfoldAll)
+    assert st.tabs[0].folded_starts.is_empty()
+    assert st.tabs[0].fold_hidden.is_empty()
+}

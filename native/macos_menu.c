@@ -521,6 +521,18 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     bp_add_item(view_menu, "Highlight Current Line", "", 0UL, 84u);
     bp_add_item(view_menu, "Show Status Bar", "", 0UL, 85u);
     bp_add_sep(view_menu);
+    id fold_menu = bp_make_menu("Code Folding");
+    bp_add_item(fold_menu, "Toggle Fold at Line", "[", BP_MOD_COMMAND | BP_MOD_OPTION, 151u);
+    bp_add_sep(fold_menu);
+    bp_add_item(fold_menu, "Fold All", "", 0UL, 152u);
+    bp_add_item(fold_menu, "Unfold All", "", 0UL, 153u);
+    bp_add_sep(fold_menu);
+    bp_add_item(fold_menu, "Fold Level 1", "", 0UL, 154u);
+    bp_add_item(fold_menu, "Fold Level 2", "", 0UL, 155u);
+    bp_add_item(fold_menu, "Fold Level 3", "", 0UL, 156u);
+    bp_add_item(fold_menu, "Fold Level 4", "", 0UL, 157u);
+    bp_attach_submenu(view_menu, "Code Folding", fold_menu);
+    bp_add_sep(view_menu);
 
     id theme_menu = bp_make_menu("Theme");
     bp_add_item(theme_menu, "Obsidian Dark", "", 0UL, 100u);

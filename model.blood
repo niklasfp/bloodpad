@@ -187,6 +187,12 @@ pub struct TabDoc {
     pub hl_valid: bool
     pub hl_lines: Vec<CachedHighlightLine>
     pub cursor_scope: str
+    // Code folding state
+    pub fold_ranges: Vec<bloodpad.folding.FoldRange> = []
+    pub folded_starts: Vec<u64> = []
+    pub fold_hidden: Vec<bloodpad.folding.HiddenSpan> = []
+    pub fold_rev: u64 = 18446744073709551615u64
+    pub fold_grammar: u64 = 18446744073709551615u64
 }
 
 /// One installed system font family discovered from the OS font catalog.
@@ -508,6 +514,12 @@ pub enum Msg {
     ToggleWhitespace
     ToggleMinimap
     ToggleOvertype
+    // Code Folding
+    ToggleFoldAtLine { line: u64 }
+    ToggleFoldAtCursor
+    FoldAll
+    UnfoldAll
+    FoldLevel { level: u64 }
     ToggleShowLineNumbers
     ToggleHighlightCurrentLine
     ToggleMatchBrackets
