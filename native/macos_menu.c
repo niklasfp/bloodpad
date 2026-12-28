@@ -838,6 +838,16 @@ uint64_t bloodpad_sys_ram_mb(void) {
     return 0u;
 }
 
+uint64_t bloodpad_sys_cpu_brand(uint8_t *out_buf, size_t out_cap) {
+    if (!out_buf || out_cap < 2u) return 0u;
+    size_t len = out_cap - 1u;
+    if (sysctlbyname("machdep.cpu.brand_string", out_buf, &len, NULL, 0) == 0 && len > 0u) {
+        while (len > 0u && out_buf[len - 1u] == 0u) len--;
+        return (uint64_t)len;
+    }
+    return 0u;
+}
+
 static int bp_str_contains_ci(const char *hay, const char *needle) {
     if (!hay || !needle || !*needle) return 0;
     for (const char *h = hay; *h; h++) {
@@ -987,6 +997,12 @@ uint64_t bloodpad_sys_list_fonts(uint8_t *out_buf, size_t out_cap) {
     return 0u;
 }
 
+uint64_t bloodpad_sys_cpu_brand(uint8_t *out_buf, size_t out_cap) {
+    (void)out_buf;
+    (void)out_cap;
+    return 0u;
+}
+
 #else
 
 uint64_t bloodpad_sys_exe_size_bytes(void) { return 0u; }
@@ -997,6 +1013,11 @@ uint64_t bloodpad_sys_cpu_sys_us(void) { return 0u; }
 uint32_t bloodpad_sys_cpu_cores(void) { return 1u; }
 uint64_t bloodpad_sys_ram_mb(void) { return 0u; }
 uint64_t bloodpad_sys_list_fonts(uint8_t *out_buf, size_t out_cap) {
+    (void)out_buf;
+    (void)out_cap;
+    return 0u;
+}
+uint64_t bloodpad_sys_cpu_brand(uint8_t *out_buf, size_t out_cap) {
     (void)out_buf;
     (void)out_cap;
     return 0u;

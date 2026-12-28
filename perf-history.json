@@ -1,0 +1,31 @@
+{
+  "primary_machine_id": "macos:apple-m2-pro:12c:32gb",
+  "machines": [
+    {
+      "machine_id": "macos:apple-m2-pro:12c:32gb",
+      "machine_label": "Apple M2 Pro (12 cores, 32 GiB, macOS)",
+      "baseline_idx": 0,
+      "runs": [
+        {
+          "label": "Tier 1 Baseline",
+          "timestamp": "2026-12-28 09:12 UTC",
+          "git_sha": "f34c4f1",
+          "toolchain": "blood 0.0.25",
+          "is_baseline": true,
+          "cold_ttfr_us": 84151,
+          "warm_ttfr_us": 20082,
+          "startup_fp_bytes": 1786192,
+          "mem_100mb_fp_bytes": 21463424,
+          "gpu_session_fp_bytes": 89850624,
+          "exe_bytes": 4195834,
+          "src_bytes": 1138656,
+          "code_frame_us": 3743,
+          "scroll_50mb_us": 3335,
+          "aurora_frame_us": 4940,
+          "syntax_lps": 345811,
+          "piece_seq_ns": 35
+        }
+      ]
+    }
+  ]
+}

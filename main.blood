@@ -118,6 +118,9 @@ pub fn main() -> u8 {
         let want_search_langs = false
         let want_sync_linguist = false
         let perf_report_out = ""
+        let perf_label = ""
+        let perf_baseline = false
+        let perf_record = true
         let audit_out = ""
         let snap_out = ""
         let snap_scene = "obsidian-blood"
@@ -153,6 +156,15 @@ pub fn main() -> u8 {
                     perf_report_out = "perf-report.html"
                     i += 1u64
                 }
+            } else if a == "--perf-label" && i + 1u64 < args.len() {
+                perf_label = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--perf-baseline" {
+                perf_baseline = true
+                i += 1u64
+            } else if a == "--perf-no-record" {
+                perf_record = false
+                i += 1u64
             } else if a == "--install-grammar" && i + 1u64 < args.len() {
                 install_grammar_path = args[i + 1u64].clone()
                 i += 2u64
@@ -331,7 +343,11 @@ pub fn main() -> u8 {
         }
 
         if !perf_report_out.is_empty() {
-            return bloodpad.perf_report.generate_html_report(perf_report_out)
+            return bloodpad.perf_report.generate_html_report_with_opts(perf_report_out, bloodpad.perf_report.PerfReportOptions {
+                label: perf_label
+                set_baseline: perf_baseline
+                record_history: perf_record
+            })
         }
 
         if bench_mb > 0u64 {

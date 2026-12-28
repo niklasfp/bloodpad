@@ -9,6 +9,7 @@ pub extern service SysTelemetry {
     fn cpu_sys_us() -> u64 = "bloodpad_sys_cpu_sys_us"
     fn cpu_cores() -> u32 = "bloodpad_sys_cpu_cores"
     fn ram_mb() -> u64 = "bloodpad_sys_ram_mb"
+    fn cpu_brand(mut out: [u8]) -> u64 = "bloodpad_sys_cpu_brand"
 }
 
 priv struct FileSizeEntry {
@@ -574,12 +575,589 @@ priv fn push_large_svg(mut html: std.bytes.Bytes, large: [LargeMetric]) {
     html.push_str("</svg>\n")
 }
 
+/// Persistent performance snapshot recorded in `perf-history.json` alongside `perf-report.html`.
+@derive(std.Json, Eq)
+pub struct PerfSnapshot {
+    pub label: str = ""
+    pub timestamp: str = ""
+    pub git_sha: str = ""
+    pub toolchain: str = ""
+    pub is_baseline: bool = false
+    pub cold_ttfr_us: u64 = 0u64
+    pub warm_ttfr_us: u64 = 0u64
+    pub startup_fp_bytes: u64 = 0u64
+    pub mem_100mb_fp_bytes: u64 = 0u64
+    pub gpu_session_fp_bytes: u64 = 0u64
+    pub exe_bytes: u64 = 0u64
+    pub src_bytes: u64 = 0u64
+    pub code_frame_us: u64 = 0u64
+    pub scroll_50mb_us: u64 = 0u64
+    pub aurora_frame_us: u64 = 0u64
+    pub syntax_lps: u64 = 0u64
+    pub piece_seq_ns: u64 = 0u64
+}
+
+/// Isolated per-machine time series so runs from different hardware are never compared against each other.
+@derive(std.Json, Eq)
+pub struct PerfMachineSeries {
+    pub machine_id: str = ""
+    pub machine_label: str = ""
+    pub baseline_idx: u64 = 0u64
+    pub runs: Vec<PerfSnapshot> = []
+}
+
+/// Time-series history persisted atomically to `perf-history.json`, partitioned strictly by hardware profile.
+@derive(std.Json, Eq)
+pub struct PerfHistory {
+    pub primary_machine_id: str = ""
+    pub machines: Vec<PerfMachineSeries> = []
+}
+
+/// Detects the canonical machine fingerprint `(machine_id, machine_label)` for same-machine comparisons.
+pub fn detect_machine_identity() -> (str, str) needs { SysTelemetry } {
+    let raw_buf = Vec.filled<u8>(256u64, 0u8)
+    let sl = raw_buf.items.slice_mut(0u64, 256u64)
+    let bn = SysTelemetry.cpu_brand(mut sl)
+    let brand = if bn > 0u64 {
+        let clamped = if bn > 256u64 { 256u64 } else { bn }
+        bloodpad.buffer.bytes_to_utf8_lossy(raw_buf.view_of()[0u64..clamped]).trim()
+    } else {
+        ""
+    }
+    let os_slug = if std.os.macos() { "macos" } else if std.os.windows() { "windows" } else { "linux" }
+    let os_pretty = if std.os.macos() { "macOS" } else if std.os.windows() { "Windows" } else { "Linux" }
+    let cores = SysTelemetry.cpu_cores()
+    let ram_gb = (SysTelemetry.ram_mb() + 512u64) / 1024u64
+    let eff_brand = if brand.is_empty() { "${os_pretty} CPU" } else { brand }
+
+    let slug_b = std.bytes.Bytes.with_capacity(eff_brand.len() + 32u64)
+    slug_b.push_str(os_slug)
+    slug_b.push_byte(':')
+    let prev_dash = false
+    for i in 0u64..eff_brand.len() {
+        let b = eff_brand.byte(i)
+        let lo = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if (lo >= 'a' && lo <= 'z') || (lo >= '0' && lo <= '9') {
+            slug_b.push_byte(lo)
+            prev_dash = false
+        } else if !prev_dash {
+            slug_b.push_byte('-')
+            prev_dash = true
+        }
+    }
+    let slug_s = bloodpad.buffer.bytes_to_utf8_lossy(slug_b.view_of())
+    let id = "${slug_s}:${cores}c:${ram_gb}gb"
+    let label = "${eff_brand} (${cores} cores, ${ram_gb} GiB, ${os_pretty})"
+    (move id, move label)
+}
+
+/// Resolves the sibling `perf-history.json` path next to `report_out_path`.
+pub fn history_path_for_report(report_out_path: str) -> str {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(report_out_path)?)
+    } catch {
+        NotFound => .None
+    }
+    match parent_opt {
+        .Some(dir) => if dir.is_empty() || dir == "." { "perf-history.json" } else { std.path.join(dir, "perf-history.json") }
+        .None => "perf-history.json"
+    }
+}
+
+/// Loads `PerfHistory` from disk (returning an empty history if missing or invalid).
+pub fn load_history(path: str) -> PerfHistory needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let .Some(raw) = raw_opt else { return PerfHistory {} }
+    try {
+        std.json.decode<PerfHistory>(raw)?
+    } catch {
+        std.json.Bad { .. } => PerfHistory {}
+    }
+}
+
+/// Saves `PerfHistory` atomically as pretty-printed JSON.
+pub fn save_history(path: str, hist: PerfHistory) -> bool needs { std.sys.Fs } {
+    let raw = std.json.encode(hist)
+    let pretty_opt: Option<str> = try {
+        .Some(std.json.format_pretty(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let json = pretty_opt ?? raw
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(json).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Appends or updates `snap` strictly inside the matching `machine_id` series of `hist`:
+/// - Runs from different hardware are stored in separate `PerfMachineSeries` buckets and never cross-compared.
+/// - First run on a machine (or `set_baseline == true`) pins that machine's baseline.
+/// - When `set_baseline == true` (or `primary_machine_id` is empty), pins `primary_machine_id = machine_id`.
+/// - Re-running with the exact same `(label, git_sha)` as the machine's latest run updates it in place.
+/// - Caps stored history per machine at 60 runs while always keeping the pinned baseline.
+pub fn record_history_snapshot(
+    mut hist: PerfHistory,
+    machine_id: str,
+    machine_label: str,
+    move snap: PerfSnapshot,
+    set_baseline: bool,
+) -> u64 {
+    if hist.primary_machine_id.is_empty() || set_baseline {
+        hist.primary_machine_id = machine_id.clone()
+    }
+    let found_mi: Option<u64> = for mi in 0u64..hist.machines.len() {
+        if hist.machines[mi].machine_id == machine_id {
+            break .Some(mi)
+        }
+    } else {
+        .None
+    }
+    let mi = match found_mi {
+        .Some(idx) => {
+            hist.machines[idx].machine_label = machine_label.clone()
+            idx
+        }
+        .None => {
+            hist.machines.push(PerfMachineSeries {
+                machine_id: machine_id.clone()
+                machine_label: machine_label.clone()
+                baseline_idx: 0u64
+                runs: []
+            })
+            hist.machines.len() - 1u64
+        }
+    }
+
+    let make_base = set_baseline || hist.machines[mi].runs.is_empty()
+    if make_base {
+        for i in 0u64..hist.machines[mi].runs.len() {
+            hist.machines[mi].runs[i].is_baseline = false
+        }
+        snap.is_baseline = true
+    }
+
+    let n = hist.machines[mi].runs.len()
+    let same_as_last = n > 0u64 && hist.machines[mi].runs[n - 1u64].label == snap.label && hist.machines[mi].runs[n - 1u64].git_sha == snap.git_sha
+    if same_as_last {
+        let last = n - 1u64
+        let preserve_base = hist.machines[mi].runs[last].is_baseline || make_base
+        snap.is_baseline = preserve_base
+        hist.machines[mi].runs[last] = move snap
+        if preserve_base { hist.machines[mi].baseline_idx = last }
+    } else {
+        hist.machines[mi].runs.push(move snap)
+        let new_last = hist.machines[mi].runs.len() - 1u64
+        if make_base { hist.machines[mi].baseline_idx = new_last }
+    }
+
+    // Cap at 60 runs per machine while preserving the pinned baseline at index 0 if pruning old points.
+    if hist.machines[mi].runs.len() > 60u64 {
+        let b_idx = if hist.machines[mi].baseline_idx < hist.machines[mi].runs.len() { hist.machines[mi].baseline_idx } else { 0u64 }
+        let pruned: Vec<PerfSnapshot> = Vec.with_capacity(60u64)
+        let drop_n = hist.machines[mi].runs.len() - 60u64
+        let kept_base = false
+        for i in 0u64..hist.machines[mi].runs.len() {
+            if i == b_idx && i < drop_n {
+                pruned.push(hist.machines[mi].runs[i].clone())
+                hist.machines[mi].baseline_idx = 0u64
+                kept_base = true
+            } else if i >= drop_n {
+                if kept_base && pruned.len() >= 60u64 { continue }
+                if i == b_idx { hist.machines[mi].baseline_idx = pruned.len() }
+                pruned.push(hist.machines[mi].runs[i].clone())
+            }
+        }
+        hist.machines[mi].runs = move pruned
+    }
+
+    if hist.machines[mi].baseline_idx >= hist.machines[mi].runs.len() {
+        hist.machines[mi].baseline_idx = 0u64
+    }
+    if hist.machines[mi].runs.len() > 0u64 {
+        hist.machines[mi].runs[hist.machines[mi].baseline_idx].is_baseline = true
+    }
+    mi
+}
+
+/// Formats a signed percentage delta between `cur` and `base`, returning `(text, css_class)`.
+/// `lower_is_better == true` marks negative deltas green (`ok`) and >+3% regressions amber/red (`reg`).
+pub fn format_delta_pct(cur: u64, base: u64, lower_is_better: bool) -> (str, str) {
+    if base == 0u64 || cur == base {
+        return ("0.0%", "flat")
+    }
+    let diff = if cur > base { cur - base } else { base - cur }
+    let pct_x10 = (diff * 1000u64) / base
+    let whole = pct_x10 / 10u64
+    let frac = pct_x10 % 10u64
+    let sign = if cur > base { "+" } else { "−" }
+    let txt = "${sign}${whole}.${frac}%"
+    if pct_x10 < 10u64 {
+        return (move txt, "flat")
+    }
+    let improved = if lower_is_better { cur < base } else { cur > base }
+    let cls = if improved {
+        "ok"
+    } else if pct_x10 >= 50u64 {
+        "reg"
+    } else {
+        "warn"
+    }
+    (move txt, cls)
+}
+
+priv fn escape_html_text(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '&' { out.push_str("&amp;") }
+        else if b == '<' { out.push_str("&lt;") }
+        else if b == '>' { out.push_str("&gt;") }
+        else if b == '"' { out.push_str("&quot;") }
+        else { out.push_byte(b) }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn detect_git_short_sha() -> str needs { std.sys.Process } {
+    let res: Option<str> = try {
+        let cmd = std.sys.Command {
+            program: "git"
+            args: ["rev-parse", "--short", "HEAD"]
+            cwd: ""
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 2_000_000_000u64
+        }
+        let out = std.sys.Process.run(cmd)?
+        let s = out.stdout.trim()
+        if !s.is_empty() && s.len() <= 16u64 { .Some(move s) } else { .None }
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.sys.Nonzero { .. } => .None
+    }
+    res ?? bloodpad.model.BUILD_GIT_SHA
+}
+
+priv fn current_utc_stamp() -> str needs { std.sys.Clock } {
+    let ts = std.time.Timestamp { ns: std.time.wall_ns() }
+    let dt = std.time.utc(ts)
+    let raw = std.time.format_datetime_utc(dt)
+    if raw.len() >= 16u64 {
+        let v: view str = raw[0u64..16u64]
+        "${v.to_owned().replace("T", " ")} UTC"
+    } else {
+        raw
+    }
+}
+
+priv struct TsSeries {
+    name: str
+    color: str
+    vals: Vec<u64>
+}
+
+/// Renders one pure-SVG multi-series time-series chart with baseline reference line,
+/// trend polylines, baseline/latest markers, and delta pill.
+pub fn push_timeseries_chart_svg(
+    mut html: std.bytes.Bytes,
+    title: str,
+    unit: str,
+    div: u64,
+    labels: [str],
+    baseline_idx: u64,
+    series: [TsSeries],
+    lower_is_better: bool,
+    ref_budget_raw: u64,
+    ref_budget_label: str,
+) {
+    let w: u64 = 480u64
+    let h: u64 = 204u64
+    let pad_l: u64 = 56u64
+    let pad_r: u64 = 18u64
+    let pad_t: u64 = 38u64
+    let pad_b: u64 = 38u64
+    let plot_w = w - pad_l - pad_r
+    let plot_h = h - pad_t - pad_b
+    let n = labels.len()
+
+    let max_v: u64 = if ref_budget_raw > 0u64 { ref_budget_raw } else { div }
+    for si in 0u64..series.len() {
+        for vi in 0u64..series[si].vals.len() {
+            if series[si].vals[vi] > max_v { max_v = series[si].vals[vi] }
+        }
+    }
+    let scale_max = (max_v * 120u64) / 100u64
+    if scale_max == 0u64 { scale_max = 1u64 }
+
+    let latest_s = if series.len() > 0u64 && n > 0u64 {
+        fmt_fixed2(series[0].vals[n - 1u64], div)
+    } else {
+        "0.00"
+    }
+    let (delta_txt, delta_cls) = if series.len() > 0u64 && n > 1u64 && baseline_idx < n {
+        format_delta_pct(series[0].vals[n - 1u64], series[0].vals[baseline_idx], lower_is_better)
+    } else {
+        ("Baseline", "base")
+    }
+    let delta_col = if delta_cls == "ok" {
+        "#34d399"
+    } else if delta_cls == "reg" {
+        "#fb7185"
+    } else if delta_cls == "warn" {
+        "#fbbf24"
+    } else if delta_cls == "base" {
+        "#38bdf8"
+    } else {
+        "#94a3b8"
+    }
+
+    html.push_str("<div class=\"ts-card\">\n")
+    html.push_str("  <div class=\"ts-hdr\"><span class=\"ts-title\">${escape_html_text(title)}</span><span class=\"ts-val\">${latest_s} ${unit} <span class=\"ts-delta\" style=\"color:${delta_col}\">${delta_txt}</span></span></div>\n")
+    html.push_str("  <svg viewBox=\"0 0 ${w} ${h}\" class=\"ts-svg\" role=\"img\" aria-label=\"${escape_html_text(title)}\">\n")
+    html.push_str("  <rect x=\"0\" y=\"0\" width=\"${w}\" height=\"${h}\" rx=\"8\" fill=\"#111520\"/>\n")
+
+    // Horizontal Y gridlines (0%, 50%, 100%)
+    for gi in 0u64..3u64 {
+        let tick_v = (scale_max * gi) / 2u64
+        let y = pad_t + plot_h - (tick_v * plot_h) / scale_max
+        html.push_str("  <line x1=\"${pad_l}\" y1=\"${y}\" x2=\"${w - pad_r}\" y2=\"${y}\" stroke=\"#202636\" stroke-width=\"1\"/>\n")
+        html.push_str("  <text x=\"${pad_l - 6u64}\" y=\"${y + 3u64}\" text-anchor=\"end\" fill=\"#6f7c96\" font-size=\"9.5\" font-family=\"ui-monospace,Menlo,monospace\">${fmt_fixed2(tick_v, div)}</text>\n")
+    }
+
+    // Optional reference budget line (e.g. 120 Hz = 8.33 ms)
+    if ref_budget_raw > 0u64 && ref_budget_raw <= scale_max {
+        let by = pad_t + plot_h - (ref_budget_raw * plot_h) / scale_max
+        html.push_str("  <line x1=\"${pad_l}\" y1=\"${by}\" x2=\"${w - pad_r}\" y2=\"${by}\" stroke=\"#34d399\" stroke-width=\"1\" stroke-dasharray=\"3 3\" opacity=\"0.7\"/>\n")
+        html.push_str("  <text x=\"${w - pad_r - 2u64}\" y=\"${by - 4u64}\" text-anchor=\"end\" fill=\"#34d399\" font-size=\"9\" font-family=\"ui-monospace,Menlo,monospace\">${escape_html_text(ref_budget_label)}</text>\n")
+    }
+
+    // Primary series dashed baseline horizontal reference line
+    if series.len() > 0u64 && baseline_idx < series[0].vals.len() {
+        let bv = series[0].vals[baseline_idx]
+        let by = pad_t + plot_h - (bv * plot_h) / scale_max
+        html.push_str("  <line x1=\"${pad_l}\" y1=\"${by}\" x2=\"${w - pad_r}\" y2=\"${by}\" stroke=\"${series[0].color}\" stroke-width=\"1\" stroke-dasharray=\"4 4\" opacity=\"0.45\"/>\n")
+    }
+
+    // Draw each series
+    for si in 0u64..series.len() {
+        let ser = series[si]
+        if ser.vals.len() == 0u64 { continue }
+        let pts = std.bytes.Bytes.with_capacity(256u64)
+        for i in 0u64..ser.vals.len() {
+            let x = if n <= 1u64 {
+                pad_l + plot_w / 2u64
+            } else {
+                pad_l + (i * plot_w) / (n - 1u64)
+            }
+            let y = pad_t + plot_h - (ser.vals[i] * plot_h) / scale_max
+            if i > 0u64 { pts.push_byte(' ') }
+            pts.push_str("${x},${y}")
+        }
+        let pts_s = bloodpad.buffer.bytes_to_utf8_lossy(pts.view_of())
+        if ser.vals.len() >= 2u64 {
+            if si == 0u64 {
+                let bot_y = pad_t + plot_h
+                html.push_str("  <polygon points=\"${pad_l},${bot_y} ${pts_s} ${w - pad_r},${bot_y}\" fill=\"${ser.color}\" opacity=\"0.10\"/>\n")
+            }
+            html.push_str("  <polyline fill=\"none\" stroke=\"${ser.color}\" stroke-width=\"2.2\" stroke-linejoin=\"round\" stroke-linecap=\"round\" points=\"${pts_s}\"/>\n")
+        }
+        for i in 0u64..ser.vals.len() {
+            let x = if n <= 1u64 {
+                pad_l + plot_w / 2u64
+            } else {
+                pad_l + (i * plot_w) / (n - 1u64)
+            }
+            let y = pad_t + plot_h - (ser.vals[i] * plot_h) / scale_max
+            let is_base = i == baseline_idx
+            let is_last = i + 1u64 == ser.vals.len()
+            let r = if is_last || is_base { 4u64 } else { 3u64 }
+            if is_base && si == 0u64 {
+                html.push_str("  <circle cx=\"${x}\" cy=\"${y}\" r=\"7\" fill=\"none\" stroke=\"${ser.color}\" stroke-width=\"1.2\" opacity=\"0.55\"/>\n")
+            }
+            html.push_str("  <circle cx=\"${x}\" cy=\"${y}\" r=\"${r}\" fill=\"${ser.color}\" stroke=\"#111520\" stroke-width=\"1.5\"/>\n")
+            if n == 1u64 && si == 0u64 {
+                html.push_str("  <text x=\"${x}\" y=\"${y - 11u64}\" text-anchor=\"middle\" fill=\"#e2e8f4\" font-size=\"10\" font-weight=\"600\" font-family=\"ui-monospace,Menlo,monospace\">${fmt_fixed2(ser.vals[i], div)} ${unit}</text>\n")
+            }
+        }
+    }
+
+    // X-axis run labels (up to 4 evenly spaced labels so text never overlaps)
+    if n > 0u64 {
+        let lx_y = h - 18u64
+        if n == 1u64 {
+            let x = pad_l + plot_w / 2u64
+            html.push_str("  <text x=\"${x}\" y=\"${lx_y}\" text-anchor=\"middle\" fill=\"#94a3b8\" font-size=\"9.5\" font-family=\"ui-monospace,Menlo,monospace\">${escape_html_text(ui.tokens.fit(labels[0], 22, .Right))}</text>\n")
+        } else {
+            let step = if n <= 4u64 { 1u64 } else { (n - 1u64) / 3u64 }
+            let i: u64 = 0u64
+            while i < n {
+                let x = pad_l + (i * plot_w) / (n - 1u64)
+                let anchor = if i == 0u64 { "start" } else if i + 1u64 == n { "end" } else { "middle" }
+                html.push_str("  <text x=\"${x}\" y=\"${lx_y}\" text-anchor=\"${anchor}\" fill=\"#94a3b8\" font-size=\"9\" font-family=\"ui-monospace,Menlo,monospace\">${escape_html_text(ui.tokens.fit(labels[i], 14, .Right))}</text>\n")
+                if i + 1u64 == n { break }
+                let nxt = i + step
+                i = if nxt >= n - 1u64 { n - 1u64 } else { nxt }
+            }
+        }
+    }
+
+    // Top-left inline legend
+    let leg_x = pad_l
+    for si in 0u64..series.len() {
+        html.push_str("  <rect x=\"${leg_x}\" y=\"12\" width=\"8\" height=\"8\" rx=\"2\" fill=\"${series[si].color}\"/>\n")
+        html.push_str("  <text x=\"${leg_x + 12u64}\" y=\"19.5\" fill=\"#94a3b8\" font-size=\"9.5\">${escape_html_text(series[si].name)}</text>\n")
+        leg_x += 22u64 + series[si].name.len() * 6u64
+    }
+    html.push_str("  </svg>\n</div>\n")
+}
+
+/// Renders the complete Performance Time Series & Baseline Trends HTML section strictly for `machine_idx`.
+pub fn push_timeseries_section(mut html: std.bytes.Bytes, hist: PerfHistory, machine_idx: u64) {
+    if machine_idx >= hist.machines.len() { return }
+    let series = hist.machines[machine_idx]
+    let n = series.runs.len()
+    if n == 0u64 { return }
+    let b_idx = if series.baseline_idx < n { series.baseline_idx } else { 0u64 }
+    let base = series.runs[b_idx]
+    let is_primary = hist.primary_machine_id == series.machine_id
+
+    let labels: Vec<str> = Vec.with_capacity(n)
+    let cold_ttfr: Vec<u64> = Vec.with_capacity(n)
+    let warm_ttfr: Vec<u64> = Vec.with_capacity(n)
+    let mem_100: Vec<u64> = Vec.with_capacity(n)
+    let mem_gpu: Vec<u64> = Vec.with_capacity(n)
+    let fr_scroll: Vec<u64> = Vec.with_capacity(n)
+    let fr_code: Vec<u64> = Vec.with_capacity(n)
+    let fr_aurora: Vec<u64> = Vec.with_capacity(n)
+    let exe_sz: Vec<u64> = Vec.with_capacity(n)
+    let src_sz: Vec<u64> = Vec.with_capacity(n)
+
+    for i in 0u64..n {
+        let r = series.runs[i]
+        labels.push(r.label.clone())
+        cold_ttfr.push(r.cold_ttfr_us)
+        warm_ttfr.push(r.warm_ttfr_us)
+        mem_100.push(r.mem_100mb_fp_bytes)
+        mem_gpu.push(r.gpu_session_fp_bytes)
+        fr_scroll.push(r.scroll_50mb_us)
+        fr_code.push(r.code_frame_us)
+        fr_aurora.push(r.aurora_frame_us)
+        exe_sz.push(r.exe_bytes)
+        src_sz.push(r.src_bytes)
+    }
+
+    let run_word = if n == 1u64 { "1 recorded run (baseline anchored)" } else { "${n} recorded runs" }
+    let primary_badge = if is_primary {
+        " <span class=\"badge base\">Primary Reference Machine</span>"
+    } else {
+        " <span class=\"badge warn\">Isolated From Other Machines</span>"
+    }
+    html.push_str("  <section>\n    <h2>1. Performance Time Series &amp; Baseline Trends${primary_badge}</h2>\n")
+    html.push_str("    <p class=\"sec-sub\">Same-machine series for <strong>${escape_html_text(series.machine_label)}</strong> only (${run_word} · pinned baseline: <strong>${escape_html_text(base.label)}</strong> <code>${escape_html_text(base.git_sha)}</code>). Runs from other hardware are isolated in <code>perf-history.json</code> and never mixed into deltas or trend lines.</p>\n")
+    html.push_str("    <div class=\"ts-grid\">\n")
+
+    let s_ttfr: Vec<TsSeries> = [
+        TsSeries { name: "Cold TTFR", color: "#10b981", vals: move cold_ttfr },
+        TsSeries { name: "Warm TTFR", color: "#38bdf8", vals: move warm_ttfr },
+    ]
+    push_timeseries_chart_svg(mut html, "Time to First Render", "ms", 1000u64, labels.view_of(), b_idx, s_ttfr.view_of(), true, 100_000u64, "100 ms target")
+
+    let s_mem: Vec<TsSeries> = [
+        TsSeries { name: "100 MiB File", color: "#a78bfa", vals: move mem_100 },
+        TsSeries { name: "GPU Session", color: "#38bdf8", vals: move mem_gpu },
+    ]
+    push_timeseries_chart_svg(mut html, "Physical Memory Footprint", "MiB", 1_048_576u64, labels.view_of(), b_idx, s_mem.view_of(), true, 0u64, "")
+
+    let s_fr: Vec<TsSeries> = [
+        TsSeries { name: "50 MiB Scroll", color: "#fb7185", vals: move fr_scroll },
+        TsSeries { name: "Obsidian Code", color: "#38bdf8", vals: move fr_code },
+        TsSeries { name: "Boreal Aurora", color: "#a78bfa", vals: move fr_aurora },
+    ]
+    push_timeseries_chart_svg(mut html, "Retina 2× Avg Frame Time", "ms", 1000u64, labels.view_of(), b_idx, s_fr.view_of(), true, 8333u64, "120 Hz (8.33 ms)")
+
+    let s_sz: Vec<TsSeries> = [
+        TsSeries { name: "Release Binary", color: "#f59e0b", vals: move exe_sz },
+        TsSeries { name: "Pure Blood Src", color: "#10b981", vals: move src_sz },
+    ]
+    push_timeseries_chart_svg(mut html, "Executable &amp; Source Size", "MiB", 1_048_576u64, labels.view_of(), b_idx, s_sz.view_of(), true, 0u64, "")
+
+    html.push_str("    </div>\n")
+    html.push_str("    <div class=\"tbl-wrap\"><table><thead><tr><th>Run / Milestone</th><th>Commit &amp; Date</th><th class=\"num\">Cold TTFR</th><th class=\"num\">100 MiB Mem</th><th class=\"num\">GPU Mem</th><th class=\"num\">Exe Size</th><th class=\"num\">50 MiB Scroll</th><th class=\"num\">Code Frame</th><th class=\"num\">Syntax ln/s</th></tr></thead><tbody>\n")
+
+    let ri = n
+    while ri > 0u64 {
+        ri -= 1u64
+        let r = series.runs[ri]
+        let is_b = ri == b_idx
+        let b_tag = if is_b { " <span class=\"badge base\">Baseline</span>" } else { "" }
+        let (d_ttfr, c_ttfr) = if is_b { ("", "") } else { format_delta_pct(r.cold_ttfr_us, base.cold_ttfr_us, true) }
+        let (d_mem, c_mem) = if is_b { ("", "") } else { format_delta_pct(r.mem_100mb_fp_bytes, base.mem_100mb_fp_bytes, true) }
+        let (d_exe, c_exe) = if is_b { ("", "") } else { format_delta_pct(r.exe_bytes, base.exe_bytes, true) }
+        let (d_scr, c_scr) = if is_b { ("", "") } else { format_delta_pct(r.scroll_50mb_us, base.scroll_50mb_us, true) }
+        let (d_cod, c_cod) = if is_b { ("", "") } else { format_delta_pct(r.code_frame_us, base.code_frame_us, true) }
+        let (d_syn, c_syn) = if is_b { ("", "") } else { format_delta_pct(r.syntax_lps, base.syntax_lps, false) }
+
+        let s_ttfr_d = if d_ttfr.is_empty() { "" } else { "<br/><span class=\"delta ${c_ttfr}\">${d_ttfr}</span>" }
+        let s_mem_d = if d_mem.is_empty() { "" } else { "<br/><span class=\"delta ${c_mem}\">${d_mem}</span>" }
+        let s_exe_d = if d_exe.is_empty() { "" } else { "<br/><span class=\"delta ${c_exe}\">${d_exe}</span>" }
+        let s_scr_d = if d_scr.is_empty() { "" } else { "<br/><span class=\"delta ${c_scr}\">${d_scr}</span>" }
+        let s_cod_d = if d_cod.is_empty() { "" } else { "<br/><span class=\"delta ${c_cod}\">${d_cod}</span>" }
+        let s_syn_d = if d_syn.is_empty() { "" } else { "<br/><span class=\"delta ${c_syn}\">${d_syn}</span>" }
+
+        html.push_str("      <tr><td><strong>${escape_html_text(r.label)}</strong>${b_tag}</td><td><code>${escape_html_text(r.git_sha)}</code><br/><span class=\"sub\">${escape_html_text(r.timestamp)}</span></td><td class=\"num\"><strong>${fmt_fixed2(r.cold_ttfr_us, 1000u64)} ms</strong>${s_ttfr_d}</td><td class=\"num\"><strong>${fmt_mib(r.mem_100mb_fp_bytes)}</strong>${s_mem_d}</td><td class=\"num\">${fmt_mib(r.gpu_session_fp_bytes)}</td><td class=\"num\">${fmt_bytes_human(r.exe_bytes)}${s_exe_d}</td><td class=\"num\">${fmt_fixed2(r.scroll_50mb_us, 1000u64)} ms${s_scr_d}</td><td class=\"num\">${fmt_fixed2(r.code_frame_us, 1000u64)} ms${s_cod_d}</td><td class=\"num\">${bloodpad.state.format_u64_commas(r.syntax_lps)}${s_syn_d}</td></tr>\n")
+    }
+    html.push_str("    </tbody></table></div>\n")
+
+    // If other machines have recorded baselines in `perf-history.json`, show them strictly as read-only reference rows (no cross-machine deltas).
+    if hist.machines.len() > 1u64 {
+        html.push_str("    <p class=\"sec-sub\" style=\"margin-top:14px;margin-bottom:6px\">Other recorded hardware profiles (kept strictly separate — no cross-machine deltas):</p>\n")
+        html.push_str("    <div class=\"tbl-wrap\"><table><thead><tr><th>Machine</th><th>Latest Run</th><th class=\"num\">Runs</th><th class=\"num\">Cold TTFR</th><th class=\"num\">100 MiB Mem</th><th class=\"num\">Exe Size</th><th class=\"num\">50 MiB Scroll</th></tr></thead><tbody>\n")
+        for oi in 0u64..hist.machines.len() {
+            if oi == machine_idx || hist.machines[oi].runs.is_empty() { continue }
+            let om = hist.machines[oi]
+            let latest = om.runs[om.runs.len() - 1u64]
+            let p_tag = if om.machine_id == hist.primary_machine_id { " <span class=\"badge base\">Primary</span>" } else { "" }
+            html.push_str("      <tr><td><strong>${escape_html_text(om.machine_label)}</strong>${p_tag}</td><td>${escape_html_text(latest.label)} <code>${escape_html_text(latest.git_sha)}</code></td><td class=\"num\">${om.runs.len()}</td><td class=\"num\">${fmt_fixed2(latest.cold_ttfr_us, 1000u64)} ms</td><td class=\"num\">${fmt_mib(latest.mem_100mb_fp_bytes)}</td><td class=\"num\">${fmt_bytes_human(latest.exe_bytes)}</td><td class=\"num\">${fmt_fixed2(latest.scroll_50mb_us, 1000u64)} ms</td></tr>\n")
+        }
+        html.push_str("    </tbody></table></div>\n")
+    }
+    html.push_str("  </section>\n\n")
+}
+
+/// Options controlling performance report generation & time-series history recording.
+pub struct PerfReportOptions {
+    pub label: str = ""
+    pub set_baseline: bool = false
+    pub record_history: bool = true
+}
+
 /// Runs the complete pure-Blood performance benchmark suite (Large-File Memory/CPU/IO,
-/// TextMate & Piece-Table Micro-Benchmarks, Zero-GPU TUI, and Retina 2x Metal GPU/CPU Render)
+/// TextMate & Piece-Table Micro-Benchmarks, Time Series History, and Retina 2x Metal GPU/CPU Render)
 /// and writes a self-contained single-page HTML report to `out_path`.
 pub fn generate_html_report(out_path: str) -> u8
-    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, ui.WindowHost, SysTelemetry }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, ui.WindowHost, SysTelemetry }
 {
+    generate_html_report_with_opts(out_path, PerfReportOptions {})
+}
+
+/// Runs the complete pure-Blood performance benchmark suite with explicit time-series options.
+pub fn generate_html_report_with_opts(
+    out_path: str,
+    opts: PerfReportOptions,
+) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, ui.WindowHost, SysTelemetry }
+{
+    let run_label = opts.label.clone()
+    let set_baseline = opts.set_baseline
+    let record_history = opts.record_history
     let total_t0 = std.perf.now_ns()
 
     // 0. Baseline startup memory & executable/codebase/grammar file sizes BEFORE any large allocations!
@@ -747,6 +1325,78 @@ pub fn generate_html_report(out_path: str) -> u8
     let mem_delta_50_100 = if l100.footprint_bytes > l50.footprint_bytes { l100.footprint_bytes - l50.footprint_bytes } else { 0u64 }
     let mem_ratio_100 = if l100.bytes > 0u64 { fmt_fixed2(l100.footprint_bytes * 100u64, l100.bytes) } else { "0.00" }
 
+    // Load & update persistent per-machine time-series history (`perf-history.json` sibling to `out_path`)
+    let (machine_id, machine_label) = detect_machine_identity()
+    let git_sha = detect_git_short_sha()
+    let utc_now = current_utc_stamp()
+    let hist_path = history_path_for_report(out_path)
+    let hist = load_history(hist_path)
+    let existing_runs: u64 = for mi in 0u64..hist.machines.len() {
+        if hist.machines[mi].machine_id == machine_id {
+            break hist.machines[mi].runs.len()
+        }
+    } else {
+        0u64
+    }
+    let eff_label = if !run_label.trim().is_empty() {
+        run_label.trim()
+    } else if existing_runs == 0u64 || set_baseline {
+        "Baseline (${git_sha})"
+    } else {
+        "Run #${existing_runs + 1u64} (${git_sha})"
+    }
+    let cur_snap = PerfSnapshot {
+        label: eff_label.clone()
+        timestamp: utc_now.clone()
+        git_sha: git_sha.clone()
+        toolchain: bloodpad.model.BUILD_TOOLCHAIN
+        is_baseline: set_baseline || existing_runs == 0u64
+        cold_ttfr_us: ttfr_runs[0].total_us
+        warm_ttfr_us: ttfr_runs[1].total_us
+        startup_fp_bytes: base_fp
+        mem_100mb_fp_bytes: l100.footprint_bytes
+        gpu_session_fp_bytes: gpu_fp
+        exe_bytes
+        src_bytes: blood_src_b
+        code_frame_us: r0.avg_total_us
+        scroll_50mb_us: r50.avg_total_us
+        aurora_frame_us: render_runs[3].avg_total_us
+        syntax_lps: tm_lps
+        piece_seq_ns: seq_ns
+    }
+    let active_mi = record_history_snapshot(mut hist, machine_id, machine_label, move cur_snap, set_baseline)
+    if record_history {
+        let _ = save_history(hist_path, hist)
+    }
+    let active_ms = hist.machines[active_mi]
+    let b_idx = if active_ms.baseline_idx < active_ms.runs.len() { active_ms.baseline_idx } else { 0u64 }
+    let is_base_run = active_ms.runs.len() <= 1u64 || (active_ms.runs.len() - 1u64 == b_idx)
+    let base_snap = active_ms.runs[b_idx]
+    let kpi_ttfr_d = if is_base_run {
+        "<span class=\"badge base\">Baseline</span>"
+    } else {
+        let (dt, dc) = format_delta_pct(ttfr_runs[0].total_us, base_snap.cold_ttfr_us, true)
+        "<span class=\"badge ${dc}\">${dt}</span>"
+    }
+    let kpi_mem_d = if is_base_run {
+        "<span class=\"badge base\">Baseline</span>"
+    } else {
+        let (dt, dc) = format_delta_pct(l100.footprint_bytes, base_snap.mem_100mb_fp_bytes, true)
+        "<span class=\"badge ${dc}\">${dt}</span>"
+    }
+    let kpi_exe_d = if is_base_run {
+        "<span class=\"badge base\">Baseline</span>"
+    } else {
+        let (dt, dc) = format_delta_pct(exe_bytes, base_snap.exe_bytes, true)
+        "<span class=\"badge ${dc}\">${dt}</span>"
+    }
+    let kpi_scr_d = if is_base_run {
+        "<span class=\"badge base\">Baseline</span>"
+    } else {
+        let (dt, dc) = format_delta_pct(r50.avg_total_us, base_snap.scroll_50mb_us, true)
+        "<span class=\"badge ${dc}\">${dt}</span>"
+    }
+
     // Append benchmark dataset sizes to the File Sizes table
     file_sizes.push(FileSizeEntry {
         label: "Benchmark Dataset — 10 MiB Log (${bloodpad.state.format_u64_commas(l10.lines)} lines)"
@@ -816,6 +1466,18 @@ pub fn generate_html_report(out_path: str) -> u8
   .badge { display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 700; margin-left: 4px; }
   .badge.ok { background: rgba(16,185,129,0.16); color: #34d399; border: 1px solid rgba(16,185,129,0.35); }
   .badge.warn { background: rgba(245,158,11,0.16); color: #fbbf24; border: 1px solid rgba(245,158,11,0.35); }
+  .badge.reg { background: rgba(225,29,72,0.18); color: #fb7185; border: 1px solid rgba(225,29,72,0.40); }
+  .badge.base { background: rgba(56,189,248,0.15); color: #38bdf8; border: 1px solid rgba(56,189,248,0.35); }
+  .badge.flat { background: rgba(148,163,184,0.14); color: #94a3b8; border: 1px solid rgba(148,163,184,0.30); }
+  .ts-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 14px; margin-bottom: 16px; }
+  .ts-card { background: var(--card-2); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+  .ts-hdr { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; gap: 8px; }
+  .ts-title { font-size: 13px; font-weight: 600; color: var(--ink); }
+  .ts-val { font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--soft); }
+  .ts-delta { font-weight: 700; margin-left: 4px; }
+  .ts-svg { width: 100%; height: auto; display: block; border-radius: 8px; }
+  .delta { font-size: 10.5px; font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .delta.ok { color: #34d399; } .delta.warn { color: #fbbf24; } .delta.reg { color: #fb7185; } .delta.flat { color: #6f7c96; }
   .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 14px; }
   .mini { background: var(--card-2); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
   .mini h3 { margin: 0 0 10px; font-size: 14px; }
@@ -829,22 +1491,25 @@ pub fn generate_html_report(out_path: str) -> u8
       <h1><span class="dot"></span>BloodPad Performance Report</h1>
       <div class="pills">
 "##)
-    html.push_str("        <span class=\"pill\">${os_label}</span>\n")
-    html.push_str("        <span class=\"pill\">v${bloodpad.model.APP_VERSION} (${bloodpad.model.BUILD_GIT_SHA}) · ${bloodpad.model.BUILD_TOOLCHAIN}</span>\n")
-    html.push_str("        <span class=\"pill\">${cores} CPU cores · ${ram_gb} GiB RAM</span>\n")
+    html.push_str("        <span class=\"pill\">${escape_html_text(machine_label)}</span>\n")
+    html.push_str("        <span class=\"pill\">v${bloodpad.model.APP_VERSION} (${git_sha}) · ${bloodpad.model.BUILD_TOOLCHAIN}</span>\n")
+    html.push_str("        <span class=\"pill\">${os_label} · ${cores}c · ${ram_gb} GiB</span>\n")
     html.push_str("        <span class=\"pill\">100% Pure Blood Suite (${total_ms} ms)</span>\n")
-    html.push_str("      </div>\n    </div>\n    <div class=\"meta\">Re-run anytime:<br/><code>blood run --release -- --perf-report perf-report.html</code></div>\n  </header>\n\n")
+    html.push_str("      </div>\n    </div>\n    <div class=\"meta\">Re-run &amp; append history:<br/><code>blood run --release -- --perf-report perf-report.html --perf-label \"Milestone\"</code></div>\n  </header>\n\n")
 
     html.push_str("  <div class=\"kpis\">\n")
-    html.push_str("    <div class=\"kpi\"><div class=\"kpi-label\">Time to First Render</div><div class=\"kpi-val c-em\">${fmt_fixed2(ttfr_runs[0].total_us, 1000u64)} ms</div><div class=\"kpi-sub\">Cold GPU init · Warm ${fmt_fixed2(ttfr_runs[1].total_us, 1000u64)} ms</div></div>\n")
-    html.push_str("    <div class=\"kpi\"><div class=\"kpi-label\">100 MiB Phys Footprint</div><div class=\"kpi-val c-vi\">${fmt_mib(l100.footprint_bytes)}</div><div class=\"kpi-sub\">${mem_ratio_100}% of file size · +${fmt_bytes_human(mem_delta_50_100)} from 50→100 MiB</div></div>\n")
+    html.push_str("    <div class=\"kpi\"><div class=\"kpi-label\">Time to First Render ${kpi_ttfr_d}</div><div class=\"kpi-val c-em\">${fmt_fixed2(ttfr_runs[0].total_us, 1000u64)} ms</div><div class=\"kpi-sub\">Cold GPU init · Warm ${fmt_fixed2(ttfr_runs[1].total_us, 1000u64)} ms</div></div>\n")
+    html.push_str("    <div class=\"kpi\"><div class=\"kpi-label\">100 MiB Phys Footprint ${kpi_mem_d}</div><div class=\"kpi-val c-vi\">${fmt_mib(l100.footprint_bytes)}</div><div class=\"kpi-sub\">${mem_ratio_100}% of file size · +${fmt_bytes_human(mem_delta_50_100)} from 50→100 MiB</div></div>\n")
     html.push_str("    <div class=\"kpi\"><div class=\"kpi-label\">Startup / GPU Memory</div><div class=\"kpi-val c-sky\">${fmt_mib(base_fp)}</div><div class=\"kpi-sub\">Retina 2× GPU Session ${fmt_mib(gpu_fp)}</div></div>\n")
-    html.push_str("    <div class=\"kpi\"><div class=\"kpi-label\">Executable File Size</div><div class=\"kpi-val c-am\">${fmt_bytes_human(exe_bytes)}</div><div class=\"kpi-sub\">Self-contained native desktop binary</div></div>\n")
-    html.push_str("    <div class=\"kpi\"><div class=\"kpi-label\">50 MiB Paged Scroll</div><div class=\"kpi-val c-cr\">${fmt_fixed2(r50.avg_total_us, 1000u64)} ms</div><div class=\"kpi-sub\">${r50_fps} FPS @ Retina 2× · Code ${r0_fps} FPS</div></div>\n")
+    html.push_str("    <div class=\"kpi\"><div class=\"kpi-label\">Executable File Size ${kpi_exe_d}</div><div class=\"kpi-val c-am\">${fmt_bytes_human(exe_bytes)}</div><div class=\"kpi-sub\">Self-contained native desktop binary</div></div>\n")
+    html.push_str("    <div class=\"kpi\"><div class=\"kpi-label\">50 MiB Paged Scroll ${kpi_scr_d}</div><div class=\"kpi-val c-cr\">${fmt_fixed2(r50.avg_total_us, 1000u64)} ms</div><div class=\"kpi-sub\">${r50_fps} FPS @ Retina 2× · Code ${r0_fps} FPS</div></div>\n")
     html.push_str("  </div>\n\n")
 
-    // Section 1: Memory Usage & Large-File Scaling (Top priority!)
-    html.push_str("  <section>\n    <h2>1. Memory Usage &amp; O(1) Large-File Scaling</h2>\n")
+    // Section 1: Performance Time Series & Baseline Trends (strictly same-machine)
+    push_timeseries_section(mut html, hist, active_mi)
+
+    // Section 2: Memory Usage & Large-File Scaling
+    html.push_str("  <section>\n    <h2>2. Memory Usage &amp; O(1) Large-File Scaling</h2>\n")
     html.push_str("    <p class=\"sec-sub\">Physical Footprint (<code>task_vm_info.phys_footprint</code> on macOS — exact Activity Monitor metric) and Process Max RSS across startup, 10/50/100 MiB paged files, and Retina 2× Metal GPU sessions. The 64 KiB LRU page cache caps file-page RAM at <strong>2.00 MiB</strong> (32 pages), keeping memory flat regardless of file size.</p>\n")
     push_large_svg(mut html, large_runs.view_of())
     html.push_str("    <div class=\"grid-2\" style=\"margin-bottom:14px\">\n")
@@ -873,8 +1538,8 @@ pub fn generate_html_report(out_path: str) -> u8
     }
     html.push_str("    </tbody></table></div>\n  </section>\n\n")
 
-    // Section 2: Executable, Source, Grammar & Dataset File Sizes
-    html.push_str("  <section>\n    <h2>2. Executable, Source, Grammar &amp; Dataset File Sizes</h2>\n")
+    // Section 3: Executable, Source, Grammar & Dataset File Sizes
+    html.push_str("  <section>\n    <h2>3. Executable, Source, Grammar &amp; Dataset File Sizes</h2>\n")
     html.push_str("    <p class=\"sec-sub\">Measured directly on disk via OS executable introspection and <code>std.sys.Fs.lstat</code> during report generation.</p>\n")
     html.push_str("    <div class=\"tbl-wrap\"><table><thead><tr><th>Artifact / File</th><th>Category</th><th class=\"num\">Size</th><th class=\"num\">Exact Bytes</th><th>Notes</th></tr></thead><tbody>\n")
     for fi in 0u64..file_sizes.len() {
@@ -883,8 +1548,8 @@ pub fn generate_html_report(out_path: str) -> u8
     }
     html.push_str("    </tbody></table></div>\n  </section>\n\n")
 
-    // Section 3: Time to First Render (Cold Startup -> First GPU Frame)
-    html.push_str("  <section>\n    <h2>3. Time to First Render (Startup → First Retina 2× GPU Frame)</h2>\n")
+    // Section 4: Time to First Render (Cold Startup -> First GPU Frame)
+    html.push_str("  <section>\n    <h2>4. Time to First Render (Startup → First Retina 2× GPU Frame)</h2>\n")
     html.push_str("    <p class=\"sec-sub\">Measured end-to-end before any GPU warmup: compiling all 18 built-in syntax grammars, loading settings &amp; pluggable grammars, opening the native Metal GPU context &amp; Retina 2× surface, loading the active editor font (OS font catalog is lazy-loaded on Settings open), laying out the first frame, and presenting first pixels.</p>\n")
     push_ttfr_svg(mut html, ttfr_runs.view_of())
     html.push_str("    <div class=\"tbl-wrap\"><table><thead><tr><th>Startup Path</th><th class=\"num\">State &amp; 18 Grammars</th><th class=\"num\">Active Font</th><th class=\"num\">Window &amp; GPU Init</th><th class=\"num\">1st CPU Layout</th><th class=\"num\">1st GPU Present</th><th class=\"num\">Total TTFR</th></tr></thead><tbody>\n")
@@ -895,8 +1560,8 @@ pub fn generate_html_report(out_path: str) -> u8
     }
     html.push_str("    </tbody></table></div>\n  </section>\n\n")
 
-    // Section 4: GPU & CPU Render Timings
-    html.push_str("  <section>\n    <h2>4. GPU &amp; CPU Frame Render Timings (Retina 2× Offscreen Metal GPU)</h2>\n")
+    // Section 5: GPU & CPU Render Timings
+    html.push_str("  <section>\n    <h2>5. GPU &amp; CPU Frame Render Timings (Retina 2× Offscreen Metal GPU)</h2>\n")
     html.push_str("    <p class=\"sec-sub\">Measured at <code>1380×860 pt</code> (<code>2760×1720 px</code> Retina 2×) across matte themes, animated GPU FX themes, 60-frame code scroll, and 60-frame <strong>50 MiB paged scroll</strong>.</p>\n")
     push_render_svg(mut html, render_runs.view_of())
     html.push_str("    <div class=\"tbl-wrap\"><table><thead><tr><th>Scene</th><th class=\"num\">Cold Total</th><th class=\"num\">Avg CPU Layout</th><th class=\"num\">Avg GPU Render</th><th class=\"num\">Avg Frame</th><th class=\"num\">Max Frame</th><th class=\"num\">FPS</th><th class=\"num\">Tris / Icons / Strokes</th></tr></thead><tbody>\n")
@@ -908,8 +1573,8 @@ pub fn generate_html_report(out_path: str) -> u8
     }
     html.push_str("    </tbody></table></div>\n  </section>\n\n")
 
-    // Section 5: Micro-benchmarks & GPU Runtime Summary
-    html.push_str("  <section>\n    <h2>5. Syntax Highlighter Engine, Piece Table &amp; GPU Runtime</h2>\n    <div class=\"grid-2\">\n")
+    // Section 6: Micro-benchmarks & GPU Runtime Summary
+    html.push_str("  <section>\n    <h2>6. Syntax Highlighter Engine, Piece Table &amp; GPU Runtime</h2>\n    <div class=\"grid-2\">\n")
     html.push_str("      <div class=\"mini\"><h3>Syntax Engine &amp; Piece-Table Micro-Benchmarks</h3><table><tbody>\n")
     html.push_str("        <tr><td>Lines tokenized</td><td class=\"num\"><strong>${bloodpad.state.format_u64_commas(tm_lines)}</strong> (${bloodpad.state.format_u64_commas(tm_spans)} spans)</td></tr>\n")
     html.push_str("        <tr><td>Total tokenization time</td><td class=\"num\">${fmt_fixed2(tm_us, 1000u64)} ms (${fmt_fixed2(tm_us, if tm_lines > 0u64 { tm_lines } else { 1u64 })} µs/line)</td></tr>\n")

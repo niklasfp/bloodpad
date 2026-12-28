@@ -83,8 +83,10 @@ blood run -- --theme boreal-aurora
 # Print version, commit SHA, and toolchain
 blood run -- --version
 
-# Generate a fresh single-page HTML performance report in 100% pure Blood (~2.0 s)
-blood run --release -- --perf-report perf-report.html
+# Generate a fresh single-page HTML performance report in 100% pure Blood (~1.9 s)
+# Automatically appends to per-machine `perf-history.json` (same-machine comparisons only!)
+blood run --release -- --perf-report perf-report.html --perf-label "Milestone Name"
+blood run --release -- --perf-report perf-report.html --perf-label "Tier 1 Baseline" --perf-baseline
 
 # Install any VS Code .tmLanguage.json or GitHub Linguist XML .tmLanguage grammar
 blood run -- --install-grammar /path/to/Swift.tmLanguage
@@ -99,7 +101,7 @@ blood check && blood lint && blood test
 
 ## Formal Verification & Test Coverage (`verify_tests.blood`)
 
-All **24 / 24 tests pass** with **`0` lint findings**:
+All **25 / 25 tests pass** with **`0` lint findings**:
 
 - Piece Table exact equivalence against reference `str` model, coalescing, UTF-8 offset ↔ line/col roundtrip, undo/redo, and `pkg/verify` formal conformance proof over all reachable edits.
 - 2 MiB paged large-file roundtrip (sparse checkpoints, mid-file jump, O(1) edit, streaming `pkg/regex` search, streaming atomic save).
