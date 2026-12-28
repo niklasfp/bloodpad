@@ -1,0 +1,687 @@
+namespace bloodpad.search
+
+/// Maximum file size scanned by Find in Files (8 MiB).
+priv const MAX_SEARCH_FILE_BYTES: u64 = 8_388_608u64
+
+/// Maximum directory recursion depth for Find in Files.
+priv const MAX_SEARCH_DIR_DEPTH: u64 = 24u64
+
+/// Safety cap on total directories visited in a single Find in Files traversal.
+priv const MAX_SEARCH_DIRS_VISITED: u64 = 8192u64
+
+/// Prefix length inspected when sniffing whether a file is binary (4 KiB).
+priv const BINARY_SNIFF_BYTES: u64 = 4096u64
+
+/// Maximum body width (in bytes) of a preview snippet before ellipsis windowing.
+priv const PREVIEW_MAX_BYTES: u64 = 140u64
+
+/// One match entry displayed inside BloodPad's Search Results drawer (Open Tabs or Find in Files).
+pub struct SearchDrawerHit {
+    pub path: str
+    pub title: str
+    pub tab_idx: Option<u64>
+    pub line: u64
+    pub col: u64
+    pub match_len: u64
+    pub preview: str
+    pub preview_match_lo: u64
+    pub preview_match_hi: u64
+}
+
+/// Group of search hits belonging to a single open tab or file on disk.
+pub struct SearchFileGroup {
+    pub path: str
+    pub title: str
+    pub tab_idx: Option<u64>
+    pub hits: Vec<SearchDrawerHit>
+    pub collapsed: bool
+}
+
+/// Aggregated result of searching across open tabs or a directory tree on disk.
+pub struct MultiSearchOutput {
+    pub groups: Vec<SearchFileGroup>
+    pub total_hits: u64
+    pub files_scanned: u64
+    pub truncated: bool
+    pub error: str
+}
+
+/// Active search scope for BloodPad's Find bar and Search Results drawer.
+@derive(Copy, Eq, Show)
+pub enum FindScope {
+    ActiveTab
+    OpenTabs
+    InFiles
+}
+
+/// Iterative directory-traversal frame for `search_in_files`.
+priv struct DirWalkFrame {
+    dir_path: str
+    rel_prefix: str
+    depth: u64
+    names: Vec<str>
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+/// Matches a single wildcard pattern slice (`*` = any sequence, `?` = single byte)
+/// case-insensitively against a filename slice with O(N*M) worst-case iterative backtracking.
+priv fn glob_match_slice(
+    pat: str,
+    p_lo: u64,
+    p_hi: u64,
+    name: str,
+    n_lo: u64,
+    n_hi: u64,
+) -> bool {
+    let pi = p_lo
+    let ni = n_lo
+    let star_pi: Option<u64> = .None
+    let star_ni = n_lo
+    while ni < n_hi {
+        if pi < p_hi && pat.byte(pi) == '*' {
+            star_pi = .Some(pi)
+            pi += 1u64
+            star_ni = ni
+        } else if pi < p_hi && (pat.byte(pi) == '?' || ascii_lower_byte(pat.byte(pi)) == ascii_lower_byte(name.byte(ni))) {
+            pi += 1u64
+            ni += 1u64
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1u64
+            star_ni += 1u64
+            ni = star_ni
+        } else {
+            return false
+        }
+    }
+    while pi < p_hi && pat.byte(pi) == '*' {
+        pi += 1u64
+    }
+    pi == p_hi
+}
+
+/// Matches `filename` (using its basename if a path is provided) case-insensitively against a
+/// `;`- or `,`-separated glob filter list supporting `*` and `?`.
+/// An empty or whitespace-only `pattern_list` matches every filename.
+pub fn glob_matches(pattern_list: str, filename: str) -> bool {
+    let plen = pattern_list.len()
+    if plen == 0u64 { return true }
+
+    let nlen = filename.len()
+    let n_lo: u64 = 0u64
+    let k = nlen
+    while k > 0u64 {
+        let b = filename.byte(k - 1u64)
+        if b == '/' || b == '\\' {
+            n_lo = k
+            break
+        }
+        k -= 1u64
+    }
+
+    let has_any_pattern = false
+    let pos: u64 = 0u64
+    while pos < plen {
+        let seg_lo = pos
+        while pos < plen {
+            let b = pattern_list.byte(pos)
+            if b == ';' || b == ',' {
+                break
+            }
+            pos += 1u64
+        }
+        let seg_hi = pos
+        if pos < plen {
+            pos += 1u64
+        }
+        while seg_lo < seg_hi && is_ascii_ws(pattern_list.byte(seg_lo)) {
+            seg_lo += 1u64
+        }
+        while seg_hi > seg_lo && is_ascii_ws(pattern_list.byte(seg_hi - 1u64)) {
+            seg_hi -= 1u64
+        }
+        if seg_lo < seg_hi {
+            has_any_pattern = true
+            if glob_match_slice(pattern_list, seg_lo, seg_hi, filename, n_lo, nlen) {
+                return true
+            }
+        }
+    }
+    !has_any_pattern
+}
+
+/// Scans up to the first 4096 bytes and returns `true` if any NUL (`0u8`) byte is found.
+pub fn is_binary_sample(bytes: [u8]) -> bool {
+    let lim = if bytes.len() < BINARY_SNIFF_BYTES { bytes.len() } else { BINARY_SNIFF_BYTES }
+    for i in 0u64..lim {
+        if bytes[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Builds a single-line preview snippet for a search hit at `[col, col + match_len)`.
+/// Trims leading whitespace on short lines or windows long lines (> 140 bytes) around `col`
+/// while respecting UTF-8 character boundaries, returning `(preview, match_lo, match_hi)`.
+pub fn make_preview_snippet(line_text: str, col: u64, match_len: u64) -> (str, u64, u64) {
+    let n = line_text.len()
+    if n == 0u64 {
+        return ("", 0u64, 0u64)
+    }
+
+    let m_start_raw = if col > n { n } else { col }
+    let avail = n - m_start_raw
+    let clamped_mlen = if match_len > avail { avail } else { match_len }
+    let m_end_raw = m_start_raw + clamped_mlen
+
+    let m_start = line_text.floor_char_boundary(m_start_raw)
+    let m_end_f = line_text.floor_char_boundary(m_end_raw)
+    let m_end = if m_end_f < m_start { m_start } else { m_end_f }
+
+    // Trim leading spaces/tabs without trimming away the matched span itself.
+    let lead_ws: u64 = 0u64
+    while lead_ws < n && lead_ws < m_start {
+        let b = line_text.byte(lead_ws)
+        if b == ' ' || b == '\t' {
+            lead_ws += 1u64
+        } else {
+            break
+        }
+    }
+
+    // Trim trailing spaces/tabs/CR without trimming into the matched span itself.
+    let eff_end = n
+    while eff_end > lead_ws && eff_end > m_end {
+        let b = line_text.byte(eff_end - 1u64)
+        if b == ' ' || b == '\t' || b == '\r' {
+            eff_end -= 1u64
+        } else {
+            break
+        }
+    }
+
+    if eff_end <= lead_ws {
+        return ("", 0u64, 0u64)
+    }
+
+    let trimmed_len = eff_end - lead_ws
+    if trimmed_len <= PREVIEW_MAX_BYTES {
+        let win_lo = line_text.floor_char_boundary(lead_ws)
+        let win_hi = line_text.floor_char_boundary(eff_end)
+        let safe_hi = if win_hi < win_lo { win_lo } else { win_hi }
+        let seg: view str = line_text[win_lo..safe_hi]
+        let preview = seg.to_owned()
+        let plen = preview.len()
+        let rel_lo_raw = if m_start > win_lo { m_start - win_lo } else { 0u64 }
+        let rel_hi_raw = if m_end > win_lo { m_end - win_lo } else { 0u64 }
+        let rel_lo = preview.floor_char_boundary(if rel_lo_raw > plen { plen } else { rel_lo_raw })
+        let rel_hi_f = preview.floor_char_boundary(if rel_hi_raw > plen { plen } else { rel_hi_raw })
+        let rel_hi = if rel_hi_f < rel_lo { rel_lo } else { rel_hi_f }
+        return (move preview, rel_lo, rel_hi)
+    }
+
+    // Long line (> 140 bytes): center a 140-byte window around `m_start` on valid UTF-8 boundaries.
+    let left_ctx: u64 = 48u64
+    let raw_lo = if m_start >= lead_ws && m_start - lead_ws > left_ctx {
+        m_start - left_ctx
+    } else {
+        lead_ws
+    }
+    let raw_hi = if eff_end - raw_lo > PREVIEW_MAX_BYTES {
+        raw_lo + PREVIEW_MAX_BYTES
+    } else {
+        eff_end
+    }
+    if raw_hi - raw_lo < PREVIEW_MAX_BYTES && raw_hi > PREVIEW_MAX_BYTES {
+        let shifted = raw_hi - PREVIEW_MAX_BYTES
+        raw_lo = if shifted > lead_ws { shifted } else { lead_ws }
+    }
+
+    let win_lo_f = line_text.floor_char_boundary(raw_lo)
+    let win_lo = if win_lo_f < lead_ws { lead_ws } else { win_lo_f }
+    let win_hi_f = line_text.floor_char_boundary(raw_hi)
+    let win_hi = if win_hi_f < win_lo { win_lo } else { win_hi_f }
+
+    let has_prefix = win_lo > lead_ws
+    let has_suffix = win_hi < eff_end
+    let body_v: view str = line_text[win_lo..win_hi]
+    let body = body_v.to_owned()
+
+    let out = std.bytes.Bytes.with_capacity(body.len() + 6u64)
+    let prefix_len: u64 = if has_prefix {
+        out.push_str("...")
+        3u64
+    } else {
+        0u64
+    }
+    out.push_str(body)
+    if has_suffix {
+        out.push_str("...")
+    }
+    let preview = try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => move body
+    }
+    let plen = preview.len()
+    let eff_ms = if m_start < win_lo { win_lo } else if m_start > win_hi { win_hi } else { m_start }
+    let eff_me = if m_end < eff_ms { eff_ms } else if m_end > win_hi { win_hi } else { m_end }
+    let lo_raw = prefix_len + (eff_ms - win_lo)
+    let hi_raw = prefix_len + (eff_me - win_lo)
+    let lo = preview.floor_char_boundary(if lo_raw > plen { plen } else { lo_raw })
+    let hi_f = preview.floor_char_boundary(if hi_raw > plen { plen } else { hi_raw })
+    let hi = if hi_f < lo { lo } else { hi_f }
+    (move preview, lo, hi)
+}
+
+/// Converts raw buffer hits into drawer hit items with cached per-line preview snippets.
+priv fn build_drawer_hits(
+    buf: bloodpad.buffer.TextBuffer,
+    hits: [bloodpad.buffer.SearchHit],
+    path: str,
+    title: str,
+    has_tab: bool,
+    tab_idx_val: u64,
+) -> Vec<SearchDrawerHit> {
+    let out: Vec<SearchDrawerHit> = Vec.with_capacity(hits.len())
+    let has_cached = false
+    let cached_line: u64 = 0u64
+    let cached_text: str = ""
+    for i in 0u64..hits.len() {
+        let h = hits[i]
+        if !has_cached || h.line != cached_line {
+            cached_text = buf.line_text(h.line)
+            cached_line = h.line
+            has_cached = true
+        }
+        let mlen = if h.end >= h.start { h.end - h.start } else { 0u64 }
+        let (preview, plo, phi) = make_preview_snippet(cached_text, h.col, mlen)
+        let tab_idx: Option<u64> = if has_tab { .Some(tab_idx_val) } else { .None }
+        out.push(SearchDrawerHit {
+            path: path.clone()
+            title: title.clone()
+            tab_idx
+            line: h.line
+            col: h.col
+            match_len: mlen
+            preview: move preview
+            preview_match_lo: plo
+            preview_match_hi: phi
+        })
+    }
+    move out
+}
+
+/// Searches every open tab in `tabs` up to `max_hits` total matches, returning grouped results
+/// with highlighted line previews.
+pub fn search_open_tabs(
+    tabs: [bloodpad.model.TabDoc],
+    query: str,
+    opts: bloodpad.buffer.SearchOptions,
+    max_hits: u64,
+) -> MultiSearchOutput {
+    if query.is_empty() || max_hits == 0u64 {
+        return MultiSearchOutput {
+            groups: []
+            total_hits: 0u64
+            files_scanned: 0u64
+            truncated: false
+            error: ""
+        }
+    }
+
+    let check_res = bloodpad.buffer.search_buffer_cached(
+        bloodpad.buffer.TextBuffer.empty(),
+        query,
+        opts,
+        1u64,
+    )
+    if !check_res.error.is_empty() {
+        return MultiSearchOutput {
+            groups: []
+            total_hits: 0u64
+            files_scanned: 0u64
+            truncated: false
+            error: check_res.error.clone()
+        }
+    }
+
+    let groups: Vec<SearchFileGroup> = []
+    let total_hits: u64 = 0u64
+    let files_scanned: u64 = 0u64
+    let truncated = false
+
+    for ti in 0u64..tabs.len() {
+        if total_hits >= max_hits {
+            truncated = true
+            break
+        }
+        let remaining = max_hits - total_hits
+        let res = bloodpad.buffer.search_buffer_cached(tabs[ti].buf, query, opts, remaining)
+        files_scanned += 1u64
+        if !res.error.is_empty() {
+            return MultiSearchOutput {
+                groups: []
+                total_hits: 0u64
+                files_scanned
+                truncated: false
+                error: res.error.clone()
+            }
+        }
+        if res.truncated {
+            truncated = true
+        }
+        if res.hits.len() > 0u64 {
+            let drawer_hits = build_drawer_hits(
+                tabs[ti].buf,
+                res.hits.view_of(),
+                tabs[ti].path,
+                tabs[ti].title,
+                true,
+                ti,
+            )
+            total_hits += drawer_hits.len()
+            groups.push(SearchFileGroup {
+                path: tabs[ti].path.clone()
+                title: tabs[ti].title.clone()
+                tab_idx: .Some(ti)
+                hits: move drawer_hits
+                collapsed: false
+            })
+        }
+    }
+
+    MultiSearchOutput {
+        groups: move groups
+        total_hits
+        files_scanned
+        truncated
+        error: ""
+    }
+}
+
+/// Returns `true` for VCS, build-output, dependency, and cache directories skipped by Find in Files.
+priv fn is_skipped_dir_name(name: str) -> bool {
+    name == ".git"
+        || name == ".blood"
+        || name == "node_modules"
+        || name == "target"
+        || name == ".hg"
+        || name == ".svn"
+        || name == "dist"
+        || name == "build"
+        || name == "__pycache__"
+        || name == ".cache"
+}
+
+/// Lists a directory and returns `(true, sorted_entry_names)`, or `(false, [])` if not a directory.
+priv fn list_dir_names_sorted(dir_path: str) -> (bool, Vec<str>) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir_path)?
+    } catch {
+        std.sys.IoError { .. } => return (false, [])
+    }
+    let names: Vec<str> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        let nm = entries[i].name.clone()
+        if !nm.is_empty() && nm != "." && nm != ".." {
+            names.push(move nm)
+        }
+    }
+    names.sort()
+    (true, move names)
+}
+
+/// Returns `(true, byte_len)` for a readable non-symlink entry, or `(false, 0)` if inaccessible
+/// or detected as a symlink (`stat` fails or differs in byte length from `lstat`).
+priv fn entry_size_if_regular(path: str) -> (bool, u64) needs { std.sys.Fs } {
+    let l_len: u64 = try {
+        std.sys.Fs.lstat(path)?.len
+    } catch {
+        std.sys.IoError { .. } => return (false, 0u64)
+    }
+    let s_len: u64 = try {
+        std.sys.Fs.stat(path)?.len
+    } catch {
+        std.sys.IoError { .. } => return (false, 0u64)
+    }
+    if l_len != s_len {
+        return (false, 0u64)
+    }
+    (true, l_len)
+}
+
+/// Reads up to 4 KiB from the start of `path` to check for NUL bytes without loading large binaries.
+priv fn sniff_file_is_binary(path: str) -> (bool, bool) needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let probe = std.bytes.Bytes.with_capacity(BINARY_SNIFF_BYTES)
+        let _ = std.sys.Fs.read_at(fd, 0u64, BINARY_SNIFF_BYTES, mut probe)?
+        (true, is_binary_sample(probe.view_of()))
+    } catch {
+        std.sys.IoError { .. } => (false, false)
+    }
+}
+
+/// Reads an entire file into a byte vector, returning `(false, [])` on I/O errors.
+priv fn read_file_bytes_ok(path: str) -> (bool, Vec<u8>) needs { std.sys.Fs } {
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return (false, [])
+    }
+    (true, move raw)
+}
+
+/// Recursively searches text files under `root_dir` matching `glob_filter` up to `max_hits` total.
+/// Skips VCS/build directories, symlinks, files over 8 MiB, and binary files.
+pub fn search_in_files(
+    root_dir: str,
+    glob_filter: str,
+    query: str,
+    opts: bloodpad.buffer.SearchOptions,
+    max_hits: u64,
+) -> MultiSearchOutput needs { std.sys.Fs } {
+    let root = root_dir.trim()
+    if root.is_empty() || query.is_empty() || max_hits == 0u64 {
+        return MultiSearchOutput {
+            groups: []
+            total_hits: 0u64
+            files_scanned: 0u64
+            truncated: false
+            error: ""
+        }
+    }
+
+    let check_res = bloodpad.buffer.search_buffer_cached(
+        bloodpad.buffer.TextBuffer.empty(),
+        query,
+        opts,
+        1u64,
+    )
+    if !check_res.error.is_empty() {
+        return MultiSearchOutput {
+            groups: []
+            total_hits: 0u64
+            files_scanned: 0u64
+            truncated: false
+            error: check_res.error.clone()
+        }
+    }
+
+    let (root_ok, root_names) = list_dir_names_sorted(root)
+    if !root_ok {
+        return MultiSearchOutput {
+            groups: []
+            total_hits: 0u64
+            files_scanned: 0u64
+            truncated: false
+            error: ""
+        }
+    }
+
+    let stack: Vec<DirWalkFrame> = [DirWalkFrame {
+        dir_path: move root
+        rel_prefix: ""
+        depth: 0u64
+        names: move root_names
+    }]
+    let groups: Vec<SearchFileGroup> = []
+    let total_hits: u64 = 0u64
+    let files_scanned: u64 = 0u64
+    let truncated = false
+    let dirs_visited: u64 = 0u64
+
+    while stack.len() > 0u64 {
+        if total_hits >= max_hits {
+            truncated = true
+            break
+        }
+        let frame = stack.pop() catch { NotFound => break }
+        dirs_visited += 1u64
+        if dirs_visited > MAX_SEARCH_DIRS_VISITED {
+            truncated = true
+            break
+        }
+
+        let subdirs: Vec<DirWalkFrame> = []
+        for ni in 0u64..frame.names.len() {
+            if total_hits >= max_hits {
+                truncated = true
+                break
+            }
+            let name = frame.names[ni].clone()
+            if is_skipped_dir_name(name) {
+                continue
+            }
+            let full_path = std.path.join(frame.dir_path, name)
+            let (ok_stat, file_len) = entry_size_if_regular(full_path)
+            if !ok_stat {
+                continue
+            }
+            let rel_path = if frame.rel_prefix.is_empty() {
+                name.clone()
+            } else {
+                "${frame.rel_prefix}/$name"
+            }
+
+            let (is_dir, sub_names) = list_dir_names_sorted(full_path)
+            if is_dir {
+                if frame.depth < MAX_SEARCH_DIR_DEPTH {
+                    subdirs.push(DirWalkFrame {
+                        dir_path: move full_path
+                        rel_prefix: move rel_path
+                        depth: frame.depth + 1u64
+                        names: move sub_names
+                    })
+                }
+                continue
+            }
+
+            if file_len > MAX_SEARCH_FILE_BYTES {
+                continue
+            }
+            if !glob_matches(glob_filter, name) {
+                continue
+            }
+            if file_len > 65_536u64 {
+                let (sniff_ok, is_bin) = sniff_file_is_binary(full_path)
+                if !sniff_ok || is_bin {
+                    continue
+                }
+            }
+            let (read_ok, raw) = read_file_bytes_ok(full_path)
+            if !read_ok {
+                continue
+            }
+            if is_binary_sample(raw.view_of()) {
+                continue
+            }
+
+            files_scanned += 1u64
+            let buf = bloodpad.buffer.TextBuffer.from_bytes(move raw)
+            let remaining = max_hits - total_hits
+            let res = bloodpad.buffer.search_buffer_cached(buf, query, opts, remaining)
+            if !res.error.is_empty() {
+                return MultiSearchOutput {
+                    groups: []
+                    total_hits: 0u64
+                    files_scanned
+                    truncated: false
+                    error: res.error.clone()
+                }
+            }
+            if res.truncated {
+                truncated = true
+            }
+            if res.hits.len() > 0u64 {
+                let drawer_hits = build_drawer_hits(
+                    buf,
+                    res.hits.view_of(),
+                    full_path,
+                    rel_path,
+                    false,
+                    0u64,
+                )
+                total_hits += drawer_hits.len()
+                groups.push(SearchFileGroup {
+                    path: move full_path
+                    title: move rel_path
+                    tab_idx: .None
+                    hits: move drawer_hits
+                    collapsed: false
+                })
+            }
+        }
+
+        if !truncated && total_hits < max_hits {
+            while subdirs.len() > 0u64 {
+                let sub = subdirs.pop() catch { NotFound => break }
+                stack.push(move sub)
+            }
+        }
+    }
+
+    MultiSearchOutput {
+        groups: move groups
+        total_hits
+        files_scanned
+        truncated
+        error: ""
+    }
+}
+
+/// Adds every unique `hit.line` from `tab.find_hits` into `tab.bookmarks` (kept sorted ascending
+/// and deduplicated), returning the number of newly added bookmarks.
+pub fn bookmark_all_matches(mut tab: bloodpad.model.TabDoc) -> u64 {
+    if tab.find_hits.len() == 0u64 { return 0u64 }
+    let seen: Set<u64> = Set.new()
+    let merged: Vec<u64> = Vec.with_capacity(tab.bookmarks.len() + tab.find_hits.len())
+    for i in 0u64..tab.bookmarks.len() {
+        let ln = tab.bookmarks[i]
+        if seen.insert(ln) {
+            merged.push(ln)
+        }
+    }
+    let added: u64 = 0u64
+    for i in 0u64..tab.find_hits.len() {
+        let ln = tab.find_hits[i].line
+        if seen.insert(ln) {
+            merged.push(ln)
+            added += 1u64
+        }
+    }
+    if added > 0u64 || merged.len() != tab.bookmarks.len() {
+        merged.sort()
+        tab.bookmarks = move merged
+    }
+    added
+}

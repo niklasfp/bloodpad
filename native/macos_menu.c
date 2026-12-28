@@ -482,8 +482,12 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     id search_menu = bp_make_menu("Search");
     bp_add_item(search_menu, "Find\xe2\x80\xa6", "f", BP_MOD_COMMAND, 70u);
     bp_add_item(search_menu, "Find & Replace\xe2\x80\xa6", "f", BP_MOD_COMMAND | BP_MOD_OPTION, 71u);
+    bp_add_item(search_menu, "Find in All Open Tabs\xe2\x80\xa6", "f", BP_MOD_COMMAND | BP_MOD_SHIFT, 78u);
+    bp_add_item(search_menu, "Find in Files\xe2\x80\xa6", "", 0UL, 148u);
     bp_add_item(search_menu, "Find Next", "", 0UL, 72u);
     bp_add_item(search_menu, "Find Previous", "", 0UL, 73u);
+    bp_add_item(search_menu, "Bookmark All Matching Lines", "", 0UL, 149u);
+    bp_add_item(search_menu, "Search Results Drawer", "", 0UL, 150u);
     bp_add_sep(search_menu);
     bp_add_item(search_menu, "Go to Line\xe2\x80\xa6", "g", BP_MOD_COMMAND, 74u);
     bp_add_sep(search_menu);

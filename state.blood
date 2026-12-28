@@ -2351,6 +2351,7 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
         .OpenFind { with_replace } => {
             s.find_open = true
             s.replace_open = with_replace
+            s.find_scope = .ActiveTab
             if s.active_tab < s.tabs.len() {
                 let sel = selected_text(s.tabs[s.active_tab])
                 if !sel.is_empty() && !sel.contains("\n") && sel.len() <= 128u64 {
@@ -2361,6 +2362,277 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
                 recompute_search(mut s)
             }
         }
+        .OpenFindInTabs => {
+            s.find_open = true
+            s.replace_open = false
+            s.find_scope = .OpenTabs
+            if s.active_tab < s.tabs.len() {
+                let sel = selected_text(s.tabs[s.active_tab])
+                if !sel.is_empty() && !sel.contains("\n") && sel.len() <= 128u64 {
+                    s.find_query = sel
+                }
+            }
+            if !s.find_query.is_empty() {
+                let out = bloodpad.search.search_open_tabs(s.tabs.view_of(), s.find_query, s.find_opts, s.settings.max_search_hits)
+                s.search_drawer_groups = move out.groups
+                s.search_drawer_total = out.total_hits
+                s.search_drawer_files = out.files_scanned
+                s.search_drawer_truncated = out.truncated
+                s.search_drawer_error = move out.error
+                s.search_drawer_query = s.find_query.clone()
+                s.search_drawer_selected = 0u64
+                s.search_drawer_open = true
+            }
+        }
+        .OpenFindInFiles => {
+            s.find_open = true
+            s.replace_open = false
+            s.find_scope = .InFiles
+            if s.search_dir.is_empty() && s.active_tab < s.tabs.len() && !s.tabs[s.active_tab].path.is_empty() {
+                let p_opt: Option<str> = try { .Some(std.path.parent(s.tabs[s.active_tab].path)?) } catch { NotFound => .None }
+                if p_opt is .Some(dir) { s.search_dir = move dir }
+            }
+            if s.active_tab < s.tabs.len() {
+                let sel = selected_text(s.tabs[s.active_tab])
+                if !sel.is_empty() && !sel.contains("\n") && sel.len() <= 128u64 {
+                    s.find_query = sel
+                }
+            }
+        }
+        .SetFindScope { scope } => {
+            s.find_scope = scope
+            if scope is .InFiles {
+                s.replace_open = false
+                if s.search_dir.is_empty() && s.active_tab < s.tabs.len() && !s.tabs[s.active_tab].path.is_empty() {
+                    let p_opt: Option<str> = try { .Some(std.path.parent(s.tabs[s.active_tab].path)?) } catch { NotFound => .None }
+                    if p_opt is .Some(dir) { s.search_dir = move dir }
+                }
+            } else if scope is .OpenTabs {
+                s.replace_open = false
+                if !s.find_query.is_empty() {
+                    let out = bloodpad.search.search_open_tabs(s.tabs.view_of(), s.find_query, s.find_opts, s.settings.max_search_hits)
+                    s.search_drawer_groups = move out.groups
+                    s.search_drawer_total = out.total_hits
+                    s.search_drawer_files = out.files_scanned
+                    s.search_drawer_truncated = out.truncated
+                    s.search_drawer_error = move out.error
+                    s.search_drawer_query = s.find_query.clone()
+                    s.search_drawer_selected = 0u64
+                    s.search_drawer_open = true
+                }
+            }
+        }
+        .SetSearchDir { text } => {
+            s.search_dir = move text
+        }
+        .SetSearchGlob { text } => {
+            s.search_glob = move text
+        }
+        .RequestPickSearchFolder => {
+            s.pending_io = .PickSearchFolder
+        }
+        .RunMultiSearch => {
+            if s.find_query.is_empty() {
+                s.status_toast = "Enter a search query first"
+                return
+            }
+            match s.find_scope {
+                .ActiveTab => {
+                    recompute_search(mut s)
+                    if s.active_tab < s.tabs.len() && s.tabs[s.active_tab].find_hits.len() > 0u64 {
+                        let next_i = (s.tabs[s.active_tab].find_active_idx + 1u64) % s.tabs[s.active_tab].find_hits.len()
+                        jump_to_hit(mut s.tabs[s.active_tab], next_i, s.viewport_rows)
+                        refresh_active_highlights(mut s)
+                    }
+                }
+                .OpenTabs => {
+                    let out = bloodpad.search.search_open_tabs(s.tabs.view_of(), s.find_query, s.find_opts, s.settings.max_search_hits)
+                    let hits_n = out.total_hits
+                    let groups_n = out.groups.len()
+                    s.search_drawer_groups = move out.groups
+                    s.search_drawer_total = hits_n
+                    s.search_drawer_files = out.files_scanned
+                    s.search_drawer_truncated = out.truncated
+                    s.search_drawer_error = move out.error
+                    s.search_drawer_query = s.find_query.clone()
+                    s.search_drawer_selected = 0u64
+                    s.search_drawer_open = true
+                    s.status_toast = "Found $hits_n match(es) across $groups_n open tab(s)"
+                }
+                .InFiles => {
+                    let dir = s.search_dir.trim()
+                    if dir.is_empty() {
+                        s.status_toast = "Select or type a folder for Find in Files"
+                        return
+                    }
+                    s.search_drawer_open = true
+                    s.search_drawer_query = s.find_query.clone()
+                    s.pending_io = .RunFindInFiles {
+                        dir: move dir
+                        glob: s.search_glob.clone()
+                        query: s.find_query.clone()
+                        opts: s.find_opts
+                    }
+                }
+            }
+        }
+        .ApplyMultiSearchResults { out, query } => {
+            let hits_n = out.total_hits
+            let files_n = out.files_scanned
+            let groups_n = out.groups.len()
+            let err_s = out.error.clone()
+            s.search_drawer_groups = move out.groups
+            s.search_drawer_total = hits_n
+            s.search_drawer_files = files_n
+            s.search_drawer_truncated = out.truncated
+            s.search_drawer_error = move out.error
+            s.search_drawer_query = move query
+            s.search_drawer_selected = 0u64
+            s.search_drawer_open = true
+            s.status_toast = if !err_s.is_empty() {
+                err_s
+            } else {
+                "Found $hits_n match(es) in $groups_n file(s) ($files_n scanned)"
+            }
+        }
+        .BookmarkAllMatches => {
+            if s.active_tab >= s.tabs.len() { return }
+            if s.find_query.is_empty() {
+                s.status_toast = "Enter a search query to bookmark matches"
+                return
+            }
+            let idx = s.active_tab
+            if s.tabs[idx].find_hits.is_empty() {
+                recompute_search(mut s)
+            }
+            let added = bloodpad.search.bookmark_all_matches(mut s.tabs[idx])
+            s.status_toast = if added > 0u64 {
+                "Bookmarked $added matching line(s) (${s.tabs[idx].bookmarks.len()} total)"
+            } else if s.tabs[idx].find_hits.is_empty() {
+                "No matches to bookmark"
+            } else {
+                "All matching lines already bookmarked"
+            }
+        }
+        .ToggleSearchDrawer => {
+            s.search_drawer_open = !s.search_drawer_open
+        }
+        .CloseSearchDrawer => {
+            s.search_drawer_open = false
+        }
+        .ResizeSearchDrawer { delta_h } => {
+            let nh = s.search_drawer_h + delta_h
+            let max_h = if s.viewport_h > 300.0 { s.viewport_h * 0.55 } else { 260.0 }
+            s.search_drawer_h = if nh < 120.0 { 120.0 } else if nh > max_h { max_h } else { nh }
+        }
+        .ToggleSearchGroup { group_idx } => {
+            if group_idx < s.search_drawer_groups.len() {
+                s.search_drawer_groups[group_idx].collapsed = !s.search_drawer_groups[group_idx].collapsed
+            }
+        }
+        .SearchDrawerMoveSelection { delta } => {
+            let total_vis: u64 = 0u64
+            for gi in 0u64..s.search_drawer_groups.len() {
+                if !s.search_drawer_groups[gi].collapsed {
+                    total_vis += s.search_drawer_groups[gi].hits.len()
+                }
+            }
+            if total_vis == 0u64 { return }
+            let cur = s.search_drawer_selected
+            let next: u64 = if delta < 0 {
+                let d = (0 - delta).to_u64()
+                if cur >= d { cur - d } else { total_vis - 1u64 }
+            } else {
+                (cur + delta.to_u64()) % total_vis
+            }
+            s.search_drawer_selected = next
+        }
+        .SearchDrawerActivateSelected => {
+            let want = s.search_drawer_selected
+            let flat: u64 = 0u64
+            for gi in 0u64..s.search_drawer_groups.len() {
+                if s.search_drawer_groups[gi].collapsed { continue }
+                let hn = s.search_drawer_groups[gi].hits.len()
+                if want < flat + hn {
+                    let hi = want - flat
+                    reduce(mut s, .SearchDrawerJumpTo { group_idx: gi, hit_idx: hi })
+                    return
+                }
+                flat += hn
+            }
+        }
+        .SearchDrawerJumpTo { group_idx, hit_idx } => {
+            if group_idx >= s.search_drawer_groups.len() { return }
+            if hit_idx >= s.search_drawer_groups[group_idx].hits.len() { return }
+            // Keep selected flat index in sync with clicked row
+            let flat: u64 = 0u64
+            for gi in 0u64..group_idx {
+                if !s.search_drawer_groups[gi].collapsed {
+                    flat += s.search_drawer_groups[gi].hits.len()
+                }
+            }
+            s.search_drawer_selected = flat + hit_idx
+            let h_path = s.search_drawer_groups[group_idx].hits[hit_idx].path.clone()
+            let h_tab = s.search_drawer_groups[group_idx].hits[hit_idx].tab_idx
+            let h_line = s.search_drawer_groups[group_idx].hits[hit_idx].line
+            let h_col = s.search_drawer_groups[group_idx].hits[hit_idx].col
+            let h_len = s.search_drawer_groups[group_idx].hits[hit_idx].match_len
+
+            let target_tab: Option<u64> = match h_tab {
+                .Some(ti) => if ti < s.tabs.len() && (h_path.is_empty() || s.tabs[ti].path == h_path) {
+                    .Some(ti)
+                } else {
+                    .None
+                }
+                .None => .None
+            }
+            let resolved_tab: Option<u64> = match target_tab {
+                .Some(ti) => .Some(ti)
+                .None => if !h_path.is_empty() {
+                    for ti in 0u64..s.tabs.len() {
+                        if s.tabs[ti].path == h_path { break .Some(ti) }
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            }
+            match resolved_tab {
+                .Some(ti) => {
+                    s.active_tab = ti
+                    let start_off = s.tabs[ti].buf.line_col_to_offset(h_line, h_col)
+                    let end_off = if start_off + h_len <= s.tabs[ti].buf.total_bytes { start_off + h_len } else { s.tabs[ti].buf.total_bytes }
+                    s.tabs[ti].anchor = start_off
+                    s.tabs[ti].cursor = end_off
+                    s.tabs[ti].preferred_col = h_col + h_len
+                    ensure_cursor_visible(mut s.tabs[ti], s.viewport_rows, s.viewport_cols, s.word_wrap)
+                    s.tabs[ti].hl_valid = false
+                    refresh_active_highlights(mut s)
+                    s.status_toast = "Jumped to ${s.tabs[ti].title}:${h_line + 1u64}:${h_col + 1u64}"
+                }
+                .None => {
+                    if !h_path.is_empty() {
+                        s.pending_io = .OpenAndJump { path: move h_path, line: h_line, col: h_col, match_len: h_len }
+                    }
+                }
+            }
+        }
+        .OpenFileLoadedAndJump { title, path, buf, line, col, match_len } => {
+            reduce(mut s, .OpenFileLoaded { title, path, buf: move buf })
+            if s.active_tab < s.tabs.len() {
+                let ti = s.active_tab
+                let start_off = s.tabs[ti].buf.line_col_to_offset(line, col)
+                let end_off = if start_off + match_len <= s.tabs[ti].buf.total_bytes { start_off + match_len } else { s.tabs[ti].buf.total_bytes }
+                s.tabs[ti].anchor = start_off
+                s.tabs[ti].cursor = end_off
+                s.tabs[ti].preferred_col = col + match_len
+                ensure_cursor_visible(mut s.tabs[ti], s.viewport_rows, s.viewport_cols, s.word_wrap)
+                s.tabs[ti].hl_valid = false
+                refresh_active_highlights(mut s)
+                s.status_toast = "Opened ${s.tabs[ti].title}:${line + 1u64}:${col + 1u64}"
+            }
+        }
         .CloseFind => {
             s.find_open = false
             s.replace_open = false
@@ -2368,7 +2640,19 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
         .SetFindQuery { text } => {
             s.find_query = text
             recompute_search(mut s)
-            if s.active_tab < s.tabs.len() && s.tabs[s.active_tab].find_hits.len() > 0u64 {
+            if s.find_scope is .OpenTabs {
+                let out = bloodpad.search.search_open_tabs(s.tabs.view_of(), s.find_query, s.find_opts, s.settings.max_search_hits)
+                s.search_drawer_groups = move out.groups
+                s.search_drawer_total = out.total_hits
+                s.search_drawer_files = out.files_scanned
+                s.search_drawer_truncated = out.truncated
+                s.search_drawer_error = move out.error
+                s.search_drawer_query = s.find_query.clone()
+                s.search_drawer_selected = 0u64
+                if !s.find_query.is_empty() {
+                    s.search_drawer_open = true
+                }
+            } else if s.active_tab < s.tabs.len() && s.tabs[s.active_tab].find_hits.len() > 0u64 {
                 jump_to_hit(mut s.tabs[s.active_tab], 0u64, s.viewport_rows)
                 refresh_active_highlights(mut s)
             }
@@ -3086,8 +3370,12 @@ pub fn filter_palette_commands(
     }
 
     // Search & Navigation
-    push_pal(mut all, "Search", "Find…", "${mk}F", s.find_open && !s.replace_open, .OpenFind { with_replace: false })
+    push_pal(mut all, "Search", "Find…", "${mk}F", s.find_open && !s.replace_open && (s.find_scope is .ActiveTab), .OpenFind { with_replace: false })
     push_pal(mut all, "Search", "Find and Replace…", if std.os.macos() { "${opt_k}${mk}F" } else { "${mk}H" }, s.find_open && s.replace_open, .OpenFind { with_replace: true })
+    push_pal(mut all, "Search", "Find in All Open Tabs…", "${sh_k}${mk}F", s.find_open && (s.find_scope is .OpenTabs), .OpenFindInTabs)
+    push_pal(mut all, "Search", "Find in Files…", "", s.find_open && (s.find_scope is .InFiles), .OpenFindInFiles)
+    push_pal(mut all, "Search", "Bookmark All Matching Lines", "", false, .BookmarkAllMatches)
+    push_pal(mut all, "Search", "Toggle Search Results Drawer", "", s.search_drawer_open, .ToggleSearchDrawer)
     push_pal(mut all, "Search", "Go to Line…", "${mk}G", false, .OpenGoToLine)
     push_pal(mut all, "Search", "Jump to Matching Bracket", "${mk}M", false, .JumpToMatchingBracket)
     push_pal(mut all, "Search", "Toggle Bookmark at Line", "", false, .ToggleBookmarkAtCursor)

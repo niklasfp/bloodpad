@@ -1742,3 +1742,83 @@ test "extended case, line, and bookmark batch transforms are UTF-8 safe and full
     bloodpad.state.reduce(mut st5, .Undo)
     assert buf_to_str(st5.tabs[0].buf) == bm_src
 }
+
+test "multi-tab search, Find in Files with glob and .git exclusion, bookmark-all-matches, and live UI drawer click-to-jump" {
+    provide { std.sys.Host } {
+        // 1. Glob matching unit checks
+        assert bloodpad.search.glob_matches("", "anything.rs")
+        assert bloodpad.search.glob_matches("*.blood;*.ts", "main.blood")
+        assert bloodpad.search.glob_matches("*.blood;*.ts", "APP.TS")
+        assert !bloodpad.search.glob_matches("*.blood;*.ts", "README.md")
+        assert bloodpad.search.glob_matches("foo_?.txt", "foo_1.txt")
+        assert !bloodpad.search.glob_matches("foo_?.txt", "foo_12.txt")
+
+        // 2. Recursive directory search with glob filtering, .git exclusion & binary file sniff
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_fif") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let root = tmp.path()
+        let sub_src = std.path.join(root, "src")
+        let sub_git = std.path.join(root, ".git")
+        let _ = std.sys.Fs.make_dir_all(sub_src)?
+        let _ = std.sys.Fs.make_dir_all(sub_git)?
+        let f_blood = std.path.join(sub_src, "engine.blood")
+        let f_md = std.path.join(root, "notes.md")
+        let f_git = std.path.join(sub_git, "config.blood")
+        let f_bin = std.path.join(sub_src, "blob.blood")
+
+        std.sys.Fs.write_atomic(f_blood, std.bytes.of_str("fn alpha() {\n    let needle = 42\n    return needle\n}\n").view_of())?
+        std.sys.Fs.write_atomic(f_md, std.bytes.of_str("needle in markdown\n").view_of())?
+        std.sys.Fs.write_atomic(f_git, std.bytes.of_str("needle inside .git must be skipped\n").view_of())?
+        let bin_bytes: Vec<u8> = ['n', 'e', 'e', 'd', 'l', 'e', 0u8, 1u8, 2u8]
+        std.sys.Fs.write_atomic(f_bin, bin_bytes.view_of())?
+
+        let res = bloodpad.search.search_in_files(root, "*.blood", "needle", bloodpad.buffer.SearchOptions {}, 500u64)
+        assert res.error.is_empty()
+        assert res.groups.len() == 1u64
+        assert res.total_hits == 2u64
+        assert res.groups[0].path == f_blood
+        assert res.groups[0].hits[0].line == 1u64
+        assert res.groups[0].hits[1].line == 2u64
+
+        // 3. Multi-tab search + Bookmark All Matching Lines + live ui.Scene click-to-jump
+        let st = bloodpad.state.initial_state()
+        assert st.tabs.len() >= 2u64
+        bloodpad.state.reduce(mut st, .OpenFind { with_replace: false })
+        bloodpad.state.reduce(mut st, .SetFindQuery { text: "fn" })
+        bloodpad.state.reduce(mut st, .BookmarkAllMatches)
+        assert st.tabs[0].bookmarks.len() > 0u64
+
+        bloodpad.state.reduce(mut st, .OpenFindInTabs)
+        bloodpad.state.reduce(mut st, .SetFindQuery { text: "return" })
+        assert st.search_drawer_open
+        assert st.search_drawer_groups.len() >= 2u64
+        assert st.search_drawer_total >= 2u64
+
+        // Switch to tab 0, then click a hit in group 1 inside live ui.Scene to jump straight to tab 1!
+        bloodpad.state.reduce(mut st, .SelectTab { idx: 0u64 })
+        assert st.active_tab == 0u64
+
+        let sh = ui.FakeShell {}
+        let sc = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1380.0, 860.0)
+        bloodpad.state.reduce(mut st, .SetViewportSize { w: 1380.0, h: 860.0 })
+        let _ = sc.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+        let target_id = ui.key("root").child("shell").child("search_drawer").child("sr_scroll").child("sr_list").child("sr_hit_1_0")
+        let hit_rect_opt = sc.rect_of(target_id)
+        assert hit_rect_opt.is_some()
+        if hit_rect_opt is .Some(hr) {
+            let cx = hr.x + hr.w * 0.5
+            let cy = hr.y + hr.h * 0.5
+            sc.input_with(mut st, .Move { x: cx, y: cy }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+            sc.input_with(mut st, .Down { x: cx, y: cy }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+            sc.input_with(mut st, .Up { x: cx, y: cy }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        }
+        assert st.active_tab == 1u64
+    }
+}

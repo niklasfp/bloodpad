@@ -142,6 +142,9 @@ pub enum PendingIo {
     ClipboardCut { text: str }
     ClipboardPaste
     DiscardSession
+    PickSearchFolder
+    RunFindInFiles { dir: str, glob: str, query: str, opts: bloodpad.buffer.SearchOptions }
+    OpenAndJump { path: str, line: u64, col: u64, match_len: u64 }
 }
 
 /// One pre-tokenized viewport line cached for 60 FPS GPU rendering without re-lexing every frame.
@@ -242,6 +245,18 @@ pub struct EditorState {
     pub find_query: str
     pub replace_text: str
     pub find_opts: bloodpad.buffer.SearchOptions
+    pub find_scope: bloodpad.search.FindScope = bloodpad.search.FindScope.ActiveTab
+    pub search_dir: str = ""
+    pub search_glob: str = ""
+    pub search_drawer_open: bool = false
+    pub search_drawer_h: f32 = 210.0
+    pub search_drawer_groups: Vec<bloodpad.search.SearchFileGroup> = []
+    pub search_drawer_total: u64 = 0u64
+    pub search_drawer_files: u64 = 0u64
+    pub search_drawer_truncated: bool = false
+    pub search_drawer_error: str = ""
+    pub search_drawer_query: str = ""
+    pub search_drawer_selected: u64 = 0u64
     pub goto_input: str
     pub modal: ModalKind
     pub viewport_rows: u64
@@ -443,6 +458,24 @@ pub enum Msg {
     ReplaceCurrent
     ReplaceAll
     ApplyPagedSearch { hits: Vec<bloodpad.buffer.SearchHit>, truncated: bool, error: str }
+    // Multi-tab / Find-in-Files & Search Results Drawer
+    OpenFindInTabs
+    OpenFindInFiles
+    SetFindScope { scope: bloodpad.search.FindScope }
+    SetSearchDir { text: str }
+    SetSearchGlob { text: str }
+    RequestPickSearchFolder
+    RunMultiSearch
+    ApplyMultiSearchResults { out: bloodpad.search.MultiSearchOutput, query: str }
+    BookmarkAllMatches
+    ToggleSearchDrawer
+    CloseSearchDrawer
+    ResizeSearchDrawer { delta_h: f32 }
+    ToggleSearchGroup { group_idx: u64 }
+    SearchDrawerMoveSelection { delta: i64 }
+    SearchDrawerActivateSelected
+    SearchDrawerJumpTo { group_idx: u64, hit_idx: u64 }
+    OpenFileLoadedAndJump { title: str, path: str, buf: bloodpad.buffer.TextBuffer, line: u64, col: u64, match_len: u64 }
     // Modals, Go To Line & Categorized Settings
     OpenGoToLine
     SetGoToInput { text: str }
