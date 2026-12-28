@@ -530,6 +530,8 @@ test "headless GUI drives typing, wheel scroll, shortcuts, modals, and ui.Tape r
     assert rect_opt.is_some()
     let .Some(r) = rect_opt else { return }
 
+    let cmd_m = if std.os.macos() { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }
+
     // Focus code surface, scroll via real .Wheel event, and verify precise trackpad accumulation
     let tape = ui.Tape {
         steps: [
@@ -537,9 +539,9 @@ test "headless GUI drives typing, wheel scroll, shortcuts, modals, and ui.Tape r
             .Wheel { x: r.x + 120.0, y: r.y + 120.0, dy: 4.0, dx: 0.0, phase: .Changed, momentum_phase: .None, precise: true }
             .Wheel { x: r.x + 120.0, y: r.y + 120.0, dy: 4.0, dx: 0.0, phase: .Changed, momentum_phase: .None, precise: true }
             .Wheel { x: r.x + 120.0, y: r.y + 120.0, dy: 120.0, dx: 0.0, phase: .Changed, momentum_phase: .None, precise: true }
-            .Key { key: .Char { ch: 'f' }, mods: ui.Mods { cmd: true } }
+            .Key { key: .Char { ch: 'f' }, mods: cmd_m }
             .Key { key: .Escape, mods: ui.Mods {} }
-            .Key { key: .Char { ch: 'g' }, mods: ui.Mods { cmd: true } }
+            .Key { key: .Char { ch: 'g' }, mods: cmd_m }
             .Key { key: .Escape, mods: ui.Mods {} }
             .Tick { now_ns: 650_000_000u64 }
         ]
@@ -574,7 +576,7 @@ test "headless GUI drives typing, wheel scroll, shortcuts, modals, and ui.Tape r
     scene.input_with(mut state, .Focus { id: code_id }, bloodpad.gui.draw, bloodpad.gui.on_msg)
     scene.input_with(mut state, .Commit { text: "// hello", composed: false }, bloodpad.gui.draw, bloodpad.gui.on_msg)
     assert state.tabs[0].buf.total_bytes == before_bytes + 8u64
-    scene.input_with(mut state, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    scene.input_with(mut state, .Key { key: .Char { ch: 'z' }, mods: cmd_m }, bloodpad.gui.draw, bloodpad.gui.on_msg)
     assert state.tabs[0].buf.total_bytes == before_bytes
 
     // Dialog Cancel (Esc) reverts Settings live preview (including Plastic Blood GPU FX theme!)
