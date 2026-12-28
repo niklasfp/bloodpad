@@ -1361,19 +1361,19 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
         .CloseTab { idx } => {
             if idx >= s.tabs.len() { return }
             if s.tabs.len() == 1u64 {
-                if is_empty_clean_untitled(s.tabs[0]) {
-                    return
+                if !is_empty_clean_untitled(s.tabs[0]) {
+                    remember_closed_tab(mut s, s.tabs[0])
                 }
-                remember_closed_tab(mut s, s.tabs[0])
-                let id = s.next_tab_id
-                s.next_tab_id += 1u64
-                let plain_g = if s.grammars.len() > 0u64 { s.grammars.len() - 1u64 } else { 0u64 }
-                let buf = bloodpad.buffer.TextBuffer.empty()
-                buf.eol = s.settings.default_eol
-                s.tabs[0] = make_tab(id, "untitled-1.txt", "", move buf, plain_g)
+                s.tabs.clear()
                 s.active_tab = 0u64
-                s.status_toast = "Closed tab"
-                refresh_active_highlights(mut s)
+                s.find_open = false
+                s.replace_open = false
+                s.inc_search_open = false
+                s.split_open = false
+                s.outline_symbols.clear()
+                s.session_dirty = true
+                s.status_toast = "Closed last tab — Home"
+                if s.workspace.open { rebuild_workspace_rows(mut s) }
                 return
             }
             remember_closed_tab(mut s, s.tabs[idx])
@@ -1466,9 +1466,7 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             refresh_active_highlights(mut s)
         }
         .CloseAllTabs => {
-            if s.tabs.len() == 1u64 && is_empty_clean_untitled(s.tabs[0]) {
-                return
-            }
+            if s.tabs.is_empty() { return }
             let old_tabs = std.mem.replace(mut s.tabs, [])
             while old_tabs.len() > 0u64 {
                 let t = old_tabs.pop() catch { NotFound => break }
@@ -1476,15 +1474,15 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
                     remember_closed_tab(mut s, t)
                 }
             }
-            let id = s.next_tab_id
-            s.next_tab_id += 1u64
-            let plain_g = if s.grammars.len() > 0u64 { s.grammars.len() - 1u64 } else { 0u64 }
-            let buf = bloodpad.buffer.TextBuffer.empty()
-            buf.eol = s.settings.default_eol
-            s.tabs = [make_tab(id, "untitled-1.txt", "", move buf, plain_g)]
             s.active_tab = 0u64
-            s.status_toast = "Closed all tabs"
-            refresh_active_highlights(mut s)
+            s.find_open = false
+            s.replace_open = false
+            s.inc_search_open = false
+            s.split_open = false
+            s.outline_symbols.clear()
+            s.session_dirty = true
+            s.status_toast = "Closed all tabs — Home"
+            if s.workspace.open { rebuild_workspace_rows(mut s) }
         }
         .ReopenClosedTab => {
             let item = s.closed_tabs.pop() catch {
@@ -2941,6 +2939,7 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
 
         // ---- Find & Replace ----
         .OpenFind { with_replace } => {
+            if s.tabs.is_empty() { return }
             s.inc_search_open = false
             s.find_open = true
             s.replace_open = with_replace

@@ -58,6 +58,9 @@ A fast, standalone, Notepad++-inspired cross-platform native desktop code editor
 ### About BloodPad — Version, Commit SHA & Runtime Summary
 ![BloodPad About Modal](assets/gui-about-modal.png)
 
+### Home / Start Page — Shown When All Tabs Are Closed (Quick Actions, Recent Files & About)
+![BloodPad Home Page](assets/gui-home-page.png)
+
 ## Features & Architecture
 
 - **Piece Table + Lazy Paged Large-File Engine (`buffer.blood`)**

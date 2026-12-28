@@ -980,8 +980,10 @@ impl verify.Model<PadState, PadAct> for PadModel {
                 .Some(PadState { tab_count: nt, active_tab: nt - 1u8, ..s })
             }
             .CloseActive => {
-                if s.tab_count <= 1u8 {
-                    .Some(PadState { tab_count: 1u8, active_tab: 0u8, ..s })
+                if s.tab_count == 0u8 {
+                    .Some(PadState { tab_count: 0u8, active_tab: 0u8, find_open: false, ..s })
+                } else if s.tab_count == 1u8 {
+                    .Some(PadState { tab_count: 0u8, active_tab: 0u8, find_open: false, ..s })
                 } else {
                     let nt = s.tab_count - 1u8
                     let next_active = if m.plant_oob_tab_bug {
@@ -998,7 +1000,13 @@ impl verify.Model<PadState, PadAct> for PadModel {
                 let na = if s.tab_count > 1u8 { (s.active_tab + 1u8) % s.tab_count } else { 0u8 }
                 .Some(PadState { active_tab: na, ..s })
             }
-            .ToggleFind => .Some(PadState { find_open: !s.find_open, ..s })
+            .ToggleFind => {
+                if s.tab_count == 0u8 {
+                    .Some(PadState { find_open: false, ..s })
+                } else {
+                    .Some(PadState { find_open: !s.find_open, ..s })
+                }
+            }
             .OpenGoTo => .Some(PadState { modal: .GoToLine, ..s })
             .OpenLang => .Some(PadState { modal: .LanguagePicker, ..s })
             .OpenScope => .Some(PadState { modal: .ScopeInspector, ..s })
@@ -1009,10 +1017,14 @@ impl verify.Model<PadState, PadAct> for PadModel {
     }
 
     fn check(_m: PadModel, s: PadState, mut broken: Vec<verify.FailureId>) {
-        if s.tab_count == 0u8 || s.tab_count > 3u8 {
+        if s.tab_count > 3u8 {
             broken.push(verify.FailureId.invariant("tabs", .Custom("tab_count_oob")))
         }
-        if s.active_tab >= s.tab_count {
+        if s.tab_count == 0u8 {
+            if s.active_tab != 0u8 {
+                broken.push(verify.FailureId.invariant("tabs", .Custom("active_tab_oob")))
+            }
+        } else if s.active_tab >= s.tab_count {
             broken.push(verify.FailureId.invariant("tabs", .Custom("active_tab_oob")))
         }
     }
@@ -1154,9 +1166,9 @@ impl verify.Sut<PadState, PadAct> for RealPadSut {
 test "pkg/verify formal model check proves BFS safety, deadlock freedom, Tarjan liveness, and real-reducer conformance" {
     let sp = verify.spec<PadModel, PadState, PadAct>(PadModel {})
 
-    // Exhaustive BFS: (1+2+3 tab/active combos = 6) × 5 modals × 2 find × 13 themes = 780 states!
+    // Exhaustive BFS: (Home 0-tab×1 find + 6 tab/active combos×2 find = 13) × 5 modals × 13 themes = 845 states!
     let space = sp.explore(verify.ExploreOptions { name: "bloodpad_ui", deadlock: true })
-    assert space.states_len() == 780u64
+    assert space.states_len() == 845u64
 
     // Tarjan SCC temporal liveness proof: every open modal eventually closes.
     sp.liveness(space, verify.LivenessOptions { name: "bloodpad_modal_liveness" })
@@ -2556,15 +2568,20 @@ test "Tier 3.3 & 3.4: Folder as Workspace lazy tree, ignore rules, session resto
         assert !inc_st.inc_search_open
         assert inc_st.tabs[0].cursor == 0u64
 
-        // Closing last tab replaces non-empty tab with untitled-1.txt, and repeated closes are a no-op
+        // Closing last tab opens the Home screen (0 tabs) and repeated closes stay cleanly on Home
         bloodpad.state.reduce(mut inc_st, .CloseTab { idx: 0u64 })
+        assert inc_st.tabs.is_empty()
+        assert inc_st.active_tab == 0u64
+        bloodpad.state.reduce(mut inc_st, .CloseTab { idx: 0u64 })
+        assert inc_st.tabs.is_empty()
+        // Home screen renders cleanly in headless ui.Scene and NewTab creates untitled-1.txt
+        let hsh = ui.FakeShell {}
+        let hsc = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1280.0, 800.0)
+        bloodpad.state.reduce(mut inc_st, .SetViewportSize { w: 1280.0, h: 800.0 })
+        let _ = hsc.step_with(inc_st, mut hsh, ui.OutlineText {}, bloodpad.gui.draw)
+        assert hsc.rect_of(ui.key("root").child("shell").child("editor_body").child("home_view")).is_some()
+        bloodpad.state.reduce(mut inc_st, .NewTab)
         assert inc_st.tabs.len() == 1u64
         assert inc_st.tabs[0].title == "untitled-1.txt"
-        let keep_id = inc_st.tabs[0].id
-        bloodpad.state.reduce(mut inc_st, .CloseTab { idx: 0u64 })
-        bloodpad.state.reduce(mut inc_st, .CloseTab { idx: 0u64 })
-        assert inc_st.tabs.len() == 1u64
-        assert inc_st.tabs[0].title == "untitled-1.txt"
-        assert inc_st.tabs[0].id == keep_id
     }
 }

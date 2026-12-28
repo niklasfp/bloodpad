@@ -1933,13 +1933,207 @@ priv fn draw_minimap_and_scrollbar(
     }
 }
 
+/// Welcoming Home / Start Page shown when no document tabs are open.
+priv fn draw_home_view(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    s: bloodpad.model.EditorState,
+) {
+    let mk = os_mod()
+    let smk = if std.os.macos() { "⇧⌘" } else { "Ctrl+Shift+" }
+    let bg_col = if p.is_gpu_fancy { p.editor_bg.with_alpha(0.35) } else { p.editor_bg }
+    let wrap_st = v.style(ui.Style {
+        bg: .Some(bg_col)
+        pad: ui.Insets.xy(28.0, 28.0)
+        clip_children: true
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.modal_bg.with_alpha(if p.is_gpu_fancy { 0.86 } else { 0.96 }))
+        border_w: 1.0
+        border: .Some(p.border_strong)
+        radius: 10.0
+        pad: ui.Insets.all(16.0)
+        shadow_blur: 18.0
+        shadow_dy: 6.0
+        shadow_alpha: if p.is_light { 0.08 } else { 0.34 }
+    })
+    let act_st = v.style(ui.Style {
+        bg: .Some(p.toolbar_bg.with_alpha(0.60))
+        hover_bg: .Some(p.accent_soft)
+        border_w: 1.0
+        border: .Some(p.hairline)
+        radius: 7.0
+        pad: ui.Insets.xy(12.0, 8.0)
+    })
+    let kbd_st = v.style(ui.Style {
+        bg: .Some(p.editor_bg)
+        border_w: 1.0
+        border: .Some(p.hairline)
+        radius: 4.0
+        pad: ui.Insets.xy(6.0, 2.0)
+    })
+    let chip_st = v.style(ui.Style {
+        bg: .Some(p.accent_soft)
+        border_w: 1.0
+        border: .Some(p.accent.with_alpha(0.45))
+        corners: .Capsule
+        pad: ui.Insets.xy(9.0, 3.0)
+    })
+    let sec_st = v.style(ui.Style { font: font_semibold(12.5), color: .Some(p.ink) })
+    let lbl_st = v.style(ui.Style { font: font_semibold(12.0), color: .Some(p.ink) })
+    let sub_st = v.style(ui.Style { font: font_sans(11.5), color: .Some(p.muted) })
+    let kbd_txt = v.style(ui.Style { font: font_mono(10.5), color: .Some(p.muted) })
+    let chip_txt = v.style(ui.Style { font: font_mono(10.5), color: .Some(p.accent) })
+
+    v.row("editor_body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        if s.workspace.open && !s.workspace.root_path.is_empty() {
+            draw_workspace_sidebar(mut v, p, s)
+            v.rect("ws_vrule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+        }
+        v.col("home_view", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center, style: wrap_st }) { mut v =>
+            let max_w: f32 = if s.viewport_w > 920.0 { 780.0 } else if s.viewport_w > 640.0 { s.viewport_w - 100.0 } else { 540.0 }
+            v.col("home_inner", ui.Box { w: .Fixed { pt: max_w }, h: .Hug, gap: 18.0 }) { mut v =>
+                // Hero header
+                v.row("home_hero", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 12.0 }) { mut v =>
+                    v.row("home_hl", ui.Box { w: .Hug, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                        sf_icon(mut v, "home_logo", "doc.text.fill", 28.0, p.accent)
+                        v.col("home_ht", ui.Box { w: .Hug, h: .Hug, gap: 3.0 }) { mut v =>
+                            v.text("home_name", "BloodPad", v.style(ui.Style { font: font_semibold(22.0), color: .Some(p.ink) }))
+                            v.text("home_sub", "Native Pure-Blood Code Editor · v${bloodpad.model.APP_VERSION} (${bloodpad.model.BUILD_TOOLCHAIN})", sub_st)
+                        }
+                    }
+                    v.row("home_chips", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        v.row("hc_1", ui.Box { w: .Hug, h: .Hug, style: chip_st }) { mut v => v.text("hc_1t", "64K Paged LRU", chip_txt) }
+                        v.row("hc_2", ui.Box { w: .Hug, h: .Hug, style: chip_st }) { mut v => v.text("hc_2t", "${s.grammars.len()} Grammars", chip_txt) }
+                        v.row("hc_3", ui.Box { w: .Hug, h: .Hug, style: chip_st }) { mut v => v.text("hc_3t", "Lua 5.1 Macros", chip_txt) }
+                    }
+                }
+
+                // 2-Column Start + Recent/About body
+                v.row("home_cols", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Start }) { mut v =>
+                    // Left column: Suggested Actions
+                    v.col("home_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+                        v.text("ha_hdr", "Start & Suggested Actions", sec_st)
+                        v.row("ha_new", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: act_st }) { mut v =>
+                            v.on_click(.NewTab)
+                            v.row("ha_new_l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                sf_icon(mut v, "ha_new_i", "doc.badge.plus", 13.0, p.accent)
+                                v.text("ha_new_t", "New File", lbl_st)
+                            }
+                            v.row("ha_new_k", ui.Box { w: .Hug, h: .Hug, style: kbd_st }) { mut v => v.text("ha_new_kt", "${mk}N", kbd_txt) }
+                        }
+                        v.row("ha_open", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: act_st }) { mut v =>
+                            v.on_click(.RequestOpenFile)
+                            v.row("ha_open_l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                sf_icon(mut v, "ha_open_i", "folder", 13.0, p.accent)
+                                v.text("ha_open_t", "Open File…", lbl_st)
+                            }
+                            v.row("ha_open_k", ui.Box { w: .Hug, h: .Hug, style: kbd_st }) { mut v => v.text("ha_open_kt", "${mk}O", kbd_txt) }
+                        }
+                        v.row("ha_ws", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: act_st }) { mut v =>
+                            v.on_click(.RequestOpenWorkspaceFolder)
+                            v.row("ha_ws_l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                sf_icon(mut v, "ha_ws_i", "folder.fill", 13.0, p.accent)
+                                v.text("ha_ws_t", "Open Folder as Workspace…", lbl_st)
+                            }
+                            v.row("ha_ws_k", ui.Box { w: .Hug, h: .Hug, style: kbd_st }) { mut v => v.text("ha_ws_kt", "${mk}B", kbd_txt) }
+                        }
+                        v.row("ha_pal", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: act_st }) { mut v =>
+                            v.on_click(.OpenCommandPalette)
+                            v.row("ha_pal_l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                sf_icon(mut v, "ha_pal_i", "magnifyingglass", 13.0, p.accent)
+                                v.text("ha_pal_t", "Command Palette…", lbl_st)
+                            }
+                            v.row("ha_pal_k", ui.Box { w: .Hug, h: .Hug, style: kbd_st }) { mut v => v.text("ha_pal_kt", "${mk}K", kbd_txt) }
+                        }
+                        if !s.closed_tabs.is_empty() {
+                            v.row("ha_reopen", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: act_st }) { mut v =>
+                                v.on_click(.ReopenClosedTab)
+                                v.row("ha_ro_l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                    sf_icon(mut v, "ha_ro_i", "arrow.uturn.backward", 13.0, p.accent)
+                                    v.text("ha_ro_t", "Reopen Closed Tab", lbl_st)
+                                }
+                                v.row("ha_ro_k", ui.Box { w: .Hug, h: .Hug, style: kbd_st }) { mut v => v.text("ha_ro_kt", "${smk}T", kbd_txt) }
+                            }
+                        }
+                        v.row("ha_set", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: act_st }) { mut v =>
+                            v.on_click(.OpenSettings)
+                            v.row("ha_set_l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                sf_icon(mut v, "ha_set_i", "paintpalette.fill", 13.0, p.accent)
+                                v.text("ha_set_t", "Themes & Settings…", lbl_st)
+                            }
+                            v.row("ha_set_k", ui.Box { w: .Hug, h: .Hug, style: kbd_st }) { mut v => v.text("ha_set_kt", "${mk},", kbd_txt) }
+                        }
+                        v.row("ha_50mb", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: act_st }) { mut v =>
+                            v.on_click(.RequestGenerateLargeDemo)
+                            v.row("ha_50_l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                sf_icon(mut v, "ha_50_i", "externaldrive.fill", 13.0, p.paged_badge)
+                                v.text("ha_50_t", "Open 50 MiB Paged Demo Log", lbl_st)
+                            }
+                            v.text("ha_50_k", "64K LRU", v.style(ui.Style { font: font_mono(10.0), color: .Some(p.paged_badge) }))
+                        }
+                    }
+
+                    // Right column: Recent Files + About
+                    v.col("home_right", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
+                        v.col("home_recents", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+                            v.row("hr_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                                v.text("hr_t", "Recent Files", sec_st)
+                                if !s.recent_files.is_empty() {
+                                    draw_text_pill(mut v, p, "hr_clr", "Clear", false, .ClearRecentFiles)
+                                }
+                            }
+                            if s.recent_files.is_empty() {
+                                v.text("hr_empty", "No recent files yet. Drop any file onto this window or click Open File… to get started.", sub_st)
+                            } else {
+                                let lim = if s.recent_files.len() > 6u64 { 6u64 } else { s.recent_files.len() }
+                                for ri in 0u64..lim {
+                                    let rp = s.recent_files[ri].clone()
+                                    let base = bloodpad.state.basename_of(rp)
+                                    let dir_opt: Option<str> = try { .Some(std.path.parent(rp)?) } catch { NotFound => .None }
+                                    let dir_s = match dir_opt {
+                                        .Some(d) => ui.tokens.fit(d, 38, .Left)
+                                        .None => ""
+                                    }
+                                    v.col("hr_item_$ri", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: act_st }) { mut v =>
+                                        v.on_click(.RequestOpenRecent { path: move rp })
+                                        v.text("hr_n_$ri", ui.tokens.fit(base, 36, .Middle), lbl_st)
+                                        if !dir_s.is_empty() {
+                                            v.text("hr_p_$ri", dir_s, v.style(ui.Style { font: font_mono(10.0), color: .Some(p.muted) }))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        v.col("home_about", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+                            v.row("hab_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                                v.text("hab_t", "About BloodPad", sec_st)
+                                draw_text_pill(mut v, p, "hab_more", "Details…", false, .OpenAbout)
+                            }
+                            v.text("hab_desc", "Fast, zero-bloat Notepad++-inspired code editor built in 100% pure Blood with hardware GPU rendering, multi-cursor, split view, code folding, and sandboxed Lua macros.", sub_st)
+                            v.row("hab_meta", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                                v.text("hab_th", "Theme: ${s.theme.label()}", v.style(ui.Style { font: font_mono(11.0), color: .Some(p.accent) }))
+                                v.text("hab_os", if std.os.macos() { "macOS · Metal 2×" } else if std.os.windows() { "Windows · D3D12" } else { "Linux · Vulkan" }, v.style(ui.Style { font: font_mono(11.0), color: .Some(p.muted) }))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Main interactive code editor viewport with live pointer/wheel/keyboard/IME `on_input` handling.
 priv fn draw_editor_pane(
     mut v: ui.View<bloodpad.model.Msg>,
     p: bloodpad.theme.Palette,
     s: bloodpad.model.EditorState,
 ) {
-    if s.active_tab >= s.tabs.len() { return }
+    if s.active_tab >= s.tabs.len() {
+        draw_home_view(mut v, p, s)
+        return
+    }
     let tab = s.tabs[s.active_tab]
     let (cur_line, cur_col) = tab.buf.offset_to_line_col(tab.cursor)
     let (sel_lo, sel_hi) = bloodpad.state.selection_range(tab)
@@ -2975,7 +3169,42 @@ priv fn draw_status_bar(
     p: bloodpad.theme.Palette,
     s: bloodpad.model.EditorState,
 ) {
-    if s.active_tab >= s.tabs.len() { return }
+    if s.active_tab >= s.tabs.len() {
+        let bar_st = v.style(ui.Style {
+            bg: .Some(p.statusbar_bg)
+            pad: ui.Insets.xy(10.0, 0.0)
+            clip_children: true
+        })
+        let item_st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(p.tab_hover_bg)
+            radius: 4.0
+            pad: ui.Insets.xy(6.0, 3.0)
+        })
+        let muted_st = v.style(ui.Style { font: font_mono(10.5), color: .Some(p.muted) })
+        let accent_st = v.style(ui.Style { font: font_semibold(11.0), color: .Some(p.accent) })
+        v.rect("sb_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+        v.row("status_bar", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, justify: .SpaceBetween, align: .Center, gap: 8.0, style: bar_st }) { mut v =>
+            v.row("sb_left", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("sb_home", "BloodPad Home", accent_st)
+                v.text("sb_home_n", "0 open tabs", muted_st)
+                if !s.status_toast.is_empty() {
+                    v.text("sb_toast", ui.tokens.fit(s.status_toast, 48, .Right), muted_st)
+                }
+            }
+            v.row("sb_right", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.row("sb_theme", ui.Box { w: .Hug, h: .Hug, align: .Center, style: item_st }) { mut v =>
+                    v.on_click(.OpenSettings)
+                    v.text("sb_th_t", s.theme.label(), muted_st)
+                }
+                v.row("sb_about", ui.Box { w: .Hug, h: .Hug, align: .Center, style: item_st }) { mut v =>
+                    v.on_click(.OpenAbout)
+                    v.text("sb_ab_t", "v${bloodpad.model.APP_VERSION}", muted_st)
+                }
+            }
+        }
+        return
+    }
     let tab = s.tabs[s.active_tab]
     let (cur_ln, cur_col) = tab.buf.offset_to_line_col(tab.cursor)
     let (sel_lo, sel_hi) = bloodpad.state.selection_range(tab)
@@ -6404,7 +6633,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
 // =============================================================================
 
 pub fn list_scenes() -> str {
-    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\ncode-folding\nsplit-view\nsummary-modal\ntier3-sidebars\nmacro-modal\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\nsettings-modal\nsettings-typography\nfile-menu\nnarrow-1024\n"
+    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\ncode-folding\nsplit-view\nsummary-modal\ntier3-sidebars\nmacro-modal\nhome-page\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\nsettings-modal\nsettings-typography\nfile-menu\nnarrow-1024\n"
 }
 
 /// Captures one settled Retina 2x offscreen GPU screenshot (with `.Tick` animation settle).
@@ -6514,6 +6743,15 @@ pub fn render_single_scene(
         bloodpad.state.reduce(mut state, .MoveDown { extend: false })
         bloodpad.state.reduce(mut state, .ToggleMacroRecording)
         bloodpad.state.reduce(mut state, .OpenRunMacroModal)
+    } else if scene_name == "home-page" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        state.recent_files = [
+            "/Users/dev/bloodpad/buffer.blood",
+            "/Users/dev/bloodpad/macro_lua.blood",
+            "/Users/dev/bloodpad/gui_app.blood",
+            "/Users/dev/bloodpad/README.md",
+        ]
+        bloodpad.state.reduce(mut state, .CloseAllTabs)
     } else if scene_name == "blood-crimson" {
         bloodpad.state.reduce(mut state, .SetTheme { id: .BloodCrimson })
         bloodpad.state.reduce(mut state, .ClickPosition { line: 24u64, col: 10u64, extend: false })
