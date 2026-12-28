@@ -407,6 +407,7 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     bp_add_sep(file_menu);
     bp_add_item(file_menu, "Close", "w", BP_MOD_COMMAND, 18u);
     bp_add_sep(file_menu);
+    bp_add_item(file_menu, "Discard Session & Start Fresh", "", 0UL, 22u);
     bp_add_item(file_menu, "Open 50 MiB Paged Demo", "", 0UL, 21u);
     bp_attach_submenu(main_bar, "File", file_menu);
 

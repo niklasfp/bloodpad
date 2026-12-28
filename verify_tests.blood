@@ -1542,3 +1542,105 @@ test "Developer Tools side window records live FPS/frame history and renders cle
     bloodpad.state.reduce(mut state, .CloseDevTools)
     assert !state.devtools_open
 }
+
+test "session restore persists file-backed tabs, dirty untitled scratchpads, caret, scroll, bookmarks and grammar overrides" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_session") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        let cfg_dir = std.path.join(tmp.path(), "cfg")
+        let disk_file = std.path.join(tmp.path(), "notes.rs")
+        let disk_body = "fn main() {\n    let x = 42;\n    println!(\"{}\", x);\n}\n"
+        let wrote = try {
+            std.sys.Fs.write_atomic(disk_file, std.bytes.of_str(disk_body).view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert wrote
+
+        let st = bloodpad.state.initial_state()
+        // Tab 0: clean file-backed Rust tab with custom caret, scroll, and bookmarks
+        let disk_buf = bloodpad.buffer.TextBuffer.open_file(disk_file) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let rs_g = bloodpad.textmate.detect_grammar_index(st.grammars.view_of(), "notes.rs")
+        let tab0 = bloodpad.state.make_tab(10u64, "notes.rs", disk_file, move disk_buf, rs_g)
+        tab0.cursor = 16u64
+        tab0.anchor = 16u64
+        tab0.scroll_line = 2u64
+        tab0.scroll_col = 4u64
+        tab0.bookmarks = [0u64, 2u64]
+
+        // Tab 1: dirty untitled scratchpad with unsaved text, custom grammar override (JSON), CRLF, bookmark
+        let scratch_buf = bloodpad.buffer.TextBuffer.from_str("{\"hello\": \"world\"}\nline two\n")
+        scratch_buf.dirty = true
+        scratch_buf.eol = .CrLf
+        let json_g = bloodpad.textmate.detect_grammar_index(st.grammars.view_of(), "data.json")
+        let tab1 = bloodpad.state.make_tab(11u64, "scratch-pad.txt", "", move scratch_buf, json_g)
+        tab1.cursor = 9u64
+        tab1.anchor = 2u64
+        tab1.scroll_line = 1u64
+        tab1.bookmarks = [1u64]
+
+        st.tabs = [move tab0, move tab1]
+        st.active_tab = 1u64
+        st.next_tab_id = 12u64
+
+        assert bloodpad.config.save_session_to_dir(st, cfg_dir)
+        // Only the dirty/untitled tab should have a .bak file; clean disk file should not be duplicated.
+        assert !(std.sys.Fs.exists(std.path.join(std.path.join(cfg_dir, "backup"), "tab_10.bak"))?)
+        assert std.sys.Fs.exists(std.path.join(std.path.join(cfg_dir, "backup"), "tab_11.bak"))?
+
+        // Reload into a completely fresh EditorState
+        let fresh = bloodpad.state.initial_state()
+        assert bloodpad.config.restore_session_from_dir(mut fresh, cfg_dir)
+        assert fresh.tabs.len() == 2u64
+        assert fresh.active_tab == 1u64
+        assert fresh.next_tab_id == 12u64
+
+        assert fresh.tabs[0].title == "notes.rs"
+        assert fresh.tabs[0].path == disk_file
+        assert buf_to_str(fresh.tabs[0].buf) == disk_body
+        assert !fresh.tabs[0].buf.dirty
+        assert fresh.tabs[0].cursor == 16u64
+        assert fresh.tabs[0].scroll_line == 2u64
+        assert fresh.tabs[0].scroll_col == 4u64
+        assert fresh.tabs[0].bookmarks.len() == 2u64
+        assert fresh.tabs[0].bookmarks[0] == 0u64 && fresh.tabs[0].bookmarks[1] == 2u64
+
+        assert fresh.tabs[1].title == "scratch-pad.txt"
+        assert fresh.tabs[1].path.is_empty()
+        assert buf_to_str(fresh.tabs[1].buf) == "{\"hello\": \"world\"}\nline two\n"
+        assert fresh.tabs[1].buf.dirty
+        assert fresh.tabs[1].buf.eol is .CrLf
+        assert fresh.tabs[1].grammar_idx == json_g
+        assert fresh.tabs[1].cursor == 9u64
+        assert fresh.tabs[1].anchor == 2u64
+        assert fresh.tabs[1].scroll_line == 1u64
+        assert fresh.tabs[1].bookmarks.len() == 1u64 && fresh.tabs[1].bookmarks[0] == 1u64
+
+        // Clear session removes session.json and .bak files
+        bloodpad.config.clear_session_in_dir(cfg_dir)
+        assert !(std.sys.Fs.exists(std.path.join(cfg_dir, "session.json"))?)
+        assert !(std.sys.Fs.exists(std.path.join(std.path.join(cfg_dir, "backup"), "tab_11.bak"))?)
+        let fresh2 = bloodpad.state.initial_state()
+        assert !bloodpad.config.restore_session_from_dir(mut fresh2, cfg_dir)
+
+        // RequestDiscardSession resets tabs and queues DiscardSession IO
+        bloodpad.state.reduce(mut fresh, .RequestDiscardSession)
+        assert fresh.tabs.len() == 1u64
+        assert fresh.active_tab == 0u64
+        assert fresh.pending_io is .DiscardSession
+    }
+}

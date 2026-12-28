@@ -141,6 +141,7 @@ priv fn map_macos_menu_cmd(cmd: u32, s: bloodpad.model.EditorState) -> Option<bl
         19u32 => .Some(.CloseOtherTabs)
         20u32 => .Some(.CloseAllTabs)
         21u32 => .Some(.RequestGenerateLargeDemo)
+        22u32 => .Some(.RequestDiscardSession)
         30u32 => .Some(.Undo)
         31u32 => .Some(.Redo)
         32u32 => .Some(.RequestCut)
@@ -849,6 +850,7 @@ priv fn draw_menu_overlay(
                     draw_menu_item(mut v, p, "mf_reload", "Reload from Disk", "", false, .RequestReload)
                     draw_menu_item(mut v, p, "mf_reveal", os_reveal_label(), "", false, .RequestRevealInFinder)
                     draw_menu_divider(mut v, p, "mf_d2")
+                    draw_menu_item(mut v, p, "mf_discard_sess", "Discard Session & Start Fresh", "", false, .RequestDiscardSession)
                     draw_menu_item(mut v, p, "mf_50mb", "Generate 50 MiB Demo Log…", "", false, .RequestGenerateLargeDemo)
                     draw_menu_divider(mut v, p, "mf_d3")
                     draw_menu_item(mut v, p, "mf_close", "Close", "${mk}W", false, .CloseTab { idx: s.active_tab })
@@ -2826,6 +2828,7 @@ priv fn draw_settings_modal(
                             draw_setting_toggle_row(mut v, p, "se_spe", "Scroll Past End of File", "Allows scrolling the last line up into the viewport.", s.settings.scroll_past_end, .ToggleScrollPastEnd)
                             draw_setting_toggle_row(mut v, p, "se_tr", "Trim Trailing Whitespace on Save", "Removes trailing spaces before atomic save on in-memory files.", s.settings.trim_trailing_on_save, .ToggleTrimTrailingOnSave)
                             draw_setting_toggle_row(mut v, p, "se_fnl", "Ensure Final Newline on Save", "Ensures saved text files end with a trailing line ending.", s.settings.ensure_final_newline, .ToggleEnsureFinalNewline)
+                            draw_setting_toggle_row(mut v, p, "se_sess", "Remember Open Session & Unsaved Tabs", "Restores open tabs, caret/scroll positions, bookmarks, and unsaved scratch buffers on launch.", s.settings.remember_session, .ToggleRememberSession)
                             v.row("se_eol", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: opt_box_st }) { mut v =>
                                 v.col("se_eol_l", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                                     v.text("se_eol_t", "Default Line Ending (New Files)", opt_lbl_st)
@@ -4181,6 +4184,9 @@ priv fn process_pending_io(mut s: bloodpad.model.EditorState, mut sh: ui.Window)
                 .None => {}
             }
         }
+        .DiscardSession => {
+            bloodpad.config.clear_session()
+        }
     }
 }
 
@@ -4444,6 +4450,11 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
     bloodpad.config.load_into_state(mut state)
     state.catalog = bloodpad.linguist.load_catalog()
     let _ = bloodpad.config.load_pluggable_grammars(mut state)
+    if open_paths.len() == 0u64 && state.settings.remember_session {
+        if bloodpad.config.restore_session(mut state) {
+            state.status_toast = "Restored session (${state.tabs.len()} tab(s))"
+        }
+    }
     if !theme_override.is_empty() {
         bloodpad.state.reduce(mut state, .SetTheme { id: bloodpad.theme.ThemeId.from_name(theme_override) })
     }
@@ -4504,6 +4515,17 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
     let last_dev_draw_ns: u64 = 0u64
     let dev_theme_light = bloodpad.theme.resolve_palette(state.theme).is_light
     let first_present_done = false
+    let last_session_save_ns = anim_start_ns
+    let prev_sess_tabs: u64 = state.tabs.len()
+    let prev_sess_active: u64 = state.active_tab
+    let prev_sess_tab_id: u64 = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].id } else { 0u64 }
+    let prev_sess_dirty: bool = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].buf.dirty } else { false }
+    let prev_sess_rev: u64 = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].buf.rev } else { 0u64 }
+    let prev_sess_cur: u64 = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].cursor } else { 0u64 }
+    let prev_sess_scr: u64 = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].scroll_line } else { 0u64 }
+    let prev_sess_bms: u64 = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].bookmarks.len() } else { 0u64 }
+    let prev_sess_gram: u64 = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].grammar_idx } else { 0u64 }
+    let session_discarded = false
 
     loop {
         let is_gpu_anim = state.theme.is_gpu_fancy()
@@ -4861,6 +4883,63 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
                 dev_win = .Some(move dw)
             }
         }
+
+        // Session persistence: save immediately on tab open/close/switch/save, debounced 1.5s on edits/scroll.
+        if state.settings.remember_session && state.active_tab < state.tabs.len() {
+            let cur_tabs = state.tabs.len()
+            let cur_act = state.active_tab
+            let cur_tid = state.tabs[cur_act].id
+            let cur_dirty = state.tabs[cur_act].buf.dirty
+            let cur_rev = state.tabs[cur_act].buf.rev
+            let cur_cur = state.tabs[cur_act].cursor
+            let cur_scr = state.tabs[cur_act].scroll_line
+            let cur_bms = state.tabs[cur_act].bookmarks.len()
+            let cur_gram = state.tabs[cur_act].grammar_idx
+            let now_sess_ns = std.perf.now_ns()
+
+            if state.status_toast == "Session discarded — started fresh" {
+                session_discarded = true
+                prev_sess_tabs = cur_tabs
+                prev_sess_active = cur_act
+                prev_sess_tab_id = cur_tid
+                prev_sess_dirty = cur_dirty
+                prev_sess_rev = cur_rev
+                prev_sess_cur = cur_cur
+                prev_sess_scr = cur_scr
+                prev_sess_bms = cur_bms
+                prev_sess_gram = cur_gram
+                state.session_dirty = false
+            } else {
+                let structural = cur_tabs != prev_sess_tabs || cur_act != prev_sess_active || cur_tid != prev_sess_tab_id || cur_dirty != prev_sess_dirty || cur_gram != prev_sess_gram || cur_bms != prev_sess_bms
+                let edited = cur_rev != prev_sess_rev || cur_cur != prev_sess_cur || cur_scr != prev_sess_scr
+                if structural {
+                    session_discarded = false
+                    let _ = bloodpad.config.save_session(state)
+                    last_session_save_ns = now_sess_ns
+                    state.session_dirty = false
+                } else if edited {
+                    session_discarded = false
+                    state.session_dirty = true
+                }
+                if state.session_dirty && now_sess_ns > last_session_save_ns && (now_sess_ns - last_session_save_ns) >= 1_500_000_000u64 {
+                    let _ = bloodpad.config.save_session(state)
+                    last_session_save_ns = now_sess_ns
+                    state.session_dirty = false
+                }
+                prev_sess_tabs = cur_tabs
+                prev_sess_active = cur_act
+                prev_sess_tab_id = cur_tid
+                prev_sess_dirty = cur_dirty
+                prev_sess_rev = cur_rev
+                prev_sess_cur = cur_cur
+                prev_sess_scr = cur_scr
+                prev_sess_bms = cur_bms
+                prev_sess_gram = cur_gram
+            }
+        }
+    }
+    if state.settings.remember_session && !session_discarded {
+        let _ = bloodpad.config.save_session(state)
     }
     0u8
 }

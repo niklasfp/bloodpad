@@ -95,6 +95,7 @@ pub struct EditorSettings {
     pub scroll_past_end: bool = true
     pub trim_trailing_on_save: bool = false
     pub ensure_final_newline: bool = true
+    pub remember_session: bool = true
     pub default_eol: bloodpad.buffer.EolMode = bloodpad.buffer.EolMode.Lf
     // Keybindings & Cursor Navigation
     pub keymap_profile: KeymapProfile = KeymapProfile.Native
@@ -140,6 +141,7 @@ pub enum PendingIo {
     ClipboardCopy { text: str }
     ClipboardCut { text: str }
     ClipboardPaste
+    DiscardSession
 }
 
 /// One pre-tokenized viewport line cached for 60 FPS GPU rendering without re-lexing every frame.
@@ -226,6 +228,7 @@ pub struct EditorState {
     pub overtype: bool
     pub settings: EditorSettings
     pub settings_dirty: bool
+    pub session_dirty: bool = false
     pub settings_cat: SettingsCategory
     pub settings_snapshot: Option<SettingsSnapshot>
     pub open_menu: MenuId
@@ -350,6 +353,7 @@ pub enum Msg {
     RequestRemoveGrammar { scope_name: str }
     SetCatalogSearch { text: str }
     RequestGenerateLargeDemo
+    RequestDiscardSession
     OpenFileLoaded { title: str, path: str, buf: bloodpad.buffer.TextBuffer }
     ReloadLoaded { buf: bloodpad.buffer.TextBuffer }
     GrammarLoaded { grammar: bloodpad.textmate.TmGrammar }
@@ -490,6 +494,7 @@ pub enum Msg {
     ToggleScrollPastEnd
     ToggleTrimTrailingOnSave
     ToggleEnsureFinalNewline
+    ToggleRememberSession
     SetKeymapProfile { profile: KeymapProfile }
     ToggleSmartHome
     ToggleSubwordNavigation

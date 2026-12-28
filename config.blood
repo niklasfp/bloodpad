@@ -28,6 +28,7 @@ pub struct PersistedSettings {
     pub scroll_past_end: bool = true
     pub trim_trailing_on_save: bool = false
     pub ensure_final_newline: bool = true
+    pub remember_session: bool = true
     pub keymap_profile: str = "native"
     pub smart_home: bool = true
     pub subword_navigation: bool = true
@@ -41,62 +42,50 @@ pub struct PersistedSettings {
     pub recent_files: Vec<str> = []
 }
 
-/// Resolves the cross-platform configuration file path (`macOS`, `Linux`, `Windows`).
-pub fn settings_path() -> Option<str> needs { std.sys.Env } {
+/// Resolves the cross-platform BloodPad config root directory (`~/.config/bloodpad` or `%APPDATA%\bloodpad`).
+pub fn config_dir_path() -> Option<str> needs { std.sys.Env } {
     if std.os.windows() {
         if std.sys.Env.var("APPDATA") is .Some(appdata) {
             if !appdata.is_empty() {
-                return .Some(std.path.join(std.path.join(appdata, "bloodpad"), "settings.json"))
+                return .Some(std.path.join(appdata, "bloodpad"))
             }
         }
         if std.sys.Env.var("USERPROFILE") is .Some(home) {
             if !home.is_empty() {
-                return .Some(std.path.join(std.path.join(home, ".bloodpad"), "settings.json"))
+                return .Some(std.path.join(home, ".bloodpad"))
             }
         }
         return .None
     }
     if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
         if !xdg.is_empty() {
-            return .Some(std.path.join(std.path.join(xdg, "bloodpad"), "settings.json"))
+            return .Some(std.path.join(xdg, "bloodpad"))
         }
     }
     if std.sys.Env.var("HOME") is .Some(home) {
         if !home.is_empty() {
-            return .Some(std.path.join(std.path.join(std.path.join(home, ".config"), "bloodpad"), "settings.json"))
+            return .Some(std.path.join(std.path.join(home, ".config"), "bloodpad"))
         }
     }
     .None
+}
+
+/// Resolves the cross-platform configuration file path (`macOS`, `Linux`, `Windows`).
+pub fn settings_path() -> Option<str> needs { std.sys.Env } {
+    match config_dir_path() {
+        .Some(dir) => .Some(std.path.join(dir, "settings.json"))
+        .None => .None
+    }
 }
 
 /// Resolves the cross-platform pluggable TextMate grammars directory:
 ///   - macOS / Linux: `$XDG_CONFIG_HOME/bloodpad/grammars` or `~/.config/bloodpad/grammars`
 ///   - Windows      : `%APPDATA%\bloodpad\grammars`
 pub fn grammars_dir_path() -> Option<str> needs { std.sys.Env } {
-    if std.os.windows() {
-        if std.sys.Env.var("APPDATA") is .Some(appdata) {
-            if !appdata.is_empty() {
-                return .Some(std.path.join(std.path.join(appdata, "bloodpad"), "grammars"))
-            }
-        }
-        if std.sys.Env.var("USERPROFILE") is .Some(home) {
-            if !home.is_empty() {
-                return .Some(std.path.join(std.path.join(home, ".bloodpad"), "grammars"))
-            }
-        }
-        return .None
+    match config_dir_path() {
+        .Some(dir) => .Some(std.path.join(dir, "grammars"))
+        .None => .None
     }
-    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
-        if !xdg.is_empty() {
-            return .Some(std.path.join(std.path.join(xdg, "bloodpad"), "grammars"))
-        }
-    }
-    if std.sys.Env.var("HOME") is .Some(home) {
-        if !home.is_empty() {
-            return .Some(std.path.join(std.path.join(std.path.join(home, ".config"), "bloodpad"), "grammars"))
-        }
-    }
-    .None
 }
 
 priv fn decode_xml_entities(raw: str) -> str {
@@ -612,6 +601,7 @@ pub fn snapshot_from_state(s: bloodpad.model.EditorState) -> PersistedSettings {
         scroll_past_end: s.settings.scroll_past_end
         trim_trailing_on_save: s.settings.trim_trailing_on_save
         ensure_final_newline: s.settings.ensure_final_newline
+        remember_session: s.settings.remember_session
         keymap_profile: if s.settings.keymap_profile is .PcStandard { "pc" } else { "native" }
         smart_home: s.settings.smart_home
         subword_navigation: s.settings.subword_navigation
@@ -660,6 +650,7 @@ pub fn apply_to_state(mut s: bloodpad.model.EditorState, ps: PersistedSettings) 
     s.settings.scroll_past_end = ps.scroll_past_end
     s.settings.trim_trailing_on_save = ps.trim_trailing_on_save
     s.settings.ensure_final_newline = ps.ensure_final_newline
+    s.settings.remember_session = ps.remember_session
     s.settings.keymap_profile = if ps.keymap_profile == "pc" { .PcStandard } else { .Native }
     s.settings.smart_home = ps.smart_home
     s.settings.subword_navigation = ps.subword_navigation
@@ -745,4 +736,259 @@ pub fn save_from_state(s: bloodpad.model.EditorState) -> bool needs { std.sys.En
     } catch {
         std.sys.IoError { .. } => false
     }
+}
+
+// =============================================================================
+// Session Restore & Unsaved Scratchpad Persistence (`session.json` + `backup/*.bak`)
+// =============================================================================
+
+/// Persisted metadata for one open tab in `session.json`.
+@derive(std.Json, Eq)
+pub struct PersistedTabSession {
+    pub id: u64 = 1u64
+    pub title: str = "untitled.txt"
+    pub path: str = ""
+    /// Relative filename inside `backup/` when holding an unsaved or dirty in-memory buffer.
+    /// Empty for clean file-backed tabs and paged large files (never copies gigabytes).
+    pub backup_file: str = ""
+    pub dirty: bool = false
+    pub grammar_scope: str = "text.plain"
+    pub eol: str = "LF"
+    pub cursor: u64 = 0u64
+    pub anchor: u64 = 0u64
+    pub scroll_line: u64 = 0u64
+    pub scroll_col: u64 = 0u64
+    pub bookmarks: Vec<u64> = []
+}
+
+/// Top-level persisted workspace session written atomically to `$CONFIG/bloodpad/session.json`.
+@derive(std.Json, Eq)
+pub struct PersistedSession {
+    pub active_tab: u64 = 0u64
+    pub next_tab_id: u64 = 1u64
+    pub tabs: Vec<PersistedTabSession> = []
+}
+
+/// Saves the current open tabs, caret/scroll positions, bookmarks, grammar overrides,
+/// and unsaved/dirty in-memory scratch buffers into `base_dir/session.json` and `base_dir/backup/*.bak`.
+pub fn save_session_to_dir(s: bloodpad.model.EditorState, base_dir: str) -> bool needs { std.sys.Fs } {
+    if s.tabs.len() == 0u64 { return false }
+    let backup_dir = std.path.join(base_dir, "backup")
+    let _ = try { std.sys.Fs.make_dir_all(backup_dir)?; true } catch { std.sys.IoError { .. } => false }
+
+    let kept_backups: Vec<str> = []
+    let persisted_tabs: Vec<PersistedTabSession> = Vec.with_capacity(s.tabs.len())
+    for ti in 0u64..s.tabs.len() {
+        let tab = s.tabs[ti]
+        let scope = if tab.grammar_idx < s.grammars.len() {
+            s.grammars[tab.grammar_idx].scope_name.clone()
+        } else {
+            "text.plain"
+        }
+        let backup_name = ""
+        // Never copy paged large files; only persist unsaved untitled tabs or dirty in-memory buffers.
+        if !tab.buf.is_paged() && (tab.path.is_empty() || tab.buf.dirty) {
+            let bname = "tab_${tab.id}.bak"
+            let bpath = std.path.join(backup_dir, bname)
+            let raw = tab.buf.read_range_cached(0u64, tab.buf.total_bytes)
+            let ok_bak = try {
+                std.sys.Fs.write_atomic(bpath, raw.view_of())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if ok_bak {
+                backup_name = bname.clone()
+                kept_backups.push(move bname)
+            }
+        }
+        persisted_tabs.push(PersistedTabSession {
+            id: tab.id
+            title: tab.title.clone()
+            path: tab.path.clone()
+            backup_file: move backup_name
+            dirty: tab.buf.dirty
+            grammar_scope: move scope
+            eol: tab.buf.eol.label()
+            cursor: tab.cursor
+            anchor: tab.anchor
+            scroll_line: tab.scroll_line
+            scroll_col: tab.scroll_col
+            bookmarks: tab.bookmarks.clone()
+        })
+    }
+
+    // Remove orphaned `.bak` files from previous sessions so backup/ stays tidy.
+    let existing_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(backup_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if existing_opt is .Some(entries) {
+        for ei in 0u64..entries.len() {
+            let ename = entries[ei].name.clone()
+            if ename.ends_with(".bak") {
+                let is_kept = for ki in 0u64..kept_backups.len() {
+                    if kept_backups[ki] == ename { break true }
+                } else {
+                    false
+                }
+                if !is_kept {
+                    let _ = try { std.sys.Fs.remove(std.path.join(backup_dir, ename))?; true } catch { std.sys.IoError { .. } => false }
+                }
+            }
+        }
+    }
+
+    let ps = PersistedSession {
+        active_tab: s.active_tab
+        next_tab_id: s.next_tab_id
+        tabs: move persisted_tabs
+    }
+    let raw_json = std.json.encode(ps)
+    let pretty_opt: Option<str> = try { .Some(std.json.format_pretty(raw_json)?) } catch { std.json.Bad { .. } => .None }
+    let json = pretty_opt ?? raw_json
+    let spath = std.path.join(base_dir, "session.json")
+    try {
+        std.sys.Fs.write_atomic(spath, std.bytes.of_str(json).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Restores a previously saved session from `base_dir/session.json` into `s`.
+/// Returns `true` if at least one tab was restored.
+pub fn restore_session_from_dir(mut s: bloodpad.model.EditorState, base_dir: str) -> bool needs { std.sys.Fs } {
+    let spath = std.path.join(base_dir, "session.json")
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(spath)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let .Some(raw) = raw_opt else { return false }
+    let ps_opt: Option<PersistedSession> = try {
+        .Some(std.json.decode<PersistedSession>(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(ps) = ps_opt else { return false }
+    if ps.tabs.len() == 0u64 { return false }
+
+    let backup_dir = std.path.join(base_dir, "backup")
+    let threshold = s.settings.paged_threshold_mb * 1_048_576u64
+    let restored: Vec<bloodpad.model.TabDoc> = Vec.with_capacity(ps.tabs.len())
+    let max_id: u64 = 0u64
+
+    for ti in 0u64..ps.tabs.len() {
+        let ts = ps.tabs[ti]
+        let buf_opt: Option<bloodpad.buffer.TextBuffer> = .None
+        if !ts.backup_file.is_empty() {
+            let bpath = std.path.join(backup_dir, ts.backup_file)
+            let raw_bak: Option<Vec<u8>> = try {
+                .Some(std.sys.Fs.read(bpath)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if move raw_bak is .Some(bytes) {
+                let b = bloodpad.buffer.TextBuffer.from_bytes(move bytes)
+                b.dirty = ts.dirty
+                buf_opt = .Some(move b)
+            }
+        }
+        if buf_opt is .None {
+            if !ts.path.is_empty() {
+                let opened: Option<bloodpad.buffer.TextBuffer> = try {
+                    .Some(bloodpad.buffer.TextBuffer.open_file_with_threshold(ts.path, threshold)?)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                if move opened is .Some(b) {
+                    buf_opt = .Some(move b)
+                }
+            } else {
+                buf_opt = .Some(bloodpad.buffer.TextBuffer.empty())
+            }
+        }
+        let .Some(buf) = move buf_opt else { continue }
+        buf.eol = if ts.eol == "CRLF" { .CrLf } else if ts.eol == "CR" { .Cr } else { .Lf }
+
+        // Resolve grammar by persisted scope_name, falling back to filename auto-detection.
+        let g_idx: Option<u64> = .None
+        if !ts.grammar_scope.is_empty() {
+            for gi in 0u64..s.grammars.len() {
+                if s.grammars[gi].scope_name == ts.grammar_scope {
+                    g_idx = .Some(gi)
+                    break
+                }
+            }
+        }
+        let resolved_g = g_idx ?? bloodpad.textmate.detect_grammar_index(s.grammars.view_of(), ts.title)
+
+        let tid = if ts.id > 0u64 { ts.id } else { max_id + 1u64 }
+        if tid > max_id { max_id = tid }
+        let tab = bloodpad.state.make_tab(tid, ts.title.clone(), ts.path.clone(), move buf, resolved_g)
+        let max_off = tab.buf.total_bytes
+        tab.cursor = if ts.cursor <= max_off { ts.cursor } else { max_off }
+        tab.anchor = if ts.anchor <= max_off { ts.anchor } else { max_off }
+        let max_ln = if tab.buf.total_lines > 0u64 { tab.buf.total_lines - 1u64 } else { 0u64 }
+        tab.scroll_line = if ts.scroll_line <= max_ln { ts.scroll_line } else { max_ln }
+        tab.scroll_col = ts.scroll_col
+        let bms: Vec<u64> = []
+        for bi in 0u64..ts.bookmarks.len() {
+            let bl = ts.bookmarks[bi]
+            if bl <= max_ln { bms.push(bl) }
+        }
+        tab.bookmarks = move bms
+        tab.needs_prefetch = tab.buf.is_paged()
+        restored.push(move tab)
+    }
+
+    if restored.len() == 0u64 { return false }
+    s.tabs = move restored
+    s.active_tab = if ps.active_tab < s.tabs.len() { ps.active_tab } else { 0u64 }
+    let min_next = max_id + 1u64
+    s.next_tab_id = if ps.next_tab_id > min_next { ps.next_tab_id } else { min_next }
+    s.session_dirty = false
+    bloodpad.state.refresh_active_highlights(mut s)
+    true
+}
+
+/// Removes `session.json` and all scratchpad `.bak` files from `base_dir`.
+pub fn clear_session_in_dir(base_dir: str) needs { std.sys.Fs } {
+    let spath = std.path.join(base_dir, "session.json")
+    let _ = try { std.sys.Fs.remove(spath)?; true } catch { std.sys.IoError { .. } => false }
+    let backup_dir = std.path.join(base_dir, "backup")
+    let existing_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(backup_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if existing_opt is .Some(entries) {
+        for ei in 0u64..entries.len() {
+            let ename = entries[ei].name.clone()
+            if ename.ends_with(".bak") {
+                let _ = try { std.sys.Fs.remove(std.path.join(backup_dir, ename))?; true } catch { std.sys.IoError { .. } => false }
+            }
+        }
+    }
+}
+
+/// Saves the current session to the default cross-platform BloodPad config directory.
+pub fn save_session(s: bloodpad.model.EditorState) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = config_dir_path() else { return false }
+    save_session_to_dir(s, dir)
+}
+
+/// Restores the saved session from the default cross-platform BloodPad config directory.
+pub fn restore_session(mut s: bloodpad.model.EditorState) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = config_dir_path() else { return false }
+    restore_session_from_dir(mut s, dir)
+}
+
+/// Deletes the saved session and unsaved scratchpad backups from the default config directory.
+pub fn clear_session() needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = config_dir_path() else { return }
+    clear_session_in_dir(dir)
 }

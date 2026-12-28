@@ -1122,6 +1122,23 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
         .RequestRemoveGrammar { scope_name } => { s.pending_io = .RemoveGrammar { scope_name } }
         .SetCatalogSearch { text } => { s.catalog_search = text }
         .RequestGenerateLargeDemo => { s.pending_io = .GenerateLargeDemo }
+        .RequestDiscardSession => {
+            s.open_menu = .None
+            s.ctx_menu = .None
+            s.modal = .None
+            let id = s.next_tab_id
+            s.next_tab_id += 1u64
+            let plain_g = if s.grammars.len() > 0u64 { s.grammars.len() - 1u64 } else { 0u64 }
+            let buf = bloodpad.buffer.TextBuffer.empty()
+            buf.eol = s.settings.default_eol
+            s.tabs = [make_tab(id, "untitled-$id.txt", "", move buf, plain_g)]
+            s.active_tab = 0u64
+            s.closed_tabs = []
+            s.session_dirty = false
+            s.pending_io = .DiscardSession
+            s.status_toast = "Session discarded — started fresh"
+            refresh_active_highlights(mut s)
+        }
         .OpenFileLoaded { title, path, buf } => {
             let g_idx = if s.settings.auto_detect_grammar {
                 bloodpad.textmate.detect_grammar_index(s.grammars.view_of(), title)
@@ -2763,6 +2780,10 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             s.settings.ensure_final_newline = !s.settings.ensure_final_newline
             s.settings_dirty = true
         }
+        .ToggleRememberSession => {
+            s.settings.remember_session = !s.settings.remember_session
+            s.settings_dirty = true
+        }
         .SetKeymapProfile { profile } => {
             s.settings.keymap_profile = profile
             s.settings_dirty = true
@@ -2996,6 +3017,7 @@ pub fn filter_palette_commands(
     push_pal(mut all, "File", "Close Other Tabs", "", false, .CloseOtherTabs)
     push_pal(mut all, "File", "Close Tabs to the Right", "", false, .CloseTabsToRight { idx: s.active_tab })
     push_pal(mut all, "File", "Close All Tabs", "", false, .CloseAllTabs)
+    push_pal(mut all, "File", "Discard Session & Start Fresh", "", false, .RequestDiscardSession)
     push_pal(mut all, "File", "Reopen Closed Tab", "${sh_k}${mk}T", false, .ReopenClosedTab)
     push_pal(mut all, "File", "Copy File Path", "", false, .RequestCopyTabPath { idx: s.active_tab })
     push_pal(mut all, "File", if std.os.macos() { "Reveal in Finder" } else { "Reveal in File Manager" }, "", false, .RequestRevealTab { idx: s.active_tab })
