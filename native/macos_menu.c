@@ -327,9 +327,9 @@ static void bp_add_sep(id menu) {
     bp_msg1_id(menu, "addItem:", sep);
 }
 
-static void bp_attach_submenu(id parent_menu, const char *title, id sub_menu) {
+static id bp_attach_submenu_tagged(id parent_menu, const char *title, id sub_menu, uint32_t tag) {
     Class cls = objc_getClass("NSMenuItem");
-    if (!cls || !parent_menu || !sub_menu) return;
+    if (!cls || !parent_menu || !sub_menu) return NULL;
     id container = bp_msg0((id)cls, "alloc");
     container = ((id (*)(id, SEL, id, SEL, id))objc_msgSend)(
         container,
@@ -340,6 +340,14 @@ static void bp_attach_submenu(id parent_menu, const char *title, id sub_menu) {
     );
     bp_msg1_id(container, "setSubmenu:", sub_menu);
     bp_msg1_id(parent_menu, "addItem:", container);
+    if (tag > 0u && tag < BP_MAX_MENU_TAG) {
+        g_items[tag] = container;
+    }
+    return container;
+}
+
+static void bp_attach_submenu(id parent_menu, const char *title, id sub_menu) {
+    (void)bp_attach_submenu_tagged(parent_menu, title, sub_menu, 0u);
 }
 
 uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
@@ -440,7 +448,7 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     bp_add_item(case_menu, "lowercase", "", 0UL, 131u);
     bp_add_item(case_menu, "Title Case", "", 0UL, 132u);
     bp_add_item(case_menu, "Invert Case", "", 0UL, 133u);
-    bp_attach_submenu(edit_menu, "Convert Case", case_menu);
+    bp_attach_submenu_tagged(edit_menu, "Convert Case", case_menu, 530u);
     id line_ops_menu = bp_make_menu("Line Operations");
     bp_add_item(line_ops_menu, "Remove Duplicate Lines", "", 0UL, 134u);
     bp_add_item(line_ops_menu, "Remove Consecutive Duplicate Lines", "", 0UL, 135u);
@@ -455,7 +463,7 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     bp_add_sep(line_ops_menu);
     bp_add_item(line_ops_menu, "Join Lines", "", 0UL, 141u);
     bp_add_item(line_ops_menu, "Reverse Line Order", "", 0UL, 142u);
-    bp_attach_submenu(edit_menu, "Line Operations", line_ops_menu);
+    bp_attach_submenu_tagged(edit_menu, "Line Operations", line_ops_menu, 531u);
     bp_add_sep(edit_menu);
     bp_add_item(edit_menu, "Convert EOL to LF (Unix)", "", 0UL, 44u);
     bp_add_item(edit_menu, "Convert EOL to CRLF (Windows)", "", 0UL, 45u);
@@ -471,7 +479,7 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     bp_add_item(macro_menu, "Save Last Macro as Lua\xe2\x80\xa6", "", 0UL, 175u);
     bp_add_item(macro_menu, "Open Last Macro in Tab", "", 0UL, 176u);
     bp_add_item(macro_menu, "Run Current Buffer as Lua Script", "", 0UL, 177u);
-    bp_attach_submenu(edit_menu, "Macro (Lua)", macro_menu);
+    bp_attach_submenu_tagged(edit_menu, "Macro (Lua)", macro_menu, 532u);
     bp_attach_submenu(main_bar, "Edit", edit_menu);
 
     // 4. Selection
@@ -528,7 +536,7 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     bp_add_item(bm_menu, "Invert Bookmarks", "", 0UL, 147u);
     bp_add_sep(bm_menu);
     bp_add_item(bm_menu, "Clear All Bookmarks", "", 0UL, 57u);
-    bp_attach_submenu(search_menu, "Bookmarks", bm_menu);
+    bp_attach_submenu_tagged(search_menu, "Bookmarks", bm_menu, 533u);
     bp_attach_submenu(main_bar, "Search", search_menu);
 
     // 6. View
@@ -553,7 +561,7 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     bp_add_sep(split_menu);
     bp_add_item(split_menu, "Synchronize Vertical Scroll", "", 0UL, 163u);
     bp_add_item(split_menu, "Synchronize Horizontal Scroll", "", 0UL, 164u);
-    bp_attach_submenu(view_menu, "Split View", split_menu);
+    bp_attach_submenu_tagged(view_menu, "Split View", split_menu, 534u);
     bp_add_sep(view_menu);
     id fold_menu = bp_make_menu("Code Folding");
     bp_add_item(fold_menu, "Toggle Fold at Line", "[", BP_MOD_COMMAND | BP_MOD_OPTION, 151u);
@@ -565,7 +573,7 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     bp_add_item(fold_menu, "Fold Level 2", "", 0UL, 155u);
     bp_add_item(fold_menu, "Fold Level 3", "", 0UL, 156u);
     bp_add_item(fold_menu, "Fold Level 4", "", 0UL, 157u);
-    bp_attach_submenu(view_menu, "Code Folding", fold_menu);
+    bp_attach_submenu_tagged(view_menu, "Code Folding", fold_menu, 535u);
     bp_add_sep(view_menu);
 
     id theme_menu = bp_make_menu("Theme");
@@ -644,6 +652,13 @@ void bloodpad_macos_menu_set_check(uint32_t tag, uint32_t checked) {
     id item = g_items[tag];
     if (!item) return;
     bp_msg1_long(item, "setState:", checked ? 1L : 0L);
+}
+
+void bloodpad_macos_menu_set_enabled(uint32_t tag, uint32_t enabled) {
+    if (!g_installed || tag == 0u || tag >= BP_MAX_MENU_TAG) return;
+    id item = g_items[tag];
+    if (!item) return;
+    ((void (*)(id, SEL, signed char))objc_msgSend)(item, sel_registerName("setEnabled:"), enabled ? 1 : 0);
 }
 
 void bloodpad_macos_menu_set_languages(const uint8_t *names_buf, size_t names_len) {
@@ -783,6 +798,11 @@ uint64_t bloodpad_macos_menu_poll_rclick(void) {
 void bloodpad_macos_menu_set_check(uint32_t tag, uint32_t checked) {
     (void)tag;
     (void)checked;
+}
+
+void bloodpad_macos_menu_set_enabled(uint32_t tag, uint32_t enabled) {
+    (void)tag;
+    (void)enabled;
 }
 
 void bloodpad_macos_menu_set_languages(const uint8_t *names_buf, size_t names_len) {

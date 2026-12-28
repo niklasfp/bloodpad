@@ -2120,7 +2120,9 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
                 (l0, l1)
             } else {
                 let last = if s.tabs[idx].buf.total_lines > 0u64 { s.tabs[idx].buf.total_lines - 1u64 } else { 0u64 }
-                (0u64, last)
+                // Exclude the empty trailing sentinel line after a final newline so it doesn't sort to line 0.
+                let adj_last = if last > 0u64 && s.tabs[idx].buf.line_text(last).is_empty() { last - 1u64 } else { last }
+                (0u64, adj_last)
             }
             if end_ln <= start_ln { return }
             let (rep_start, _) = s.tabs[idx].buf.line_byte_bounds(start_ln)
