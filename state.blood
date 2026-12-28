@@ -1293,6 +1293,7 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             s.tabs[idx].cursor = 0u64
             s.tabs[idx].anchor = 0u64
             s.tabs[idx].scroll_line = 0u64
+            s.tabs[idx].external_changed = false
             s.tabs[idx].needs_prefetch = paged
             s.tabs[idx].hl_valid = false
             s.status_toast = "Reloaded ${s.tabs[idx].title} from disk"
@@ -2208,6 +2209,9 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             let next = if has_folds { bloodpad.folding.visible_to_logical(next_v, total, s.tabs[idx].fold_hidden.view_of()) } else { next_v }
             if next != s.tabs[idx].scroll_line {
                 s.tabs[idx].scroll_line = next
+                if s.tabs[idx].tail_mode {
+                    s.tabs[idx].tail_pinned = next + s.viewport_rows >= total
+                }
                 if s.tabs[idx].buf.is_paged() {
                     s.tabs[idx].needs_prefetch = true
                 } else {
@@ -2263,6 +2267,9 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
                 let next = if has_folds { bloodpad.folding.visible_to_logical(next_v, total, s.tabs[idx].fold_hidden.view_of()) } else { next_v }
                 if next != s.tabs[idx].scroll_line {
                     s.tabs[idx].scroll_line = next
+                    if s.tabs[idx].tail_mode {
+                        s.tabs[idx].tail_pinned = next + s.viewport_rows >= total
+                    }
                     if s.tabs[idx].buf.is_paged() {
                         s.tabs[idx].needs_prefetch = true
                     } else {
@@ -2310,6 +2317,9 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             }
             if clamped != s.tabs[idx].scroll_line {
                 s.tabs[idx].scroll_line = clamped
+                if s.tabs[idx].tail_mode {
+                    s.tabs[idx].tail_pinned = clamped + s.viewport_rows >= total
+                }
                 if s.tabs[idx].buf.is_paged() {
                     s.tabs[idx].needs_prefetch = true
                 } else {
@@ -3375,6 +3385,42 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             s.settings.remember_session = !s.settings.remember_session
             s.settings_dirty = true
         }
+        .ToggleAutoReloadExternal => {
+            s.settings.auto_reload_external = !s.settings.auto_reload_external
+            s.settings_dirty = true
+        }
+        .ToggleTailMode => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            if s.tabs[idx].path.is_empty() {
+                s.status_toast = "Open or save a file on disk to enable Live Tail (tail -f)"
+                return
+            }
+            s.tabs[idx].tail_mode = !s.tabs[idx].tail_mode
+            if s.tabs[idx].tail_mode {
+                s.tabs[idx].tail_pinned = true
+                s.tabs[idx].external_changed = false
+                let total = s.tabs[idx].buf.total_lines
+                let rows = if s.viewport_rows > 2u64 { s.viewport_rows } else { 20u64 }
+                s.tabs[idx].scroll_line = if total > rows { total - rows } else { 0u64 }
+                let end_off = s.tabs[idx].buf.total_bytes
+                s.tabs[idx].cursor = end_off
+                s.tabs[idx].anchor = end_off
+                if s.tabs[idx].buf.is_paged() {
+                    s.tabs[idx].needs_prefetch = true
+                }
+                s.tabs[idx].hl_valid = false
+                refresh_active_highlights(mut s)
+                s.status_toast = "Live Tail (tail -f) enabled for ${s.tabs[idx].title}"
+            } else {
+                s.status_toast = "Live Tail disabled for ${s.tabs[idx].title}"
+            }
+        }
+        .KeepExternalChange => {
+            if s.active_tab >= s.tabs.len() { return }
+            s.tabs[s.active_tab].external_changed = false
+            s.status_toast = "Kept current editor buffer for ${s.tabs[s.active_tab].title}"
+        }
         .SetKeymapProfile { profile } => {
             s.settings.keymap_profile = profile
             s.settings_dirty = true
@@ -3685,6 +3731,8 @@ pub fn filter_palette_commands(
     push_pal(mut all, "View", "Fold Level 2", "", false, .FoldLevel { level: 2u64 })
     push_pal(mut all, "View", "Fold Level 3", "", false, .FoldLevel { level: 3u64 })
     push_pal(mut all, "View", "Fold Level 4", "", false, .FoldLevel { level: 4u64 })
+    let tail_on = s.active_tab < s.tabs.len() && s.tabs[s.active_tab].tail_mode
+    push_pal(mut all, "View", "Toggle Monitoring (Live Tail -f)", "", tail_on, .ToggleTailMode)
     push_pal(mut all, "View", "Toggle Insert / Overwrite Mode", "", s.overtype, .ToggleOvertype)
     push_pal(mut all, "View", "Cycle Line Endings (LF / CRLF / CR)", "", false, .CycleEol)
     push_pal(mut all, "View", "Zoom In", "${mk}=", false, .ZoomIn)
@@ -3752,4 +3800,121 @@ pub fn filter_palette_commands(
         }
     }
     matched
+}
+
+/// Polls one file-backed tab for external disk changes or incremental Live Tail (`tail -f`) appends.
+/// Returns `true` if the tab changed and the UI should re-render.
+pub fn poll_tab_external_and_tail(
+    mut s: bloodpad.model.EditorState,
+    idx: u64,
+    is_tail_tick: bool,
+) -> bool needs { std.sys.Fs } {
+    if idx >= s.tabs.len() { return false }
+    let path = s.tabs[idx].path.clone()
+    if path.is_empty() { return false }
+
+    // Seed initial stamp without triggering a spurious alert on newly opened/restored tabs.
+    if !s.tabs[idx].disk_stamp.exists {
+        s.tabs[idx].disk_stamp = bloodpad.watch.stat_file(path)
+        return false
+    }
+
+    let threshold = s.settings.paged_threshold_mb * 1_048_576u64
+
+    if s.tabs[idx].tail_mode {
+        if !is_tail_tick { return false }
+        let res = bloodpad.watch.poll_tail_buffer(
+            mut s.tabs[idx].buf,
+            path,
+            mut s.tabs[idx].disk_stamp,
+            threshold,
+        )
+        match res {
+            .Ok(.Unchanged) => false
+            .Ok(.Appended { added_bytes, added_lines }) => {
+                s.tabs[idx].external_changed = false
+                s.tabs[idx].hl_valid = false
+                let total = s.tabs[idx].buf.total_lines
+                let rows = if s.viewport_rows > 2u64 { s.viewport_rows } else { 20u64 }
+                if s.tabs[idx].tail_pinned {
+                    s.tabs[idx].scroll_line = if total > rows { total - rows } else { 0u64 }
+                    let end_off = s.tabs[idx].buf.total_bytes
+                    s.tabs[idx].cursor = end_off
+                    s.tabs[idx].anchor = end_off
+                }
+                if s.tabs[idx].buf.is_paged() {
+                    s.tabs[idx].needs_prefetch = true
+                }
+                if idx == s.active_tab {
+                    sync_host_buffers(mut s)
+                    refresh_active_highlights(mut s)
+                }
+                s.status_toast = "Tail +${added_lines} line(s) (+${format_byte_size(added_bytes)})"
+                true
+            }
+            .Ok(.Reloaded) => {
+                s.tabs[idx].external_changed = false
+                s.tabs[idx].hl_valid = false
+                let total = s.tabs[idx].buf.total_lines
+                let rows = if s.viewport_rows > 2u64 { s.viewport_rows } else { 20u64 }
+                let max_off = s.tabs[idx].buf.total_bytes
+                if s.tabs[idx].tail_pinned {
+                    s.tabs[idx].scroll_line = if total > rows { total - rows } else { 0u64 }
+                    s.tabs[idx].cursor = max_off
+                    s.tabs[idx].anchor = max_off
+                } else {
+                    if s.tabs[idx].cursor > max_off { s.tabs[idx].cursor = max_off }
+                    if s.tabs[idx].anchor > max_off { s.tabs[idx].anchor = max_off }
+                    let max_ln = if total > 0u64 { total - 1u64 } else { 0u64 }
+                    if s.tabs[idx].scroll_line > max_ln { s.tabs[idx].scroll_line = max_ln }
+                }
+                if s.tabs[idx].buf.is_paged() {
+                    s.tabs[idx].needs_prefetch = true
+                }
+                if idx == s.active_tab {
+                    sync_host_buffers(mut s)
+                    refresh_active_highlights(mut s)
+                }
+                s.status_toast = "Tail reloaded ${s.tabs[idx].title}"
+                true
+            }
+            .Err(_) => false
+        }
+    } else {
+        if is_tail_tick { return false }
+        let cur = bloodpad.watch.stat_file(path)
+        if !bloodpad.watch.stamp_changed(s.tabs[idx].disk_stamp, cur) {
+            return false
+        }
+        s.tabs[idx].disk_stamp = cur
+        if !s.tabs[idx].buf.dirty && s.settings.auto_reload_external {
+            let opened: Option<bloodpad.buffer.TextBuffer> = try {
+                .Some(bloodpad.buffer.TextBuffer.open_file_with_threshold(path, threshold)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if move opened is .Some(nbuf) {
+                let is_pg = nbuf.is_paged()
+                s.tabs[idx].buf = move nbuf
+                let max_off = s.tabs[idx].buf.total_bytes
+                let max_ln = if s.tabs[idx].buf.total_lines > 0u64 { s.tabs[idx].buf.total_lines - 1u64 } else { 0u64 }
+                if s.tabs[idx].cursor > max_off { s.tabs[idx].cursor = max_off }
+                if s.tabs[idx].anchor > max_off { s.tabs[idx].anchor = max_off }
+                if s.tabs[idx].scroll_line > max_ln { s.tabs[idx].scroll_line = max_ln }
+                s.tabs[idx].external_changed = false
+                s.tabs[idx].needs_prefetch = is_pg
+                s.tabs[idx].hl_valid = false
+                if idx == s.active_tab {
+                    sync_host_buffers(mut s)
+                    refresh_active_highlights(mut s)
+                }
+                s.status_toast = "Auto-reloaded ${s.tabs[idx].title} (changed on disk)"
+                return true
+            }
+            return false
+        }
+        s.tabs[idx].external_changed = true
+        s.status_toast = "${s.tabs[idx].title} changed on disk"
+        true
+    }
 }

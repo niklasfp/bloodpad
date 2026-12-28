@@ -1975,3 +1975,100 @@ test "code folding preserves logical<->visible bijection, skips collapsed interi
     assert st.tabs[0].folded_starts.is_empty()
     assert st.tabs[0].fold_hidden.is_empty()
 }
+
+test "external file change detection and Live Tail (tail -f) incrementally append in both in-memory and paged modes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_tail") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        // 1. In-memory file: clean auto-reload vs dirty banner + Live Tail append + auto-scroll
+        let log_path = std.path.join(tmp.path(), "app.log")
+        let init_txt = "line 1\nline 2\nline 3\n"
+        std.sys.Fs.write_atomic(log_path, std.bytes.of_str(init_txt).view_of())?
+        let buf = bloodpad.buffer.TextBuffer.open_file(log_path)?
+        let st = bloodpad.state.state_with_tab("app.log", log_path, move buf)
+        st.viewport_rows = 4u64
+        st.tabs[0].disk_stamp = bloodpad.watch.stat_file(log_path)
+
+        // External clean modification -> auto-reloads seamlessly
+        let v2 = "line 1\nline 2\nline 3\nline 4 external\n"
+        std.sys.Fs.write_atomic(log_path, std.bytes.of_str(v2).view_of())?
+        assert bloodpad.state.poll_tab_external_and_tail(mut st, 0u64, false)
+        assert buf_to_str(st.tabs[0].buf) == v2
+        assert !st.tabs[0].external_changed
+
+        // Dirty tab external modification -> sets non-blocking `external_changed` banner without clobbering edits
+        bloodpad.state.reduce(mut st, .InsertText { text: "LOCAL " })
+        assert st.tabs[0].buf.dirty
+        let v3 = "line 1\nline 2\nline 3\nline 4 external\nline 5 on disk\n"
+        std.sys.Fs.write_atomic(log_path, std.bytes.of_str(v3).view_of())?
+        assert bloodpad.state.poll_tab_external_and_tail(mut st, 0u64, false)
+        assert st.tabs[0].external_changed
+        assert buf_to_str(st.tabs[0].buf).starts_with("LOCAL ")
+        bloodpad.state.reduce(mut st, .KeepExternalChange)
+        assert !st.tabs[0].external_changed
+
+        // Reload clean, enable Live Tail (`tail -f`), append lines -> incremental append + auto-scroll to end!
+        let clean_buf = bloodpad.buffer.TextBuffer.open_file(log_path)?
+        bloodpad.state.reduce(mut st, .ReloadLoaded { buf: move clean_buf })
+        st.tabs[0].disk_stamp = bloodpad.watch.stat_file(log_path)
+        bloodpad.state.reduce(mut st, .ToggleTailMode)
+        assert st.tabs[0].tail_mode
+        assert st.tabs[0].tail_pinned
+
+        let appended = "${v3}line 6 tail\nline 7 tail\nline 8 tail\nline 9 tail\n"
+        std.sys.Fs.write_atomic(log_path, std.bytes.of_str(appended).view_of())?
+        assert bloodpad.state.poll_tab_external_and_tail(mut st, 0u64, true)
+        assert buf_to_str(st.tabs[0].buf) == appended
+        assert st.tabs[0].cursor == st.tabs[0].buf.total_bytes
+        assert st.tabs[0].scroll_line > 0u64
+
+        // Scrolling up pauses auto-pin; scrolling back to bottom resumes it
+        bloodpad.state.reduce(mut st, .ScrollToLine { line: 0u64 })
+        assert !st.tabs[0].tail_pinned
+        let appended2 = "${appended}line 10 while scrolled up\n"
+        std.sys.Fs.write_atomic(log_path, std.bytes.of_str(appended2).view_of())?
+        assert bloodpad.state.poll_tab_external_and_tail(mut st, 0u64, true)
+        assert st.tabs[0].scroll_line == 0u64 // stayed pinned at user's scroll position!
+
+        // 2. Paged 64K large-file Live Tail incremental append (extends sparse checkpoints without re-indexing whole file!)
+        let big_path = std.path.join(tmp.path(), "paged_tail.log")
+        let init_big = std.bytes.Bytes.with_capacity(90_000u64)
+        for li in 0u64..1500u64 {
+            init_big.push_str("2026-12-28T09:00:00Z INFO [worker] event=${li} payload=0123456789abcdef\n")
+        }
+        std.sys.Fs.write_atomic(big_path, init_big.view_of())?
+        let paged_buf = bloodpad.buffer.TextBuffer.open_file_with_threshold(big_path, 32_768u64)?
+        assert paged_buf.is_paged()
+        let prev_lines = paged_buf.total_lines
+        let prev_cps = paged_buf.orig_checkpoints.len()
+        let stamp = bloodpad.watch.stat_file(big_path)
+
+        // Append 600 more lines (> 1 CHECKPOINT_STRIDE of 512) and poll incrementally!
+        for li in 1500u64..2100u64 {
+            init_big.push_str("2026-12-28T09:01:00Z INFO [tail] event=${li} payload=fedcba9876543210\n")
+        }
+        std.sys.Fs.write_atomic(big_path, init_big.view_of())?
+        let upd = bloodpad.watch.poll_tail_buffer(mut paged_buf, big_path, mut stamp, 32_768u64)
+        match upd {
+            .Ok(.Appended { added_bytes, added_lines }) => {
+                assert added_bytes > 30_000u64
+                assert added_lines == 600u64
+            }
+            _ => assert false
+        }
+        assert paged_buf.is_paged()
+        assert paged_buf.total_lines == prev_lines + 600u64
+        assert paged_buf.orig_checkpoints.len() > prev_cps
+        // Prefetch & verify newest tail line reads exact appended content!
+        paged_buf.prefetch_viewport(paged_buf.total_lines - 3u64, 5u64)
+        assert paged_buf.line_text(paged_buf.total_lines - 2u64).contains("event=2099")
+    }
+}

@@ -96,6 +96,7 @@ pub struct EditorSettings {
     pub trim_trailing_on_save: bool = false
     pub ensure_final_newline: bool = true
     pub remember_session: bool = true
+    pub auto_reload_external: bool = true
     pub default_eol: bloodpad.buffer.EolMode = bloodpad.buffer.EolMode.Lf
     // Keybindings & Cursor Navigation
     pub keymap_profile: KeymapProfile = KeymapProfile.Native
@@ -193,6 +194,11 @@ pub struct TabDoc {
     pub fold_hidden: Vec<bloodpad.folding.HiddenSpan> = []
     pub fold_rev: u64 = 18446744073709551615u64
     pub fold_grammar: u64 = 18446744073709551615u64
+    // External file watch & live tail (`tail -f`) state
+    pub disk_stamp: bloodpad.watch.FileStatStamp = bloodpad.watch.FileStatStamp {}
+    pub external_changed: bool = false
+    pub tail_mode: bool = false
+    pub tail_pinned: bool = true
 }
 
 /// One installed system font family discovered from the OS font catalog.
@@ -547,6 +553,9 @@ pub enum Msg {
     ToggleTrimTrailingOnSave
     ToggleEnsureFinalNewline
     ToggleRememberSession
+    ToggleAutoReloadExternal
+    ToggleTailMode
+    KeepExternalChange
     SetKeymapProfile { profile: KeymapProfile }
     ToggleSmartHome
     ToggleSubwordNavigation

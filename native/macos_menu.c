@@ -520,6 +520,7 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     bp_add_item(view_menu, "Show Line Numbers", "", 0UL, 83u);
     bp_add_item(view_menu, "Highlight Current Line", "", 0UL, 84u);
     bp_add_item(view_menu, "Show Status Bar", "", 0UL, 85u);
+    bp_add_item(view_menu, "Monitoring (Tail -f)", "", 0UL, 158u);
     bp_add_sep(view_menu);
     id fold_menu = bp_make_menu("Code Folding");
     bp_add_item(fold_menu, "Toggle Fold at Line", "[", BP_MOD_COMMAND | BP_MOD_OPTION, 151u);

@@ -236,6 +236,7 @@ priv fn map_macos_menu_cmd(cmd: u32, s: bloodpad.model.EditorState) -> Option<bl
         155u32 => .Some(.FoldLevel { level: 2u64 })
         156u32 => .Some(.FoldLevel { level: 3u64 })
         157u32 => .Some(.FoldLevel { level: 4u64 })
+        158u32 => .Some(.ToggleTailMode)
         c if c >= 200u32 && c <= 455u32 => .Some(.SelectGrammar { idx: (c - 200u32).to_u64() })
         c if c >= 500u32 && c <= 511u32 => {
             let ri = (c - 500u32).to_u64()
@@ -287,6 +288,8 @@ priv fn sync_macos_menu_checks(s: bloodpad.model.EditorState) needs { MacMenuSys
     MacMenuSys.set_check(76u32, if s.find_opts.whole_word { 1u32 } else { 0u32 })
     MacMenuSys.set_check(77u32, if s.find_opts.use_regex { 1u32 } else { 0u32 })
     MacMenuSys.set_check(150u32, if s.search_drawer_open { 1u32 } else { 0u32 })
+    let tail_chk = s.active_tab < s.tabs.len() && s.tabs[s.active_tab].tail_mode
+    MacMenuSys.set_check(158u32, if tail_chk { 1u32 } else { 0u32 })
     MacMenuSys.set_check(80u32, if s.word_wrap { 1u32 } else { 0u32 })
     MacMenuSys.set_check(81u32, if s.show_whitespace { 1u32 } else { 0u32 })
     MacMenuSys.set_check(82u32, if s.show_minimap { 1u32 } else { 0u32 })
@@ -979,6 +982,8 @@ priv fn draw_menu_overlay(
                     draw_menu_item(mut v, p, "mv_ln", "Show Line Numbers", "", s.settings.show_line_numbers, .ToggleShowLineNumbers)
                     draw_menu_item(mut v, p, "mv_hl", "Highlight Current Line", "", s.settings.highlight_current_line, .ToggleHighlightCurrentLine)
                     draw_menu_item(mut v, p, "mv_sb", "Show Status Bar", "", s.settings.show_status_bar, .ToggleShowStatusBar)
+                    let tail_m_on = s.active_tab < s.tabs.len() && s.tabs[s.active_tab].tail_mode
+                    draw_menu_item(mut v, p, "mv_tail", "Monitoring (Tail -f)", "", tail_m_on, .ToggleTailMode)
                     draw_menu_divider(mut v, p, "mv_dfold")
                     draw_menu_item(mut v, p, "mv_ftog", "Toggle Fold at Line", "${smk}[", false, .ToggleFoldAtCursor)
                     draw_menu_item(mut v, p, "mv_fall", "Fold All", "", false, .FoldAll)
@@ -2507,8 +2512,36 @@ priv fn draw_status_bar(
             }
         }
 
-        // Right: Interactive quick controls (Whitespace, Zoom, length/lines, Go to Line, EOL, UTF-8, INS/OVR)
+        // Right: Interactive quick controls (Live Tail, Whitespace, Zoom, length/lines, Go to Line, EOL, UTF-8, INS/OVR)
         v.row("sb_right", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            if !tab.path.is_empty() {
+                let tail_bg = if tab.tail_mode {
+                    if tab.tail_pinned { p.accent_soft } else { p.dirty_dot.with_alpha(0.18) }
+                } else {
+                    ui.Color.clear()
+                }
+                let tail_fg = if tab.tail_mode {
+                    if tab.tail_pinned { p.accent } else { p.dirty_dot }
+                } else {
+                    p.muted
+                }
+                let tail_st = v.style(ui.Style {
+                    bg: .Some(tail_bg)
+                    hover_bg: .Some(p.tab_hover_bg)
+                    border_w: if tab.tail_mode { 1.0 } else { 0.0 }
+                    border: .Some(if tab.tail_mode { tail_fg.with_alpha(0.45) } else { ui.Color.clear() })
+                    radius: 4.0
+                    pad: ui.Insets.xy(5.0, 2.0)
+                })
+                v.row("sb_tail", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: tail_st }) { mut v =>
+                    v.on_click(.ToggleTailMode)
+                    sf_icon(mut v, "sb_tail_ico", "eye", 11.0, tail_fg)
+                    if tab.tail_mode {
+                        let tlbl = if tab.tail_pinned { "TAIL" } else { "TAIL · PAUSED" }
+                        v.text("sb_tail_t", tlbl, v.style(ui.Style { font: font_semibold(9.5), color: .Some(tail_fg) }))
+                    }
+                }
+            }
             let ws_st = v.style(ui.Style {
                 bg: .Some(if s.show_whitespace { p.accent_soft } else { ui.Color.clear() })
                 hover_bg: .Some(p.tab_hover_bg)
@@ -3147,6 +3180,7 @@ priv fn draw_settings_modal(
                             draw_setting_toggle_row(mut v, p, "se_tr", "Trim Trailing Whitespace on Save", "Removes trailing spaces before atomic save on in-memory files.", s.settings.trim_trailing_on_save, .ToggleTrimTrailingOnSave)
                             draw_setting_toggle_row(mut v, p, "se_fnl", "Ensure Final Newline on Save", "Ensures saved text files end with a trailing line ending.", s.settings.ensure_final_newline, .ToggleEnsureFinalNewline)
                             draw_setting_toggle_row(mut v, p, "se_sess", "Remember Open Session & Unsaved Tabs", "Restores open tabs, caret/scroll positions, bookmarks, and unsaved scratch buffers on launch.", s.settings.remember_session, .ToggleRememberSession)
+                            draw_setting_toggle_row(mut v, p, "se_autorel", "Auto-Reload Clean Files Changed on Disk", "Automatically refreshes unmodified tabs when edited externally; modified tabs show a Reload / Keep banner.", s.settings.auto_reload_external, .ToggleAutoReloadExternal)
                             v.row("se_eol", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: opt_box_st }) { mut v =>
                                 v.col("se_eol_l", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                                     v.text("se_eol_t", "Default Line Ending (New Files)", opt_lbl_st)
@@ -3816,6 +3850,30 @@ pub fn draw(s: bloodpad.model.EditorState, mut v: ui.View<bloodpad.model.Msg>) {
             }
             v.rect("tb_bot_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
             draw_find_bar(mut v, p, s)
+            if s.active_tab < s.tabs.len() && s.tabs[s.active_tab].external_changed {
+                let ext_tab = s.tabs[s.active_tab]
+                let ext_st = v.style(ui.Style {
+                    bg: .Some(p.dirty_dot.with_alpha(if p.is_light { 0.14 } else { 0.18 }))
+                    border_w: 1.0
+                    border: .Some(p.dirty_dot.with_alpha(0.45))
+                    pad: ui.Insets.xy(12.0, 5.0)
+                })
+                let ext_msg = if ext_tab.buf.dirty {
+                    "${ext_tab.title} changed on disk (you have unsaved edits)"
+                } else {
+                    "${ext_tab.title} changed on disk"
+                }
+                v.row("ext_change_banner", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: ext_st }) { mut v =>
+                    v.row("ext_b_l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        sf_icon(mut v, "ext_b_ico", "exclamationmark.triangle", 12.5, p.dirty_dot)
+                        v.text("ext_b_txt", ext_msg, v.style(ui.Style { font: font_semibold(11.5), color: .Some(p.ink) }))
+                    }
+                    v.row("ext_b_r", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        draw_text_pill(mut v, p, "ext_b_reload", "Reload from Disk", true, .RequestReload)
+                        draw_text_pill(mut v, p, "ext_b_keep", "Keep", false, .KeepExternalChange)
+                    }
+                }
+            }
             draw_editor_pane(mut v, p, s)
             draw_search_results_drawer(mut v, p, s)
             if s.settings.show_status_bar {
@@ -4251,6 +4309,8 @@ priv fn process_pending_io(mut s: bloodpad.model.EditorState, mut sh: ui.Window)
                 std.sys.IoError { .. } => false
             }
             if ok {
+                s.tabs[s.active_tab].disk_stamp = bloodpad.watch.stat_file(existing_path)
+                s.tabs[s.active_tab].external_changed = false
                 bloodpad.state.reduce(mut s, .FileSaved {
                     path: existing_path.clone()
                     title: bloodpad.state.basename_of(existing_path)
@@ -4272,6 +4332,8 @@ priv fn process_pending_io(mut s: bloodpad.model.EditorState, mut sh: ui.Window)
                     }
                     if ok {
                         s.tabs[ti].buf.dirty = false
+                        s.tabs[ti].disk_stamp = bloodpad.watch.stat_file(tp)
+                        s.tabs[ti].external_changed = false
                         saved_n += 1u64
                     }
                 }
@@ -4293,7 +4355,10 @@ priv fn process_pending_io(mut s: bloodpad.model.EditorState, mut sh: ui.Window)
                 std.sys.IoError { .. } => Result.Err("Reload failed: $tp")
             }
             match move res {
-                .Ok(buf) => bloodpad.state.reduce(mut s, .ReloadLoaded { buf: move buf })
+                .Ok(buf) => {
+                    bloodpad.state.reduce(mut s, .ReloadLoaded { buf: move buf })
+                    s.tabs[s.active_tab].disk_stamp = bloodpad.watch.stat_file(tp)
+                }
                 .Err(err) => bloodpad.state.reduce(mut s, .SetToast { text: err })
             }
         }
@@ -4313,7 +4378,10 @@ priv fn process_pending_io(mut s: bloodpad.model.EditorState, mut sh: ui.Window)
                 std.sys.IoError { .. } => Result.Err("Reload failed: $tp")
             }
             match move res {
-                .Ok(buf) => bloodpad.state.reduce(mut s, .ReloadLoaded { buf: move buf })
+                .Ok(buf) => {
+                    bloodpad.state.reduce(mut s, .ReloadLoaded { buf: move buf })
+                    s.tabs[s.active_tab].disk_stamp = bloodpad.watch.stat_file(tp)
+                }
                 .Err(err) => bloodpad.state.reduce(mut s, .SetToast { text: err })
             }
         }
@@ -4367,6 +4435,8 @@ priv fn process_pending_io(mut s: bloodpad.model.EditorState, mut sh: ui.Window)
                         std.sys.IoError { .. } => false
                     }
                     if ok {
+                        s.tabs[s.active_tab].disk_stamp = bloodpad.watch.stat_file(save_path)
+                        s.tabs[s.active_tab].external_changed = false
                         bloodpad.state.reduce(mut s, .FileSaved {
                             path: save_path.clone()
                             title: bloodpad.state.basename_of(save_path)
@@ -4886,6 +4956,8 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
     let last_dev_draw_ns: u64 = 0u64
     let dev_theme_light = bloodpad.theme.resolve_palette(state.theme).is_light
     let first_present_done = false
+    let last_ext_poll_ns = anim_start_ns
+    let last_tail_poll_ns = anim_start_ns
     let last_session_save_ns = anim_start_ns
     let prev_sess_tabs: u64 = state.tabs.len()
     let prev_sess_active: u64 = state.active_tab
@@ -5259,6 +5331,33 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
             } else {
                 dev_win = .Some(move dw)
             }
+        }
+
+        // External file change auto-detection (~1s) & Live Tail (`tail -f`, ~250ms) polling.
+        let now_watch_ns = std.perf.now_ns()
+        if now_watch_ns > last_tail_poll_ns && (now_watch_ns - last_tail_poll_ns) >= 250_000_000u64 {
+            last_tail_poll_ns = now_watch_ns
+            let any_tail_upd = false
+            for ti in 0u64..state.tabs.len() {
+                if state.tabs[ti].tail_mode && !state.tabs[ti].path.is_empty() {
+                    if bloodpad.state.poll_tab_external_and_tail(mut state, ti, true) {
+                        any_tail_upd = true
+                    }
+                }
+            }
+            if any_tail_upd { scene.invalidate() }
+        }
+        if now_watch_ns > last_ext_poll_ns && (now_watch_ns - last_ext_poll_ns) >= 1_000_000_000u64 {
+            last_ext_poll_ns = now_watch_ns
+            let any_ext_upd = false
+            for ti in 0u64..state.tabs.len() {
+                if !state.tabs[ti].tail_mode && !state.tabs[ti].path.is_empty() {
+                    if bloodpad.state.poll_tab_external_and_tail(mut state, ti, false) {
+                        any_ext_upd = true
+                    }
+                }
+            }
+            if any_ext_upd { scene.invalidate() }
         }
 
         // Session persistence: save immediately on tab open/close/switch/save, debounced 1.5s on edits/scroll.

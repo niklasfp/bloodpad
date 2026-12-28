@@ -29,6 +29,7 @@ pub struct PersistedSettings {
     pub trim_trailing_on_save: bool = false
     pub ensure_final_newline: bool = true
     pub remember_session: bool = true
+    pub auto_reload_external: bool = true
     pub keymap_profile: str = "native"
     pub smart_home: bool = true
     pub subword_navigation: bool = true
@@ -602,6 +603,7 @@ pub fn snapshot_from_state(s: bloodpad.model.EditorState) -> PersistedSettings {
         trim_trailing_on_save: s.settings.trim_trailing_on_save
         ensure_final_newline: s.settings.ensure_final_newline
         remember_session: s.settings.remember_session
+        auto_reload_external: s.settings.auto_reload_external
         keymap_profile: if s.settings.keymap_profile is .PcStandard { "pc" } else { "native" }
         smart_home: s.settings.smart_home
         subword_navigation: s.settings.subword_navigation
@@ -651,6 +653,7 @@ pub fn apply_to_state(mut s: bloodpad.model.EditorState, ps: PersistedSettings) 
     s.settings.trim_trailing_on_save = ps.trim_trailing_on_save
     s.settings.ensure_final_newline = ps.ensure_final_newline
     s.settings.remember_session = ps.remember_session
+    s.settings.auto_reload_external = ps.auto_reload_external
     s.settings.keymap_profile = if ps.keymap_profile == "pc" { .PcStandard } else { .Native }
     s.settings.smart_home = ps.smart_home
     s.settings.subword_navigation = ps.subword_navigation
