@@ -125,7 +125,7 @@ pub fn initial_state() -> bloodpad.model.EditorState {
         overtype: false
         settings: bloodpad.model.EditorSettings {}
         settings_dirty: false
-        settings_cat: .Appearance
+        settings_cat: .Themes
         settings_snapshot: .None
         open_menu: .None
         force_in_window_menu: false
@@ -193,7 +193,7 @@ pub fn state_with_tab(
         overtype: false
         settings: bloodpad.model.EditorSettings {}
         settings_dirty: false
-        settings_cat: .Appearance
+        settings_cat: .Themes
         settings_snapshot: .None
         open_menu: .None
         force_in_window_menu: false
@@ -3609,6 +3609,10 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
         }
         // ---- Code Folding ----
         .ToggleFoldAtLine { line } => {
+            if !s.settings.code_folding {
+                s.status_toast = "Code folding is disabled in Settings"
+                return
+            }
             if s.active_tab >= s.tabs.len() { return }
             let idx = s.active_tab
             sync_tab_folds(mut s.tabs[idx], s.grammars.view_of())
@@ -3643,6 +3647,10 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             reduce(mut s, .ToggleFoldAtLine { line: cur_ln })
         }
         .FoldAll => {
+            if !s.settings.code_folding {
+                s.status_toast = "Code folding is disabled in Settings"
+                return
+            }
             if s.active_tab >= s.tabs.len() { return }
             let idx = s.active_tab
             sync_tab_folds(mut s.tabs[idx], s.grammars.view_of())
@@ -3668,6 +3676,10 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             s.status_toast = "Unfolded all blocks"
         }
         .FoldLevel { level } => {
+            if !s.settings.code_folding {
+                s.status_toast = "Code folding is disabled in Settings"
+                return
+            }
             if s.active_tab >= s.tabs.len() { return }
             let idx = s.active_tab
             sync_tab_folds(mut s.tabs[idx], s.grammars.view_of())
@@ -4103,6 +4115,19 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
         .ToggleAutoReloadExternal => {
             s.settings.auto_reload_external = !s.settings.auto_reload_external
             s.settings_dirty = true
+        }
+        .ToggleCodeFolding => {
+            s.settings.code_folding = !s.settings.code_folding
+            if !s.settings.code_folding {
+                for ti in 0u64..s.tabs.len() {
+                    s.tabs[ti].folded_starts.clear()
+                    s.tabs[ti].fold_hidden.clear()
+                    s.tabs[ti].hl_valid = false
+                }
+                refresh_active_highlights(mut s)
+            }
+            s.settings_dirty = true
+            s.status_toast = if s.settings.code_folding { "Code folding enabled" } else { "Code folding disabled (unfolded all)" }
         }
         .ToggleTailMode => {
             if s.active_tab >= s.tabs.len() { return }
@@ -4791,6 +4816,7 @@ pub fn filter_palette_commands(
     push_pal(mut all, "View", "Toggle Line Numbers", "", s.settings.show_line_numbers, .ToggleShowLineNumbers)
     push_pal(mut all, "View", "Toggle Highlight Current Line", "", s.settings.highlight_current_line, .ToggleHighlightCurrentLine)
     push_pal(mut all, "View", "Toggle Status Bar", "", s.settings.show_status_bar, .ToggleShowStatusBar)
+    push_pal(mut all, "View", "Enable / Disable Code Folding", "", s.settings.code_folding, .ToggleCodeFolding)
     push_pal(mut all, "View", "Toggle Fold at Line", if std.os.macos() { "${opt_k}${mk}[" } else { "${mk}${sh_k}[" }, false, .ToggleFoldAtCursor)
     push_pal(mut all, "View", "Fold All", "", false, .FoldAll)
     push_pal(mut all, "View", "Unfold All", "", false, .UnfoldAll)

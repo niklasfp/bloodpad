@@ -45,6 +45,7 @@ pub enum ContextMenuKind {
 /// Category tabs inside the Preferences / Settings dialog (`Cmd+,`).
 @derive(Copy, Eq, Hash, Show)
 pub enum SettingsCategory {
+    Themes
     Appearance
     Typography
     Editor
@@ -103,6 +104,7 @@ pub struct EditorSettings {
     pub ensure_final_newline: bool = true
     pub remember_session: bool = true
     pub auto_reload_external: bool = true
+    pub code_folding: bool = true
     pub default_eol: bloodpad.buffer.EolMode = bloodpad.buffer.EolMode.Lf
     // Keybindings & Cursor Navigation
     pub keymap_profile: KeymapProfile = KeymapProfile.Native
@@ -649,6 +651,7 @@ pub enum Msg {
     ToggleEnsureFinalNewline
     ToggleRememberSession
     ToggleAutoReloadExternal
+    ToggleCodeFolding
     ToggleTailMode
     KeepExternalChange
     SetKeymapProfile { profile: KeymapProfile }

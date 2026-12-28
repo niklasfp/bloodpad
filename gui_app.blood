@@ -2121,7 +2121,7 @@ priv fn draw_editor_pane(
                         .None
                     }
 
-                    let can_fold = bloodpad.folding.fold_range_at_start(tab.fold_ranges.view_of(), ln).is_some()
+                    let can_fold = s.settings.code_folding && bloodpad.folding.fold_range_at_start(tab.fold_ranges.view_of(), ln).is_some()
                     let is_folded_ln = can_fold && bloodpad.folding.is_folded_start(tab.folded_starts.view_of(), ln)
                     let fold_hidden_n = if is_folded_ln { bloodpad.folding.hidden_lines_for_start(tab.fold_ranges.view_of(), ln) } else { 0u64 }
 
@@ -2205,7 +2205,7 @@ priv fn draw_editor_pane(
                             (scroll_top + row_click, scroll_col)
                         }
                         if ev.x < gutter_w {
-                            let is_fold_col = ev.x >= gutter_w - 20.0 && bloodpad.folding.fold_range_at_start(tab.fold_ranges.view_of(), target_line).is_some()
+                            let is_fold_col = s.settings.code_folding && ev.x >= gutter_w - 20.0 && bloodpad.folding.fold_range_at_start(tab.fold_ranges.view_of(), target_line).is_some()
                             if is_fold_col {
                                 .Send(.ToggleFoldAtLine { line: target_line })
                             } else {
@@ -3421,7 +3421,8 @@ priv fn draw_settings_modal(
         v.row("st_body", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
             // Left Categories
             v.col("st_nav", ui.Box { w: .Fixed { pt: 176.0 }, h: .Fill, gap: 4.0 }) { mut v =>
-                draw_settings_nav_item(mut v, p, "sn_app", "paintpalette.fill", "Appearance", .Appearance, s.settings_cat)
+                draw_settings_nav_item(mut v, p, "sn_thm", "paintpalette.fill", "Themes", .Themes, s.settings_cat)
+                draw_settings_nav_item(mut v, p, "sn_app", "eye", "Appearance", .Appearance, s.settings_cat)
                 draw_settings_nav_item(mut v, p, "sn_typ", "textformat.size", "Typography", .Typography, s.settings_cat)
                 draw_settings_nav_item(mut v, p, "sn_ed", "slider.horizontal.3", "Editor", .Editor, s.settings_cat)
                 draw_settings_nav_item(mut v, p, "sn_kb", "keyboard", "Keybindings", .Keybindings, s.settings_cat)
@@ -3435,7 +3436,7 @@ priv fn draw_settings_modal(
             v.scroll("st_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 v.col("st_pane", ui.Box { w: .Fill, h: .Hug, gap: 9.0, style: v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: 4.0, bottom: 8.0 } }) }) { mut v =>
                     match s.settings_cat {
-                        .Appearance => {
+                        .Themes => {
                             v.text("sa_hdr", "Classic Matte Themes", sec_hdr_st)
                             v.row("sa_th_r1", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                                 draw_theme_card(mut v, p, "tc_obs", .ObsidianDark, s.theme)
@@ -3464,6 +3465,9 @@ priv fn draw_settings_modal(
                                 v.rect("tc_sp1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } })
                                 v.rect("tc_sp2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } })
                             }
+                        }
+                        .Appearance => {
+                            v.text("sa_vis_hdr", "Visual Aids, Gutter & Chrome", sec_hdr_st)
                             draw_setting_toggle_row(mut v, p, "sa_mm", "Show Minimap Overview Rail", "Displays scaled code structure and viewport position on the right.", s.show_minimap, .ToggleMinimap)
                             draw_setting_toggle_row(mut v, p, "sa_ln", "Show Line Numbers & Bookmark Gutter", "Auto-scales gutter width from 3 to 8 digits for multi-million-line files.", s.settings.show_line_numbers, .ToggleShowLineNumbers)
                             draw_setting_toggle_row(mut v, p, "sa_hl", "Highlight Active Line", "Subtle background highlight across the line holding the caret.", s.settings.highlight_current_line, .ToggleHighlightCurrentLine)
@@ -3719,7 +3723,8 @@ priv fn draw_settings_modal(
                             draw_setting_toggle_row(mut v, p, "st_ws", "Render Whitespace & EOL Symbols (¶)", "Shows middle-dots for spaces, arrows for tabs, and ↵ at line ends.", s.show_whitespace, .ToggleWhitespace)
                         }
                         .Editor => {
-                            v.text("se_hdr", "Editing, Scrolling, Indentation & Saving", sec_hdr_st)
+                            v.text("se_hdr", "Editing, Folding, Scrolling & Saving", sec_hdr_st)
+                            draw_setting_toggle_row(mut v, p, "se_fold", "Enable Code Folding", "Shows gutter fold chevrons (▾/▸) and allows collapsing brace and indentation blocks.", s.settings.code_folding, .ToggleCodeFolding)
                             v.row("se_ts", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: opt_box_st }) { mut v =>
                                 v.col("se_ts_l", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                                     v.text("se_ts_t", "Tab Width", opt_lbl_st)
