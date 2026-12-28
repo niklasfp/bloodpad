@@ -77,6 +77,7 @@ pub struct EditorSettings {
     // Appearance
     pub show_line_numbers: bool = true
     pub highlight_current_line: bool = true
+    pub highlight_selection_occurrences: bool = true
     pub match_brackets: bool = true
     pub show_status_bar: bool = true
     pub indent_guides: bool = true
@@ -199,6 +200,8 @@ pub struct TabDoc {
     pub external_changed: bool = false
     pub tail_mode: bool = false
     pub tail_pinned: bool = true
+    // Multi-cursor & rectangular column selection extra carets
+    pub extra_carets: Vec<bloodpad.multicursor.CaretSpan> = []
 }
 
 /// One installed system font family discovered from the OS font catalog.
@@ -301,6 +304,22 @@ pub struct EditorState {
     pub palette_selected: u64 = 0u64
     pub devtools_open: bool = false
     pub dev: DevMetrics = DevMetrics {}
+    // Tier 2: Side-by-side Split View (2-Pane Editing)
+    pub split_open: bool = false
+    pub split_tab: u64 = 0u64
+    pub split_focused: bool = false
+    pub split_scroll_line: u64 = 0u64
+    pub split_scroll_col: u64 = 0u64
+    pub split_scroll_px_acc: f32 = 0.0
+    pub split_cursor: u64 = 0u64
+    pub split_anchor: u64 = 0u64
+    pub split_sync_v: bool = false
+    pub split_sync_h: bool = false
+    pub split_hl_lines: Vec<CachedHighlightLine> = []
+    // Tier 2: Column / Rectangular selection drag anchor
+    pub col_select_active: bool = false
+    pub col_select_anchor_line: u64 = 0u64
+    pub col_select_anchor_col: u64 = 0u64
 }
 
 /// One searchable entry in the cross-platform Command Palette (`Cmd+K` / `Ctrl+K`).
@@ -526,8 +545,23 @@ pub enum Msg {
     FoldAll
     UnfoldAll
     FoldLevel { level: u64 }
+    // Tier 2: Split View & Multi-Cursor
+    ToggleSplitView
+    CloneTabToSplit { idx: u64 }
+    MoveTabToSplit { idx: u64 }
+    CloseSplitView
+    FocusSplitPane { right: bool }
+    ToggleSplitSyncV
+    ToggleSplitSyncH
+    SplitScrollWheel { dx: f32, dy: f32, row_h: f32, char_w: f32, precise: bool }
+    SplitClickPosition { line: u64, col: u64, extend: bool }
+    SelectNextOccurrence
+    AddCaretAt { line: u64, col: u64 }
+    UpdateColumnSelect { line: u64, col: u64 }
+    ClearExtraCarets
     ToggleShowLineNumbers
     ToggleHighlightCurrentLine
+    ToggleHighlightOccurrences
     ToggleMatchBrackets
     ToggleShowStatusBar
     ToggleIndentGuides

@@ -2206,3 +2206,65 @@ test "perf report time-series history isolates machines, pins baseline, deduplic
         assert html_s.contains("Other recorded hardware profiles")
     }
 }
+
+test "Tier 2A: Split View sync scroll, Multi-Cursor (Cmd+D / Alt+Click / Column Select), and Smart Word Highlighting" {
+    // 1. Multi-Cursor Cmd+D (SelectNextOccurrence) + synchronized typing/backspace/copy
+    let src = "let foo = 1\nlet bar = foo + 2\nreturn foo\n"
+    let st = bloodpad.state.state_with_tab("mc.blood", "", bloodpad.buffer.TextBuffer.from_str(src))
+    bloodpad.state.reduce(mut st, .ClickPosition { line: 0u64, col: 5u64, extend: false })
+    bloodpad.state.reduce(mut st, .SelectNextOccurrence) // selects first "foo"
+    assert bloodpad.state.selected_text(st.tabs[0]) == "foo"
+    assert st.tabs[0].extra_carets.is_empty()
+
+    bloodpad.state.reduce(mut st, .SelectNextOccurrence) // adds second "foo"
+    bloodpad.state.reduce(mut st, .SelectNextOccurrence) // adds third "foo"
+    assert st.tabs[0].extra_carets.len() == 2u64
+
+    // Synchronized typing replaces all 3 occurrences simultaneously!
+    bloodpad.state.reduce(mut st, .InsertText { text: "baz" })
+    assert buf_to_str(st.tabs[0].buf) == "let baz = 1\nlet bar = baz + 2\nreturn baz\n"
+    // Synchronized backspace edits all 3 carets
+    bloodpad.state.reduce(mut st, .Backspace)
+    assert buf_to_str(st.tabs[0].buf) == "let ba = 1\nlet bar = ba + 2\nreturn ba\n"
+    bloodpad.state.reduce(mut st, .ClearExtraCarets)
+    assert st.tabs[0].extra_carets.is_empty()
+
+    // 2. Column / Rectangular selection (Alt+Click + Alt+Drag) + synchronized multi-copy
+    let col_src = "aa_11\nbb_22\ncc_33\n"
+    let st2 = bloodpad.state.state_with_tab("col.txt", "", bloodpad.buffer.TextBuffer.from_str(col_src))
+    bloodpad.state.reduce(mut st2, .AddCaretAt { line: 0u64, col: 3u64 })
+    bloodpad.state.reduce(mut st2, .UpdateColumnSelect { line: 2u64, col: 5u64 })
+    assert st2.tabs[0].extra_carets.len() == 2u64
+    bloodpad.state.reduce(mut st2, .RequestCopy)
+    assert st2.pending_io == .ClipboardCopy { text: "11\n22\n33" }
+    bloodpad.state.reduce(mut st2, .InsertText { text: "99" })
+    assert buf_to_str(st2.tabs[0].buf) == "aa_99\nbb_99\ncc_99\n"
+
+    // 3. Split View (side-by-side 2-pane + clone + sync vertical scroll) & live ui.Scene render
+    let st3 = bloodpad.state.initial_state()
+    assert !st3.split_open
+    bloodpad.state.reduce(mut st3, .ToggleSplitView)
+    assert st3.split_open
+    assert st3.split_tab == 1u64
+    assert !st3.split_hl_lines.is_empty()
+
+    // Independent scroll without sync
+    bloodpad.state.reduce(mut st3, .ScrollToLine { line: 10u64 })
+    assert st3.tabs[0].scroll_line == 10u64
+    assert st3.split_scroll_line == 0u64
+
+    // Enable Sync V -> scrolling left pane syncs right pane!
+    bloodpad.state.reduce(mut st3, .ToggleSplitSyncV)
+    assert st3.split_scroll_line == 10u64
+    bloodpad.state.reduce(mut st3, .ScrollToLine { line: 15u64 })
+    assert st3.split_scroll_line == 15u64
+
+    // Live ui.Scene renders split_pane cleanly
+    let sh = ui.FakeShell {}
+    let sc = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1380.0, 860.0)
+    bloodpad.state.reduce(mut st3, .SetViewportSize { w: 1380.0, h: 860.0 })
+    let _ = sc.step_with(st3, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    assert sc.rect_of(ui.key("root").child("shell").child("editor_body").child("split_pane")).is_some()
+    bloodpad.state.reduce(mut st3, .CloseSplitView)
+    assert !st3.split_open
+}

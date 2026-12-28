@@ -783,6 +783,54 @@ pub fn refresh_active_highlights(mut s: bloodpad.model.EditorState) {
         }
     }
     s.tabs[idx].cursor_scope = move found_scope
+    if s.split_open {
+        refresh_split_highlights(mut s)
+    }
+}
+
+/// Tokenizes visible lines for the right-hand Split View pane so both panes render 60 FPS syntax independently.
+pub fn refresh_split_highlights(mut s: bloodpad.model.EditorState) {
+    if !s.split_open || s.tabs.is_empty() {
+        s.split_hl_lines.clear()
+        return
+    }
+    if s.split_tab >= s.tabs.len() {
+        s.split_tab = s.tabs.len() - 1u64
+    }
+    let idx = s.split_tab
+    let g_idx = if s.tabs[idx].grammar_idx < s.grammars.len() { s.tabs[idx].grammar_idx } else { 0u64 }
+    if s.grammars.is_empty() { return }
+    let total = s.tabs[idx].buf.total_lines
+    let first = if s.split_scroll_line < total { s.split_scroll_line } else { if total > 0u64 { total - 1u64 } else { 0u64 } }
+    s.split_scroll_line = first
+    let want_count = s.viewport_rows + 4u64
+    let end_line = if first + want_count < total { first + want_count } else { total }
+    let is_multiline = grammar_has_multiline(s.grammars[g_idx])
+    let warm_lines: u64 = if is_multiline { 32u64 } else { 0u64 }
+    let warm_start = if first > warm_lines { first - warm_lines } else { 0u64 }
+    let batch_n = if end_line > warm_start { end_line - warm_start } else { 0u64 }
+    let batch = s.tabs[idx].buf.read_lines_batch(warm_start, batch_n)
+    let st = bloodpad.textmate.LineState.initial()
+    let cached: Vec<bloodpad.model.CachedHighlightLine> = Vec.with_capacity(if end_line > first { end_line - first } else { 0u64 })
+    for bi in 0u64..batch.len() {
+        let ln = warm_start + bi
+        let b_start = batch[bi].0
+        let txt = batch[bi].1.clone()
+        if ln < first {
+            let (_, next_st) = bloodpad.textmate.tokenize_line(s.grammars[g_idx], txt, st)
+            st = move next_st
+        } else {
+            let (spans, next_st) = bloodpad.textmate.tokenize_line(s.grammars[g_idx], txt, st)
+            st = move next_st
+            cached.push(bloodpad.model.CachedHighlightLine {
+                line_idx: ln
+                byte_start: b_start
+                text: move txt
+                spans: move spans
+            })
+        }
+    }
+    s.split_hl_lines = move cached
 }
 
 /// Host-side synchronization: prefetches paged file blocks for the visible viewport and runs
@@ -1344,6 +1392,23 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
         .InsertText { text } => {
             if s.active_tab >= s.tabs.len() || text.is_empty() { return }
             let idx = s.active_tab
+            if !s.tabs[idx].extra_carets.is_empty() {
+                let prim = bloodpad.multicursor.CaretSpan {
+                    cursor: s.tabs[idx].cursor
+                    anchor: s.tabs[idx].anchor
+                    preferred_col: s.tabs[idx].preferred_col
+                }
+                let extras = std.mem.take(mut s.tabs[idx].extra_carets)
+                let (np, ne) = bloodpad.multicursor.apply_multi_insert(mut s.tabs[idx].buf, prim, extras.view_of(), text)
+                s.tabs[idx].cursor = np.cursor
+                s.tabs[idx].anchor = np.anchor
+                s.tabs[idx].preferred_col = np.preferred_col
+                s.tabs[idx].extra_carets = move ne
+                ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+                if s.find_open && !s.find_query.is_empty() { recompute_search(mut s) }
+                refresh_active_highlights(mut s)
+                return
+            }
             let cur_before = s.tabs[idx].cursor
             let (lo, hi) = selection_range(s.tabs[idx])
             let has_sel = has_selection(s.tabs[idx])
@@ -1453,6 +1518,23 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
         .Backspace => {
             if s.active_tab >= s.tabs.len() { return }
             let idx = s.active_tab
+            if !s.tabs[idx].extra_carets.is_empty() {
+                let prim = bloodpad.multicursor.CaretSpan {
+                    cursor: s.tabs[idx].cursor
+                    anchor: s.tabs[idx].anchor
+                    preferred_col: s.tabs[idx].preferred_col
+                }
+                let extras = std.mem.take(mut s.tabs[idx].extra_carets)
+                let (np, ne) = bloodpad.multicursor.apply_multi_backspace(mut s.tabs[idx].buf, prim, extras.view_of())
+                s.tabs[idx].cursor = np.cursor
+                s.tabs[idx].anchor = np.anchor
+                s.tabs[idx].preferred_col = np.preferred_col
+                s.tabs[idx].extra_carets = move ne
+                ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+                if s.find_open && !s.find_query.is_empty() { recompute_search(mut s) }
+                refresh_active_highlights(mut s)
+                return
+            }
             let cur_before = s.tabs[idx].cursor
             let (lo, hi) = selection_range(s.tabs[idx])
             if hi > lo {
@@ -1476,6 +1558,23 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
         .DeleteForward => {
             if s.active_tab >= s.tabs.len() { return }
             let idx = s.active_tab
+            if !s.tabs[idx].extra_carets.is_empty() {
+                let prim = bloodpad.multicursor.CaretSpan {
+                    cursor: s.tabs[idx].cursor
+                    anchor: s.tabs[idx].anchor
+                    preferred_col: s.tabs[idx].preferred_col
+                }
+                let extras = std.mem.take(mut s.tabs[idx].extra_carets)
+                let (np, ne) = bloodpad.multicursor.apply_multi_delete_forward(mut s.tabs[idx].buf, prim, extras.view_of())
+                s.tabs[idx].cursor = np.cursor
+                s.tabs[idx].anchor = np.anchor
+                s.tabs[idx].preferred_col = np.preferred_col
+                s.tabs[idx].extra_carets = move ne
+                ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+                if s.find_open && !s.find_query.is_empty() { recompute_search(mut s) }
+                refresh_active_highlights(mut s)
+                return
+            }
             let cur_before = s.tabs[idx].cursor
             let (lo, hi) = selection_range(s.tabs[idx])
             if hi > lo {
@@ -1832,7 +1931,17 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
         // ---- Clipboard ----
         .RequestCopy => {
             if s.active_tab >= s.tabs.len() { return }
-            let txt = selected_text(s.tabs[s.active_tab])
+            let idx = s.active_tab
+            let txt = if !s.tabs[idx].extra_carets.is_empty() {
+                let prim = bloodpad.multicursor.CaretSpan {
+                    cursor: s.tabs[idx].cursor
+                    anchor: s.tabs[idx].anchor
+                    preferred_col: s.tabs[idx].preferred_col
+                }
+                bloodpad.multicursor.collect_multi_copy(s.tabs[idx].buf, prim, s.tabs[idx].extra_carets.view_of())
+            } else {
+                selected_text(s.tabs[idx])
+            }
             if !txt.is_empty() {
                 s.pending_io = .ClipboardCopy { text: txt }
                 s.status_toast = "Copied selection"
@@ -1841,6 +1950,26 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
         .RequestCut => {
             if s.active_tab >= s.tabs.len() { return }
             let idx = s.active_tab
+            if !s.tabs[idx].extra_carets.is_empty() {
+                let prim = bloodpad.multicursor.CaretSpan {
+                    cursor: s.tabs[idx].cursor
+                    anchor: s.tabs[idx].anchor
+                    preferred_col: s.tabs[idx].preferred_col
+                }
+                let txt = bloodpad.multicursor.collect_multi_copy(s.tabs[idx].buf, prim, s.tabs[idx].extra_carets.view_of())
+                if !txt.is_empty() {
+                    let extras = std.mem.take(mut s.tabs[idx].extra_carets)
+                    let (np, ne) = bloodpad.multicursor.apply_multi_insert(mut s.tabs[idx].buf, prim, extras.view_of(), "")
+                    s.tabs[idx].cursor = np.cursor
+                    s.tabs[idx].anchor = np.anchor
+                    s.tabs[idx].preferred_col = np.preferred_col
+                    s.tabs[idx].extra_carets = move ne
+                    s.pending_io = .ClipboardCut { text: txt }
+                    refresh_active_highlights(mut s)
+                    s.status_toast = "Cut multi-selection"
+                }
+                return
+            }
             let txt = selected_text(s.tabs[idx])
             if !txt.is_empty() {
                 let (lo, hi) = selection_range(s.tabs[idx])
@@ -2130,6 +2259,9 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
         .ClickPosition { line, col, extend } => {
             if s.active_tab >= s.tabs.len() { return }
             let idx = s.active_tab
+            s.split_focused = false
+            s.col_select_active = false
+            s.tabs[idx].extra_carets.clear()
             let off = s.tabs[idx].buf.line_col_to_offset(line, col)
             s.tabs[idx].cursor = off
             if !extend { s.tabs[idx].anchor = off }
@@ -2152,6 +2284,7 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
         }
         .EndMouseSelect => {
             s.mouse_selecting = false
+            s.col_select_active = false
         }
         .DoubleClickWord { line, col } => {
             if s.active_tab >= s.tabs.len() { return }
@@ -2209,6 +2342,9 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             let next = if has_folds { bloodpad.folding.visible_to_logical(next_v, total, s.tabs[idx].fold_hidden.view_of()) } else { next_v }
             if next != s.tabs[idx].scroll_line {
                 s.tabs[idx].scroll_line = next
+                if s.split_open && s.split_sync_v {
+                    s.split_scroll_line = next
+                }
                 if s.tabs[idx].tail_mode {
                     s.tabs[idx].tail_pinned = next + s.viewport_rows >= total
                 }
@@ -2267,6 +2403,9 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
                 let next = if has_folds { bloodpad.folding.visible_to_logical(next_v, total, s.tabs[idx].fold_hidden.view_of()) } else { next_v }
                 if next != s.tabs[idx].scroll_line {
                     s.tabs[idx].scroll_line = next
+                    if s.split_open && s.split_sync_v {
+                        s.split_scroll_line = next
+                    }
                     if s.tabs[idx].tail_mode {
                         s.tabs[idx].tail_pinned = next + s.viewport_rows >= total
                     }
@@ -2299,6 +2438,9 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
                     }
                     if next_c == 0u64 || next_c == max_c { s.tabs[idx].scroll_col_px_acc = 0.0 }
                     s.tabs[idx].scroll_col = next_c
+                    if s.split_open && s.split_sync_h {
+                        s.split_scroll_col = next_c
+                    }
                 }
             }
         }
@@ -2317,6 +2459,9 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             }
             if clamped != s.tabs[idx].scroll_line {
                 s.tabs[idx].scroll_line = clamped
+                if s.split_open && s.split_sync_v {
+                    s.split_scroll_line = clamped
+                }
                 if s.tabs[idx].tail_mode {
                     s.tabs[idx].tail_pinned = clamped + s.viewport_rows >= total
                 }
@@ -3269,12 +3414,220 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             refresh_active_highlights(mut s)
             s.status_toast = "Folded level $level (${s.tabs[idx].folded_starts.len()} block(s))"
         }
+        // ---- Tier 2: Split View & Multi-Cursor ----
+        .ToggleSplitView => {
+            if s.split_open {
+                s.split_open = false
+                s.split_focused = false
+                s.split_hl_lines.clear()
+                s.status_toast = "Closed Split View"
+            } else if !s.tabs.is_empty() {
+                s.split_open = true
+                s.split_tab = if s.tabs.len() > 1u64 {
+                    (s.active_tab + 1u64) % s.tabs.len()
+                } else {
+                    s.active_tab
+                }
+                s.split_scroll_line = s.tabs[s.split_tab].scroll_line
+                s.split_scroll_col = s.tabs[s.split_tab].scroll_col
+                s.split_cursor = s.tabs[s.split_tab].cursor
+                s.split_anchor = s.tabs[s.split_tab].anchor
+                s.split_focused = false
+                refresh_split_highlights(mut s)
+                s.status_toast = "Split View opened (${s.tabs[s.split_tab].title})"
+            }
+        }
+        .CloneTabToSplit { idx } => {
+            if idx >= s.tabs.len() { return }
+            s.split_open = true
+            s.split_tab = idx
+            s.split_scroll_line = s.tabs[idx].scroll_line
+            s.split_scroll_col = s.tabs[idx].scroll_col
+            s.split_cursor = s.tabs[idx].cursor
+            s.split_anchor = s.tabs[idx].anchor
+            s.split_focused = false
+            refresh_split_highlights(mut s)
+            s.status_toast = "Cloned ${s.tabs[idx].title} to right split pane"
+        }
+        .MoveTabToSplit { idx } => {
+            if idx >= s.tabs.len() { return }
+            s.split_open = true
+            s.split_tab = idx
+            s.split_scroll_line = s.tabs[idx].scroll_line
+            s.split_scroll_col = s.tabs[idx].scroll_col
+            s.split_cursor = s.tabs[idx].cursor
+            s.split_anchor = s.tabs[idx].anchor
+            if s.active_tab == idx && s.tabs.len() > 1u64 {
+                s.active_tab = if idx > 0u64 { idx - 1u64 } else { 1u64 }
+                s.tabs[s.active_tab].hl_valid = false
+            }
+            refresh_active_highlights(mut s)
+            s.status_toast = "Opened ${s.tabs[idx].title} in right split pane"
+        }
+        .CloseSplitView => {
+            s.split_open = false
+            s.split_focused = false
+            s.split_hl_lines.clear()
+            s.status_toast = "Closed Split View"
+        }
+        .FocusSplitPane { right } => {
+            s.split_focused = right && s.split_open
+        }
+        .ToggleSplitSyncV => {
+            s.split_sync_v = !s.split_sync_v
+            if s.split_sync_v && s.split_open && s.active_tab < s.tabs.len() {
+                s.split_scroll_line = s.tabs[s.active_tab].scroll_line
+                refresh_split_highlights(mut s)
+            }
+            s.status_toast = if s.split_sync_v { "Split View: Synchronized Vertical Scroll ON" } else { "Split View: Synchronized Vertical Scroll OFF" }
+        }
+        .ToggleSplitSyncH => {
+            s.split_sync_h = !s.split_sync_h
+            if s.split_sync_h && s.split_open && s.active_tab < s.tabs.len() {
+                s.split_scroll_col = s.tabs[s.active_tab].scroll_col
+            }
+            s.status_toast = if s.split_sync_h { "Split View: Synchronized Horizontal Scroll ON" } else { "Split View: Synchronized Horizontal Scroll OFF" }
+        }
+        .SplitScrollWheel { dx, dy, row_h, char_w, precise } => {
+            if !s.split_open || s.split_tab >= s.tabs.len() { return }
+            let idx = s.split_tab
+            let step_h = if row_h < 12.0 { 20.0 } else { row_h }
+            let speed_scale = (s.settings.scroll_speed_pct.to_f32()) / 100.0
+            let sdy = dy * speed_scale
+            let sdx = dx * speed_scale
+            let lines_delta: i64 = if precise {
+                let acc = s.split_scroll_px_acc + sdy
+                let whole = (acc / step_h).to_i64()
+                s.split_scroll_px_acc = acc - (whole.to_f32() * step_h)
+                whole
+            } else {
+                s.split_scroll_px_acc = 0.0
+                if sdy > 0.0 { 3 } else if sdy < 0.0 { -3 } else { 0 }
+            }
+            if lines_delta != 0 {
+                let total = s.tabs[idx].buf.total_lines
+                let max_top = if total > 1u64 { total - 1u64 } else { 0u64 }
+                let cur = s.split_scroll_line
+                let next = if lines_delta < 0 {
+                    let back = (0 - lines_delta).to_u64()
+                    if cur > back { cur - back } else { 0u64 }
+                } else {
+                    let fwd = lines_delta.to_u64()
+                    if cur + fwd > max_top { max_top } else { cur + fwd }
+                }
+                if next != cur {
+                    s.split_scroll_line = next
+                    if s.split_sync_v && s.active_tab < s.tabs.len() {
+                        let lt = s.tabs[s.active_tab].buf.total_lines
+                        let lmax = if lt > 1u64 { lt - 1u64 } else { 0u64 }
+                        s.tabs[s.active_tab].scroll_line = if next > lmax { lmax } else { next }
+                        refresh_active_highlights(mut s)
+                    } else {
+                        refresh_split_highlights(mut s)
+                    }
+                }
+            }
+            if !s.word_wrap && sdx != 0.0 {
+                let cols_d: i64 = if sdx > 0.0 { 4 } else { -4 }
+                let cur_c = s.split_scroll_col
+                let next_c = if cols_d < 0 {
+                    let back = (0 - cols_d).to_u64()
+                    if cur_c > back { cur_c - back } else { 0u64 }
+                } else {
+                    cur_c + cols_d.to_u64()
+                }
+                s.split_scroll_col = next_c
+                if s.split_sync_h && s.active_tab < s.tabs.len() {
+                    s.tabs[s.active_tab].scroll_col = next_c
+                }
+            }
+        }
+        .SplitClickPosition { line, col, extend } => {
+            if !s.split_open || s.split_tab >= s.tabs.len() { return }
+            s.split_focused = true
+            let off = s.tabs[s.split_tab].buf.line_col_to_offset(line, col)
+            s.split_cursor = off
+            if !extend { s.split_anchor = off }
+        }
+        .SelectNextOccurrence => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let prim = bloodpad.multicursor.CaretSpan {
+                cursor: s.tabs[idx].cursor
+                anchor: s.tabs[idx].anchor
+                preferred_col: s.tabs[idx].preferred_col
+            }
+            let extras = std.mem.take(mut s.tabs[idx].extra_carets)
+            match bloodpad.multicursor.select_next_occurrence(s.tabs[idx].buf, prim, mut extras) {
+                .Some((np, ne)) => {
+                    s.tabs[idx].cursor = np.cursor
+                    s.tabs[idx].anchor = np.anchor
+                    s.tabs[idx].preferred_col = np.preferred_col
+                    s.tabs[idx].extra_carets = move ne
+                    let total_c = 1u64 + s.tabs[idx].extra_carets.len()
+                    ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+                    refresh_active_highlights(mut s)
+                    s.status_toast = if total_c > 1u64 { "Selected $total_c occurrences" } else { "Selected word under caret" }
+                }
+                .None => {
+                    s.tabs[idx].extra_carets = move extras
+                    s.status_toast = "No additional occurrences found"
+                }
+            }
+        }
+        .AddCaretAt { line, col } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let off = s.tabs[idx].buf.line_col_to_offset(line, col)
+            let prim = bloodpad.multicursor.CaretSpan {
+                cursor: s.tabs[idx].cursor
+                anchor: s.tabs[idx].anchor
+                preferred_col: s.tabs[idx].preferred_col
+            }
+            let added = bloodpad.multicursor.add_caret_at(prim, mut s.tabs[idx].extra_carets, off, col)
+            s.col_select_active = true
+            s.col_select_anchor_line = line
+            s.col_select_anchor_col = col
+            s.mouse_selecting = true
+            let total_c = 1u64 + s.tabs[idx].extra_carets.len()
+            s.status_toast = if added { "$total_c active carets" } else { "Removed caret ($total_c active)" }
+            refresh_active_highlights(mut s)
+        }
+        .UpdateColumnSelect { line, col } => {
+            if s.active_tab >= s.tabs.len() || !s.col_select_active { return }
+            let idx = s.active_tab
+            let (np, ne) = bloodpad.multicursor.build_column_selection(
+                s.tabs[idx].buf,
+                s.col_select_anchor_line,
+                s.col_select_anchor_col,
+                line,
+                col,
+            )
+            s.tabs[idx].cursor = np.cursor
+            s.tabs[idx].anchor = np.anchor
+            s.tabs[idx].preferred_col = np.preferred_col
+            s.tabs[idx].extra_carets = move ne
+            let total_c = 1u64 + s.tabs[idx].extra_carets.len()
+            s.status_toast = "Column selection ($total_c line(s))"
+            refresh_active_highlights(mut s)
+        }
+        .ClearExtraCarets => {
+            if s.active_tab >= s.tabs.len() { return }
+            s.tabs[s.active_tab].extra_carets.clear()
+            s.col_select_active = false
+            s.status_toast = "Cleared extra carets"
+            refresh_active_highlights(mut s)
+        }
         .ToggleShowLineNumbers => {
             s.settings.show_line_numbers = !s.settings.show_line_numbers
             s.settings_dirty = true
         }
         .ToggleHighlightCurrentLine => {
             s.settings.highlight_current_line = !s.settings.highlight_current_line
+            s.settings_dirty = true
+        }
+        .ToggleHighlightOccurrences => {
+            s.settings.highlight_selection_occurrences = !s.settings.highlight_selection_occurrences
             s.settings_dirty = true
         }
         .ToggleMatchBrackets => {
@@ -3716,6 +4069,8 @@ pub fn filter_palette_commands(
     push_pal(mut all, "Selection", "Select All", "${mk}A", false, .SelectAll)
     push_pal(mut all, "Selection", "Select Current Line", "${mk}L", false, .SelectLine)
     push_pal(mut all, "Selection", "Expand Selection to Word", "", false, .ExpandSelectionToWord)
+    push_pal(mut all, "Selection", "Select Next Occurrence (Multi-Cursor)", "${mk}D", false, .SelectNextOccurrence)
+    push_pal(mut all, "Selection", "Clear Extra Carets", "Esc", false, .ClearExtraCarets)
 
     // View & Editor toggles
     push_pal(mut all, "View", "Toggle Word Wrap", "${opt_k}Z", s.word_wrap, .ToggleWordWrap)
@@ -3733,6 +4088,11 @@ pub fn filter_palette_commands(
     push_pal(mut all, "View", "Fold Level 4", "", false, .FoldLevel { level: 4u64 })
     let tail_on = s.active_tab < s.tabs.len() && s.tabs[s.active_tab].tail_mode
     push_pal(mut all, "View", "Toggle Monitoring (Live Tail -f)", "", tail_on, .ToggleTailMode)
+    push_pal(mut all, "View", "Toggle Side-by-Side Split View", "${mk}\\", s.split_open, .ToggleSplitView)
+    push_pal(mut all, "View", "Clone Active Tab to Right Split Pane", "", false, .CloneTabToSplit { idx: s.active_tab })
+    push_pal(mut all, "View", "Split View: Synchronize Vertical Scroll", "", s.split_sync_v, .ToggleSplitSyncV)
+    push_pal(mut all, "View", "Split View: Synchronize Horizontal Scroll", "", s.split_sync_h, .ToggleSplitSyncH)
+    push_pal(mut all, "View", "Toggle Smart Word Highlighting", "", s.settings.highlight_selection_occurrences, .ToggleHighlightOccurrences)
     push_pal(mut all, "View", "Toggle Insert / Overwrite Mode", "", s.overtype, .ToggleOvertype)
     push_pal(mut all, "View", "Cycle Line Endings (LF / CRLF / CR)", "", false, .CycleEol)
     push_pal(mut all, "View", "Zoom In", "${mk}=", false, .ZoomIn)

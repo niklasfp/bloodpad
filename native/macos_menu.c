@@ -421,7 +421,7 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     bp_add_item(edit_menu, "Copy", "", 0UL, 33u);
     bp_add_item(edit_menu, "Paste", "", 0UL, 34u);
     bp_add_sep(edit_menu);
-    bp_add_item(edit_menu, "Duplicate Line", "d", BP_MOD_COMMAND, 35u);
+    bp_add_item(edit_menu, "Duplicate Line", "d", BP_MOD_COMMAND | BP_MOD_SHIFT, 35u);
     bp_add_item(edit_menu, "Delete Line", "k", BP_MOD_COMMAND | BP_MOD_SHIFT, 36u);
     bp_add_item(edit_menu, "Move Line Up", "", 0UL, 37u);
     bp_add_item(edit_menu, "Move Line Down", "", 0UL, 38u);
@@ -462,6 +462,8 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     bp_add_item(sel_menu, "Select All", "", 0UL, 50u);
     bp_add_item(sel_menu, "Select Current Line", "l", BP_MOD_COMMAND, 51u);
     bp_add_item(sel_menu, "Expand Selection to Word", "", 0UL, 52u);
+    bp_add_item(sel_menu, "Select Next Occurrence", "d", BP_MOD_COMMAND, 159u);
+    bp_add_item(sel_menu, "Clear Extra Carets", "", 0UL, 160u);
     bp_add_sep(sel_menu);
     bp_add_item(sel_menu, "Jump to Matching Bracket", "m", BP_MOD_COMMAND | BP_MOD_SHIFT, 53u);
     bp_add_sep(sel_menu);
@@ -521,6 +523,14 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     bp_add_item(view_menu, "Highlight Current Line", "", 0UL, 84u);
     bp_add_item(view_menu, "Show Status Bar", "", 0UL, 85u);
     bp_add_item(view_menu, "Monitoring (Tail -f)", "", 0UL, 158u);
+    bp_add_sep(view_menu);
+    id split_menu = bp_make_menu("Split View");
+    bp_add_item(split_menu, "Toggle Side-by-Side Split View", "\\", BP_MOD_COMMAND, 161u);
+    bp_add_item(split_menu, "Clone Active Tab to Right Pane", "", 0UL, 162u);
+    bp_add_sep(split_menu);
+    bp_add_item(split_menu, "Synchronize Vertical Scroll", "", 0UL, 163u);
+    bp_add_item(split_menu, "Synchronize Horizontal Scroll", "", 0UL, 164u);
+    bp_attach_submenu(view_menu, "Split View", split_menu);
     bp_add_sep(view_menu);
     id fold_menu = bp_make_menu("Code Folding");
     bp_add_item(fold_menu, "Toggle Fold at Line", "[", BP_MOD_COMMAND | BP_MOD_OPTION, 151u);

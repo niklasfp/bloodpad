@@ -237,6 +237,12 @@ priv fn map_macos_menu_cmd(cmd: u32, s: bloodpad.model.EditorState) -> Option<bl
         156u32 => .Some(.FoldLevel { level: 3u64 })
         157u32 => .Some(.FoldLevel { level: 4u64 })
         158u32 => .Some(.ToggleTailMode)
+        159u32 => .Some(.SelectNextOccurrence)
+        160u32 => .Some(.ClearExtraCarets)
+        161u32 => .Some(.ToggleSplitView)
+        162u32 => .Some(.CloneTabToSplit { idx: active_tab })
+        163u32 => .Some(.ToggleSplitSyncV)
+        164u32 => .Some(.ToggleSplitSyncH)
         c if c >= 200u32 && c <= 455u32 => .Some(.SelectGrammar { idx: (c - 200u32).to_u64() })
         c if c >= 500u32 && c <= 511u32 => {
             let ri = (c - 500u32).to_u64()
@@ -290,6 +296,9 @@ priv fn sync_macos_menu_checks(s: bloodpad.model.EditorState) needs { MacMenuSys
     MacMenuSys.set_check(150u32, if s.search_drawer_open { 1u32 } else { 0u32 })
     let tail_chk = s.active_tab < s.tabs.len() && s.tabs[s.active_tab].tail_mode
     MacMenuSys.set_check(158u32, if tail_chk { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(161u32, if s.split_open { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(163u32, if s.split_sync_v { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(164u32, if s.split_sync_h { 1u32 } else { 0u32 })
     MacMenuSys.set_check(80u32, if s.word_wrap { 1u32 } else { 0u32 })
     MacMenuSys.set_check(81u32, if s.show_whitespace { 1u32 } else { 0u32 })
     MacMenuSys.set_check(82u32, if s.show_minimap { 1u32 } else { 0u32 })
@@ -932,6 +941,8 @@ priv fn draw_menu_overlay(
                     draw_menu_item(mut v, p, "ms_all", "Select All", "${mk}A", false, .SelectAll)
                     draw_menu_item(mut v, p, "ms_line", "Select Current Line", "${mk}L", false, .SelectLine)
                     draw_menu_item(mut v, p, "ms_word", "Expand Selection to Word", "", false, .ExpandSelectionToWord)
+                    draw_menu_item(mut v, p, "ms_next_occ", "Select Next Occurrence", "${mk}D", false, .SelectNextOccurrence)
+                    draw_menu_item(mut v, p, "ms_clr_mc", "Clear Extra Carets", "Esc", false, .ClearExtraCarets)
                     draw_menu_divider(mut v, p, "ms_d1")
                     draw_menu_item(mut v, p, "ms_lhome", "Select to Line Start", "${smk}←", false, .MoveLineHome { extend: true })
                     draw_menu_item(mut v, p, "ms_lend", "Select to Line End", "${smk}→", false, .MoveLineEnd { extend: true })
@@ -984,6 +995,11 @@ priv fn draw_menu_overlay(
                     draw_menu_item(mut v, p, "mv_sb", "Show Status Bar", "", s.settings.show_status_bar, .ToggleShowStatusBar)
                     let tail_m_on = s.active_tab < s.tabs.len() && s.tabs[s.active_tab].tail_mode
                     draw_menu_item(mut v, p, "mv_tail", "Monitoring (Tail -f)", "", tail_m_on, .ToggleTailMode)
+                    draw_menu_divider(mut v, p, "mv_dsplit")
+                    draw_menu_item(mut v, p, "mv_split", "Toggle Side-by-Side Split View", "${mk}\\", s.split_open, .ToggleSplitView)
+                    draw_menu_item(mut v, p, "mv_sclone", "Clone Tab to Right Split", "", false, .CloneTabToSplit { idx: s.active_tab })
+                    draw_menu_item(mut v, p, "mv_ssv", "Split: Sync Vertical Scroll", "", s.split_sync_v, .ToggleSplitSyncV)
+                    draw_menu_item(mut v, p, "mv_ssh", "Split: Sync Horizontal Scroll", "", s.split_sync_h, .ToggleSplitSyncH)
                     draw_menu_divider(mut v, p, "mv_dfold")
                     draw_menu_item(mut v, p, "mv_ftog", "Toggle Fold at Line", "${smk}[", false, .ToggleFoldAtCursor)
                     draw_menu_item(mut v, p, "mv_fall", "Fold All", "", false, .FoldAll)
@@ -1236,6 +1252,7 @@ priv fn draw_code_line(
     bracket_col: Option<u64>,
     can_fold: bool,
     fold_hidden_n: u64,
+    extra_carets: [bloodpad.multicursor.CaretSpan],
 ) {
     let row_bg = if is_cur_line && s.settings.highlight_current_line { p.current_line_bg } else { ui.Color.clear() }
     let row_st = v.style(ui.Style {
@@ -1342,9 +1359,17 @@ priv fn draw_code_line(
             v.rect("gsep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.hairline.with_alpha(0.55)) }) })
         }
 
-        // Code Content Stack: overlays (guides / ruler / selection / search match / bracket / caret) + TextMate syntax tokens
+        // Code Content Stack: overlays (guides / ruler / selection / search match / smart word / multi-cursor / bracket / caret) + TextMate syntax tokens
         v.stack("c", ui.Box { w: .Fill, h: .Fill, align: .Start, style: code_pad_st }) { mut v =>
-            if has_guides || has_ruler || line_matches.len() > 0u64 || seg_has_sel || bracket_col.is_some() || caret_in_seg {
+            let has_extra_on_line = for ei in 0u64..extra_carets.len() {
+                let ec = extra_carets[ei]
+                if ec.lo() <= line_byte_end && ec.hi() >= line_byte_start {
+                    break true
+                }
+            } else {
+                false
+            }
+            if has_guides || has_ruler || line_matches.len() > 0u64 || seg_has_sel || has_extra_on_line || bracket_col.is_some() || caret_in_seg {
                 v.stack("bg_ov", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                     if has_guides {
                         let tab_w = s.settings.tab_size
@@ -1378,19 +1403,23 @@ priv fn draw_code_line(
                         let mw = ((hi_c - lo_c).to_f32()) * char_w
                         let m_bg = if m.pen < 5u64 {
                             bloodpad.theme.pen_color(m.pen, p.is_light)
+                        } else if m.pen == 98u64 {
+                            p.accent.with_alpha(if p.is_light { 0.14 } else { 0.16 })
                         } else if m.active {
                             p.match_active_bg
                         } else {
                             p.match_bg
                         }
+                        let m_has_border = (m.active && m.pen == 99u64) || m.pen == 98u64
+                        let m_border_col = if m.pen == 98u64 { p.accent.with_alpha(0.42) } else { p.accent }
                         v.row("mw_$mi", ui.Box { w: .Fixed { pt: 4800.0 }, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: mx, top: 2.0, right: 0.0, bottom: 2.0 } }) }) { mut v =>
                             v.rect("mr_$mi", ui.Box {
                                 w: .Fixed { pt: if mw < 6.0 { 6.0 } else { mw } }
                                 h: .Fill
                                 style: v.style(ui.Style {
                                     bg: .Some(m_bg)
-                                    border_w: if m.active && m.pen >= 5u64 { 1.0 } else { 0.0 }
-                                    border: .Some(if m.active && m.pen >= 5u64 { p.accent } else { ui.Color.clear() })
+                                    border_w: if m_has_border { 1.0 } else { 0.0 }
+                                    border: .Some(if m_has_border { m_border_col } else { ui.Color.clear() })
                                     radius: 3.0
                                 })
                             })
@@ -1405,6 +1434,45 @@ priv fn draw_code_line(
                                 h: .Fill
                                 style: v.style(ui.Style { bg: .Some(p.selection_bg), radius: 2.0 })
                             })
+                        }
+                    }
+                    // Multi-cursor extra selections and carets intersecting this line
+                    for ei in 0u64..extra_carets.len() {
+                        let ec = extra_carets[ei]
+                        let e_lo = ec.lo()
+                        let e_hi = ec.hi()
+                        if e_lo > line_byte_end || e_hi < line_byte_start { continue }
+                        if e_hi > e_lo {
+                            let es = if e_lo > line_byte_start { e_lo - line_byte_start } else { 0u64 }
+                            let ee = if e_hi < line_byte_end { e_hi - line_byte_start } else { line_len }
+                            if ee > eff_lo && es < eff_hi {
+                                let vs = if es > eff_lo { es - eff_lo } else { 0u64 }
+                                let ve = (if ee < eff_hi { ee } else { eff_hi }) - eff_lo
+                                if ve > vs {
+                                    let ex = (vs.to_f32()) * char_w
+                                    let ew = ((ve - vs).to_f32()) * char_w
+                                    v.row("esel_w_$ei", ui.Box { w: .Fixed { pt: 4800.0 }, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: ex, top: 1.0, right: 0.0, bottom: 1.0 } }) }) { mut v =>
+                                        v.rect("esel_r_$ei", ui.Box {
+                                            w: .Fixed { pt: if ew < 6.0 { 6.0 } else { ew } }
+                                            h: .Fill
+                                            style: v.style(ui.Style { bg: .Some(p.selection_bg), radius: 2.0 })
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                        if ec.cursor >= line_byte_start && ec.cursor <= line_byte_end {
+                            let ecol = ec.cursor - line_byte_start
+                            if ecol >= eff_lo && (ecol < eff_hi || (ecol == eff_hi && eff_hi == line_len)) {
+                                let ecx = ((ecol - eff_lo).to_f32()) * char_w
+                                v.row("ecar_w_$ei", ui.Box { w: .Fixed { pt: 4800.0 }, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: ecx, top: 2.0, right: 0.0, bottom: 2.0 } }) }) { mut v =>
+                                    v.rect("ecar_$ei", ui.Box {
+                                        w: .Fixed { pt: 2.0 }
+                                        h: .Fill
+                                        style: v.style(ui.Style { bg: .Some(p.caret_color) })
+                                    })
+                                }
+                            }
                         }
                     }
                     match bracket_col {
@@ -1879,6 +1947,20 @@ priv fn draw_editor_pane(
     let vis_cols = if s.viewport_cols < 24u64 { 24u64 } else { s.viewport_cols }
     let modal_open = !(s.modal is .None)
 
+    // Smart Word Highlighting (Selection Occurrences): softly highlight all visible occurrences
+    // of a single-line selected word/token (2..=64 bytes, distinct from Find and Five-Pen marks).
+    let smart_word = if s.settings.highlight_selection_occurrences && sel_hi > sel_lo && (sel_hi - sel_lo) >= 2u64 && (sel_hi - sel_lo) <= 64u64 {
+        let sel_s = bloodpad.state.selected_text(tab)
+        let tr = sel_s.trim()
+        if !tr.is_empty() && tr.len() == sel_s.len() && !sel_s.contains("\n") && !sel_s.contains("\r") {
+            sel_s
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+
     // Measure longest visible line for proportional horizontal scrollbar.
     let max_vis_cols: u64 = 0u64
     for ri in 0u64..tab.hl_lines.len() {
@@ -1960,6 +2042,30 @@ priv fn draw_editor_pane(
                         }
                     }
 
+                    // Smart Word Highlighting: soft viewport occurrence marks (pen == 98)
+                    if !smart_word.is_empty() && smart_word.len() <= hl.text.len() {
+                        let sw_at: u64 = 0u64
+                        while sw_at < hl.text.len() && row_matches.len() < 32u64 {
+                            let found_sw: Option<u64> = try {
+                                .Some(hl.text.find_from(smart_word, sw_at)?)
+                            } catch {
+                                NotFound => .None
+                            }
+                            let .Some(sw_pos) = found_sw else { break }
+                            let abs_s = lb_start + sw_pos
+                            let abs_e = abs_s + smart_word.len()
+                            if !(abs_s == sel_lo && abs_e == sel_hi) {
+                                row_matches.push(LineMatchSpan {
+                                    col: sw_pos
+                                    len: smart_word.len()
+                                    active: false
+                                    pen: 98u64
+                                })
+                            }
+                            sw_at = sw_pos + smart_word.len()
+                        }
+                    }
+
                     let br_col: Option<u64> = if has_br && ln == br_l1 {
                         .Some(br_c1)
                     } else if has_br && ln == br_l2 {
@@ -1999,6 +2105,7 @@ priv fn draw_editor_pane(
                                 br_col,
                                 can_fold,
                                 fold_hidden_n,
+                                tab.extra_carets.view_of(),
                             )
                             visual_slot += 1u64
                         }
@@ -2025,6 +2132,7 @@ priv fn draw_editor_pane(
                             br_col,
                             can_fold,
                             fold_hidden_n,
+                            tab.extra_carets.view_of(),
                         )
                         visual_slot += 1u64
                     }
@@ -2062,7 +2170,9 @@ priv fn draw_editor_pane(
                             let rel_col = if code_x > 0.0 { ((code_x + char_w * 0.4) / char_w).to_u64() } else { 0u64 }
                             let target_col = col_base + rel_col
                             let is_folded_pill_click = bloodpad.folding.is_folded_start(tab.folded_starts.view_of(), target_line) && target_col > tab.buf.line_text(target_line).len()
-                            if is_folded_pill_click {
+                            if ev.mods.opt {
+                                .Send(.AddCaretAt { line: target_line, col: target_col })
+                            } else if is_folded_pill_click {
                                 .Send(.ToggleFoldAtLine { line: target_line })
                             } else if clicks >= 3u32 {
                                 .Send(.TripleClickLine { line: target_line })
@@ -2093,7 +2203,11 @@ priv fn draw_editor_pane(
                         let code_left = if s.settings.show_line_numbers { gutter_w + 11.0 } else { 10.0 }
                         let code_x = ev.x - code_left
                         let rel_col = if code_x > 0.0 { ((code_x + char_w * 0.4) / char_w).to_u64() } else { 0u64 }
-                        .Send(.DragSelectPosition { line: target_line, col: col_base + rel_col })
+                        if s.col_select_active {
+                            .Send(.UpdateColumnSelect { line: target_line, col: col_base + rel_col })
+                        } else {
+                            .Send(.DragSelectPosition { line: target_line, col: col_base + rel_col })
+                        }
                     }
                     .Up { .. } | .Cancel => {
                         if s.mouse_selecting { .Send(.EndMouseSelect) } else { .Pass }
@@ -2222,7 +2336,8 @@ priv fn draw_editor_pane(
                                         else if ch == 'c' { .Send(.RequestCopy) }
                                         else if ch == 'x' { .Send(.RequestCut) }
                                         else if ch == 'v' { .Send(.RequestPaste) }
-                                        else if ch == 'd' { .Send(.DuplicateLine) }
+                                        else if ch == 'd' { if sh { .Send(.DuplicateLine) } else { .Send(.SelectNextOccurrence) } }
+                                        else if ch == '\\' { .Send(.ToggleSplitView) }
                                         else if ch == '/' { .Send(.ToggleLineComment) }
                                         else if ch == 'k' && sh { .Send(.DeleteLine) }
                                         else if ch == 'k' { .Send(.OpenCommandPalette) }
@@ -2267,6 +2382,99 @@ priv fn draw_editor_pane(
         }
 
         draw_minimap_and_scrollbar(mut v, p, s, tab)
+
+        // Optional Right-Hand Side-by-Side Split View Pane
+        if s.split_open && s.split_tab < s.tabs.len() {
+            let stab = s.tabs[s.split_tab]
+            let (s_cur_line, s_cur_col) = stab.buf.offset_to_line_col(s.split_cursor)
+            let s_sel_lo = if s.split_anchor <= s.split_cursor { s.split_anchor } else { s.split_cursor }
+            let s_sel_hi = if s.split_anchor >= s.split_cursor { s.split_anchor } else { s.split_cursor }
+            let s_gutter_w = if s.settings.show_line_numbers { gutter_width_pt(stab.buf.total_lines, s.font_pt) } else { 0.0 }
+            let s_digits: u64 = if stab.buf.total_lines >= 100_000u64 { 6u64 } else if stab.buf.total_lines >= 10_000u64 { 5u64 } else if stab.buf.total_lines >= 1_000u64 { 4u64 } else { 3u64 }
+            let s_scroll_col = if s.word_wrap { 0u64 } else { s.split_scroll_col }
+            let split_hdr_st = v.style(ui.Style {
+                bg: .Some(if s.split_focused { p.tab_active_bg } else { p.toolbar_bg })
+                pad: ui.Insets.xy(10.0, 0.0)
+            })
+            let no_matches: Vec<LineMatchSpan> = []
+            let no_extra: Vec<bloodpad.multicursor.CaretSpan> = []
+
+            v.rect("split_vsep", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.border_strong) }) })
+            v.col("split_pane", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                v.row("split_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, justify: .SpaceBetween, align: .Center, style: split_hdr_st }) { mut v =>
+                    v.on_click(.FocusSplitPane { right: true })
+                    v.row("split_hdr_l", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        v.rect("split_dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(if s.split_focused { p.accent } else { p.muted.with_alpha(0.5) }), corners: .Capsule }) })
+                        let is_cloned = s.split_tab == s.active_tab
+                        let s_lbl = if is_cloned { "${stab.title} (Cloned)" } else { stab.title.clone() }
+                        v.text("split_title", ui.tokens.fit(s_lbl, 32, .Middle), v.style(ui.Style { font: font_semibold(11.5), color: .Some(p.ink) }))
+                    }
+                    v.row("split_hdr_r", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                        if s.tabs.len() > 1u64 {
+                            let next_st = (s.split_tab + 1u64) % s.tabs.len()
+                            draw_text_pill(mut v, p, "sp_next_tab", "Switch Tab", false, .CloneTabToSplit { idx: next_st })
+                        }
+                        draw_text_pill(mut v, p, "sp_sync_v", "Sync V", s.split_sync_v, .ToggleSplitSyncV)
+                        draw_text_pill(mut v, p, "sp_sync_h", "Sync H", s.split_sync_h, .ToggleSplitSyncH)
+                        draw_tb_btn(mut v, p, "sp_close", "xmark", "", false, .CloseSplitView)
+                    }
+                }
+                v.rect("split_hrule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+                v.col("split_surface", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: surface_st }) { mut v =>
+                    let s_vis_rows = if s.viewport_rows > 2u64 { s.viewport_rows - 1u64 } else { s.viewport_rows }
+                    let s_lim = if s.split_hl_lines.len() < s_vis_rows { s.split_hl_lines.len() } else { s_vis_rows }
+                    for sri in 0u64..s_lim {
+                        let shl = s.split_hl_lines[sri]
+                        let sln = shl.line_idx
+                        draw_code_line(
+                            mut v,
+                            p,
+                            s,
+                            sri,
+                            shl,
+                            s_scroll_col,
+                            shl.text.len(),
+                            false,
+                            s_gutter_w,
+                            s_digits,
+                            row_h,
+                            sln == s_cur_line,
+                            s_cur_col,
+                            bloodpad.state.is_bookmarked(stab, sln),
+                            s_sel_lo,
+                            s_sel_hi,
+                            shl.byte_start,
+                            no_matches.view_of(),
+                            .None,
+                            false,
+                            0u64,
+                            no_extra.view_of(),
+                        )
+                    }
+                }
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Wheel { dx, dy, precise, .. } => {
+                            if dy != 0.0 || dx != 0.0 {
+                                .Send(.SplitScrollWheel { dx, dy, row_h, char_w, precise })
+                            } else {
+                                .Pass
+                            }
+                        }
+                        .Down { button, .. } => {
+                            if !(button is .Left) { return .Pass }
+                            let r_click = if ev.y > 0.0 { (ev.y / row_h).to_u64() } else { 0u64 }
+                            let target_ln = s.split_scroll_line + r_click
+                            let code_left = if s.settings.show_line_numbers { s_gutter_w + 11.0 } else { 10.0 }
+                            let code_x = ev.x - code_left
+                            let rel_c = if code_x > 0.0 { ((code_x + char_w * 0.4) / char_w).to_u64() } else { 0u64 }
+                            .Send(.SplitClickPosition { line: target_ln, col: s_scroll_col + rel_c, extend: ev.mods.shift })
+                        }
+                        _ => .Pass
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2573,7 +2781,10 @@ priv fn draw_status_bar(
                 v.text("sb_len", "length : $len_s   lines : $lines_s", txt_st)
                 v.rect("sb_d1", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 12.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
             }
-            let pos_s = if sel_bytes > 0u64 {
+            let caret_n = 1u64 + tab.extra_carets.len()
+            let pos_s = if caret_n > 1u64 {
+                "Ln ${cur_ln + 1u64}, Col ${cur_col + 1u64} · ${caret_n} carets"
+            } else if sel_bytes > 0u64 {
                 "Ln ${cur_ln + 1u64}, Col ${cur_col + 1u64}  Sel $sel_bytes"
             } else {
                 "Ln ${cur_ln + 1u64}, Col ${cur_col + 1u64}"
@@ -2897,6 +3108,7 @@ priv fn draw_settings_modal(
                             draw_setting_toggle_row(mut v, p, "sa_mm", "Show Minimap Overview Rail", "Displays scaled code structure and viewport position on the right.", s.show_minimap, .ToggleMinimap)
                             draw_setting_toggle_row(mut v, p, "sa_ln", "Show Line Numbers & Bookmark Gutter", "Auto-scales gutter width from 3 to 8 digits for multi-million-line files.", s.settings.show_line_numbers, .ToggleShowLineNumbers)
                             draw_setting_toggle_row(mut v, p, "sa_hl", "Highlight Active Line", "Subtle background highlight across the line holding the caret.", s.settings.highlight_current_line, .ToggleHighlightCurrentLine)
+                            draw_setting_toggle_row(mut v, p, "sa_occ", "Highlight Selection Occurrences (Smart Word)", "Softly highlights all visible viewport occurrences of the currently selected word.", s.settings.highlight_selection_occurrences, .ToggleHighlightOccurrences)
                             draw_setting_toggle_row(mut v, p, "sa_br", "Highlight Matching Brackets", "Highlights matching (), [], and {} pairs around the cursor.", s.settings.match_brackets, .ToggleMatchBrackets)
                             draw_setting_toggle_row(mut v, p, "sa_ig", "Show Indent Guides", "Draws subtle vertical alignment lines at each indentation stop.", s.settings.indent_guides, .ToggleIndentGuides)
                             v.row("sa_rul", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: opt_box_st }) { mut v =>
@@ -3803,6 +4015,7 @@ pub fn draw(s: bloodpad.model.EditorState, mut v: ui.View<bloodpad.model.Msg>) {
     }
     v.key(.Char { ch: 'g' }, cmd_m, .OpenGoToLine)
     v.key(.Char { ch: 'k' }, cmd_m, .OpenCommandPalette)
+    v.key(.Char { ch: '\\' }, cmd_m, .ToggleSplitView)
     if std.os.macos() {
         v.key(.Char { ch: 'i' }, cmd_opt, .ToggleDevTools)
         v.key(.Char { ch: '[' }, cmd_opt, .ToggleFoldAtCursor)
@@ -3821,12 +4034,15 @@ pub fn draw(s: bloodpad.model.EditorState, mut v: ui.View<bloodpad.model.Msg>) {
     v.key(.Char { ch: 'z' }, cmd_sh, .Redo)
     v.key(.Char { ch: '=' }, cmd_m, .ZoomIn)
     v.key(.Char { ch: '-' }, cmd_m, .ZoomOut)
+    let has_extra_carets = s.active_tab < s.tabs.len() && !s.tabs[s.active_tab].extra_carets.is_empty()
     let esc_msg: bloodpad.model.Msg = if !(s.ctx_menu is .None) {
         .CloseContextMenu
     } else if !(s.open_menu is .None) {
         .CloseMenu
     } else if !(s.modal is .None) {
         .CancelModal
+    } else if has_extra_carets {
+        .ClearExtraCarets
     } else if s.find_open {
         .CloseFind
     } else if s.search_drawer_open {
@@ -3942,6 +4158,9 @@ priv fn draw_context_menu_overlay(
                     draw_menu_divider(mut v, p, "ct_d1")
                     draw_menu_item(mut v, p, "ct_new", "New Tab", "${mk}N", false, .NewTab)
                     draw_menu_item(mut v, p, "ct_reopen", "Reopen Closed Tab", "${smk}T", false, .ReopenClosedTab)
+                    draw_menu_divider(mut v, p, "ct_dsplit")
+                    draw_menu_item(mut v, p, "ct_sclone", "Clone to Right Split View", "", false, .CloneTabToSplit { idx: tab_idx })
+                    draw_menu_item(mut v, p, "ct_smove", "Open in Right Split View", "", false, .MoveTabToSplit { idx: tab_idx })
                     draw_menu_divider(mut v, p, "ct_d2")
                     draw_menu_item(mut v, p, "ct_copy", "Copy Path", "", false, .RequestCopyTabPath { idx: tab_idx })
                     draw_menu_item(mut v, p, "ct_rev", os_reveal_label(), "", false, .RequestRevealTab { idx: tab_idx })
@@ -5425,7 +5644,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
 // =============================================================================
 
 pub fn list_scenes() -> str {
-    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\ncode-folding\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\nsettings-modal\nsettings-typography\nfile-menu\nnarrow-1024\n"
+    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\ncode-folding\nsplit-view\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\nsettings-modal\nsettings-typography\nfile-menu\nnarrow-1024\n"
 }
 
 /// Captures one settled Retina 2x offscreen GPU screenshot (with `.Tick` animation settle).
@@ -5504,6 +5723,13 @@ pub fn render_single_scene(
         bloodpad.state.reduce(mut state, .ToggleFoldAtLine { line: 5u64 })
         bloodpad.state.reduce(mut state, .ToggleFoldAtLine { line: 10u64 })
         bloodpad.state.reduce(mut state, .ClickPosition { line: 19u64, col: 10u64, extend: false })
+    } else if scene_name == "split-view" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        bloodpad.state.reduce(mut state, .ToggleSplitView)
+        bloodpad.state.reduce(mut state, .ToggleSplitSyncV)
+        bloodpad.state.reduce(mut state, .ClickPosition { line: 11u64, col: 9u64, extend: false })
+        bloodpad.state.reduce(mut state, .SelectNextOccurrence)
+        bloodpad.state.reduce(mut state, .SelectNextOccurrence)
     } else if scene_name == "blood-crimson" {
         bloodpad.state.reduce(mut state, .SetTheme { id: .BloodCrimson })
         bloodpad.state.reduce(mut state, .ClickPosition { line: 24u64, col: 10u64, extend: false })
