@@ -1,0 +1,418 @@
+namespace bloodpad.devtools
+
+/// Maximum number of recent frames retained for the live DevTools frame-time sparkline.
+pub const SPARK_CAP: u64 = 60u64
+
+priv fn fmt_fixed1(val_x10: u64) -> str {
+    let whole = val_x10 / 10u64
+    let frac = val_x10 % 10u64
+    "${whole}.${frac}"
+}
+
+priv fn fmt_fixed2(num: u64, div: u64) -> str {
+    if div == 0u64 { return "0.00" }
+    let scaled = (num * 100u64) / div
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    if frac < 10u64 { "${whole}.0${frac}" } else { "${whole}.${frac}" }
+}
+
+priv fn fmt_bytes(bytes: u64) -> str {
+    if bytes >= 1_048_576u64 {
+        "${fmt_fixed2(bytes, 1_048_576u64)} MiB"
+    } else if bytes >= 1024u64 {
+        "${fmt_fixed2(bytes, 1024u64)} KiB"
+    } else {
+        "${bytes} B"
+    }
+}
+
+priv fn fmt_us_ms(us: u64) -> str {
+    if us >= 1000u64 {
+        "${fmt_fixed2(us, 1000u64)} ms"
+    } else {
+        "${us} µs"
+    }
+}
+
+/// Resets accumulated DevTools frame statistics and sparkline history (preserving TTFR & OS specs).
+pub fn reset_metrics(mut d: bloodpad.model.DevMetrics) {
+    d.fps_x10 = 0u64
+    d.total_frames = 0u64
+    d.last_frame_us = 0u64
+    d.last_cpu_us = 0u64
+    d.last_gpu_us = 0u64
+    d.avg_frame_us = 0u64
+    d.min_frame_us = 0u64
+    d.max_frame_us = 0u64
+    d.history_total_us.clear()
+    d.history_cpu_us.clear()
+    d.history_gpu_us.clear()
+}
+
+/// Records one non-idle presented frame from the main editor window into rolling DevTools metrics.
+pub fn record_frame(
+    mut d: bloodpad.model.DevMetrics,
+    cpu_us: u64,
+    gpu_us: u64,
+    total_us: u64,
+    kind_label: str,
+    tris: u64,
+    icons: u64,
+    strokes: u64,
+) {
+    d.is_idle = false
+    d.total_frames += 1u64
+    d.last_cpu_us = cpu_us
+    d.last_gpu_us = gpu_us
+    d.last_frame_us = total_us
+    d.last_kind = kind_label.clone()
+    d.last_tris = tris
+    d.last_icons = icons
+    d.last_strokes = strokes
+    if d.min_frame_us == 0u64 || (total_us > 0u64 && total_us < d.min_frame_us) {
+        d.min_frame_us = total_us
+    }
+    if total_us > d.max_frame_us {
+        d.max_frame_us = total_us
+    }
+
+    if d.history_total_us.len() >= SPARK_CAP {
+        let next_t: Vec<u64> = Vec.with_capacity<u64>(SPARK_CAP)
+        let next_c: Vec<u64> = Vec.with_capacity<u64>(SPARK_CAP)
+        let next_g: Vec<u64> = Vec.with_capacity<u64>(SPARK_CAP)
+        for i in 1u64..d.history_total_us.len() {
+            next_t.push(d.history_total_us[i])
+            next_c.push(d.history_cpu_us[i])
+            next_g.push(d.history_gpu_us[i])
+        }
+        d.history_total_us = move next_t
+        d.history_cpu_us = move next_c
+        d.history_gpu_us = move next_g
+    }
+    d.history_total_us.push(total_us)
+    d.history_cpu_us.push(cpu_us)
+    d.history_gpu_us.push(gpu_us)
+
+    let sum: u64 = 0u64
+    for i in 0u64..d.history_total_us.len() {
+        sum += d.history_total_us[i]
+    }
+    if d.history_total_us.len() > 0u64 {
+        d.avg_frame_us = sum / d.history_total_us.len()
+    }
+}
+
+/// Samples OS memory footprint, RSS, executable size, and process CPU % via `SysTelemetry`.
+pub fn sample_os_telemetry(
+    mut d: bloodpad.model.DevMetrics,
+    now_ns: u64,
+    prev_wall_ns: u64,
+    prev_cpu_us: u64,
+) -> (u64, u64) needs { bloodpad.perf_report.SysTelemetry } {
+    d.footprint_bytes = bloodpad.perf_report.SysTelemetry.footprint_bytes()
+    d.rss_bytes = bloodpad.perf_report.SysTelemetry.rss_bytes()
+    if d.exe_bytes == 0u64 {
+        d.exe_bytes = bloodpad.perf_report.SysTelemetry.exe_size_bytes()
+    }
+    if d.cpu_cores == 0u32 {
+        d.cpu_cores = bloodpad.perf_report.SysTelemetry.cpu_cores()
+    }
+    if d.ram_mb == 0u64 {
+        d.ram_mb = bloodpad.perf_report.SysTelemetry.ram_mb()
+    }
+    let u_us = bloodpad.perf_report.SysTelemetry.cpu_user_us()
+    let s_us = bloodpad.perf_report.SysTelemetry.cpu_sys_us()
+    let total_cpu_us = u_us + s_us
+    d.cpu_user_ms = u_us / 1000u64
+    d.cpu_sys_ms = s_us / 1000u64
+    if prev_wall_ns > 0u64 && now_ns > prev_wall_ns && total_cpu_us >= prev_cpu_us {
+        let wall_us = (now_ns - prev_wall_ns) / 1000u64
+        if wall_us > 1000u64 {
+            let dcpu = total_cpu_us - prev_cpu_us
+            d.cpu_pct_x10 = (dcpu * 1000u64) / wall_us
+        }
+    }
+    (now_ns, total_cpu_us)
+}
+
+priv fn dt_font_sans(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_REGULAR) }
+priv fn dt_font_semi(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MEDIUM) }
+priv fn dt_font_mono(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MONO) }
+priv fn dt_font_mono_semi(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MONO) }
+
+priv fn draw_kv_row(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    key: str,
+    label: str,
+    val: str,
+    val_col: ui.Color,
+) {
+    let k_st = v.style(ui.Style { font: dt_font_sans(11.5), color: .Some(p.muted), text_trim: .Cap })
+    let v_st = v.style(ui.Style { font: dt_font_mono(11.5), color: .Some(val_col), text_trim: .Cap })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 8.0 }) { mut v =>
+        v.text("${key}_l", label, k_st)
+        v.text("${key}_v", val, v_st)
+    }
+}
+
+priv fn draw_sparkline(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    d: bloodpad.model.DevMetrics,
+    w: f32,
+) {
+    let cw = if w > 120.0 { w } else { 320.0 }
+    let ch: f32 = 66.0
+    let box_st = v.style(ui.Style {
+        bg: .Some(p.input_bg)
+        border_w: 1.0
+        border: .Some(p.hairline)
+        radius: 6.0
+        clip_children: true
+    })
+    let hist_t = d.history_total_us.clone()
+    let hist_c = d.history_cpu_us.clone()
+    let hist_g = d.history_gpu_us.clone()
+    let max_us: u64 = 18_000u64
+    for i in 0u64..hist_t.len() {
+        let cap = (hist_t[i] * 115u64) / 100u64
+        if cap > max_us { max_us = cap }
+    }
+    let scale_f = max_us.to_f32()
+    let grid_col = p.hairline
+    let line_60_col = ui.Color.srgb(245, 158, 11, 0.45)
+    let line_120_col = ui.Color.srgb(52, 211, 153, 0.42)
+    let cpu_col = ui.Color.srgb(56, 189, 248, 0.90)
+    let gpu_col = ui.Color.srgb(225, 29, 72, 0.92)
+    let oth_col = ui.Color.srgb(129, 140, 248, 0.55)
+
+    v.row("dt_spark_wrap", ui.Box { w: .Fill, h: .Fixed { pt: ch }, style: box_st }) { mut v =>
+        v.canvas("dt_spark", ui.Size { w: cw, h: ch }) { mut c, _t =>
+            let pad_t: f32 = 6.0
+            let pad_b: f32 = 4.0
+            let plot_h = ch - pad_t - pad_b
+            // 16.67 ms (60 Hz) and 8.33 ms (120 Hz) budget reference lines
+            let y60 = ch - pad_b - (16667.0 / scale_f) * plot_h
+            if y60 >= pad_t && y60 <= ch - pad_b {
+                c.line(ui.canvas.Pt.new(0.0, y60), ui.canvas.Pt.new(cw, y60), ui.canvas.StrokeStyle { width: 1.0, ink: line_60_col })
+            }
+            let y120 = ch - pad_b - (8333.0 / scale_f) * plot_h
+            if y120 >= pad_t && y120 <= ch - pad_b {
+                c.line(ui.canvas.Pt.new(0.0, y120), ui.canvas.Pt.new(cw, y120), ui.canvas.StrokeStyle { width: 1.0, ink: line_120_col })
+            }
+            // Baseline
+            c.line(ui.canvas.Pt.new(0.0, ch - pad_b), ui.canvas.Pt.new(cw, ch - pad_b), ui.canvas.StrokeStyle { width: 1.0, ink: grid_col })
+
+            let n = hist_t.len()
+            if n > 0u64 {
+                let slot_w = (cw - 8.0) / SPARK_CAP.to_f32()
+                let bar_w = if slot_w > 2.2 { slot_w - 1.2 } else { 1.4 }
+                let start_slot = SPARK_CAP - n
+                for i in 0u64..n {
+                    let x = 4.0 + (start_slot + i).to_f32() * slot_w + bar_w * 0.5
+                    let tot_h = (hist_t[i].to_f32() / scale_f) * plot_h
+                    let cpu_h = (hist_c[i].to_f32() / scale_f) * plot_h
+                    let gpu_h = (hist_g[i].to_f32() / scale_f) * plot_h
+                    let tot_cl = if tot_h > plot_h { plot_h } else if tot_h < 1.5 { 1.5 } else { tot_h }
+                    let cpu_cl = if cpu_h > tot_cl { tot_cl } else { cpu_h }
+                    let gpu_cl = if cpu_cl + gpu_h > tot_cl { tot_cl - cpu_cl } else { gpu_h }
+                    let y_base = ch - pad_b
+                    if tot_cl > cpu_cl + gpu_cl + 0.5 {
+                        c.line(
+                            ui.canvas.Pt.new(x, y_base - tot_cl),
+                            ui.canvas.Pt.new(x, y_base - cpu_cl - gpu_cl),
+                            ui.canvas.StrokeStyle { width: bar_w, ink: oth_col },
+                        )
+                    }
+                    if gpu_cl > 0.5 {
+                        c.line(
+                            ui.canvas.Pt.new(x, y_base - cpu_cl - gpu_cl),
+                            ui.canvas.Pt.new(x, y_base - cpu_cl),
+                            ui.canvas.StrokeStyle { width: bar_w, ink: gpu_col },
+                        )
+                    }
+                    if cpu_cl > 0.5 {
+                        c.line(
+                            ui.canvas.Pt.new(x, y_base - cpu_cl),
+                            ui.canvas.Pt.new(x, y_base),
+                            ui.canvas.StrokeStyle { width: bar_w, ink: cpu_col },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Renders the dedicated Developer Tools & Performance Inspector side window.
+pub fn draw_devtools_window(s: bloodpad.model.EditorState, mut v: ui.View<bloodpad.model.Msg>) {
+    let p = bloodpad.theme.resolve_palette(s.theme)
+    let d = s.dev
+    let is_mac = std.os.macos()
+    let left_inset: f32 = if is_mac { 80.0 } else { 12.0 }
+    let hdr_h: f32 = if is_mac { 40.0 } else { 36.0 }
+
+    let root_st = v.style(ui.Style {
+        bg: .Some(p.window_bg)
+        clip_children: true
+    })
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.titlebar_bg)
+        pad: ui.Insets { left: left_inset, top: 0.0, right: 12.0, bottom: 0.0 }
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.panel_bg)
+        border_w: 1.0
+        border: .Some(p.hairline)
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 10.0)
+    })
+    let hdr_lbl_st = v.style(ui.Style { font: dt_font_semi(10.5), color: .Some(p.accent), text_trim: .Cap })
+    let sub_st = v.style(ui.Style { font: dt_font_sans(10.5), color: .Some(p.muted), text_trim: .Cap })
+
+    let fps_col = if d.is_idle && !p.is_gpu_fancy {
+        p.muted
+    } else if d.fps_x10 >= 550u64 {
+        ui.Color.srgb(52, 211, 153, 1.0)
+    } else if d.fps_x10 >= 280u64 {
+        ui.Color.srgb(251, 191, 36, 1.0)
+    } else {
+        ui.Color.srgb(251, 113, 133, 1.0)
+    }
+    let fps_badge_txt = if d.is_idle && !p.is_gpu_fancy {
+        "IDLE · 0 Hz"
+    } else {
+        "${fmt_fixed1(d.fps_x10)} FPS"
+    }
+    let fps_pill_st = v.style(ui.Style {
+        bg: .Some(fps_col.with_alpha(0.16))
+        border_w: 1.0
+        border: .Some(fps_col.with_alpha(0.45))
+        corners: .Capsule
+        pad: ui.Insets.xy(8.0, 2.0)
+    })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(p.tab_inactive_bg)
+        hover_bg: .Some(p.tab_hover_bg)
+        border_w: 1.0
+        border: .Some(p.hairline)
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 5.0)
+    })
+    let btn_txt_st = v.style(ui.Style { font: dt_font_semi(11.5), color: .Some(p.ink_soft) })
+
+    v.col("dt_root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: root_st }) { mut v =>
+        // Top titlebar (respecting macOS traffic lights!)
+        v.row("dt_bar", ui.Box { w: .Fill, h: .Fixed { pt: hdr_h }, justify: .SpaceBetween, align: .Center, style: bar_st }) { mut v =>
+            v.text("dt_title", "DevTools", v.style(ui.Style { font: dt_font_semi(12.5), color: .Some(p.ink) }))
+            v.row("dt_fps_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, style: fps_pill_st }) { mut v =>
+                v.text("dt_fps_pt", fps_badge_txt, v.style(ui.Style { font: dt_font_mono_semi(11.0), color: .Some(fps_col) }))
+            }
+        }
+        v.rect("dt_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+
+        v.scroll("dt_scroll", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            v.col("dt_body", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: v.style(ui.Style { pad: ui.Insets.all(12.0) }) }) { mut v =>
+                // 1. Frame Rate & GPU Pipeline Card
+                v.col("dt_c_fps", ui.Box { w: .Fill, h: .Hug, gap: 7.0, style: card_st }) { mut v =>
+                    v.row("dt_fps_h", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                        v.text("dt_fps_lbl", "FRAMERATE & RENDER PIPELINE", hdr_lbl_st)
+                        v.text("dt_fps_fk", d.last_kind, v.style(ui.Style { font: dt_font_mono(10.5), color: .Some(p.muted) }))
+                    }
+                    v.row("dt_fps_hero", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .End }) { mut v =>
+                        v.row("dt_fps_big", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .End }) { mut v =>
+                            let big_num = if d.is_idle && !p.is_gpu_fancy { "0.0" } else { fmt_fixed1(d.fps_x10) }
+                            v.text("dt_fps_n", big_num, v.style(ui.Style { font: dt_font_mono_semi(24.0), color: .Some(fps_col) }))
+                            v.text("dt_fps_u", "FPS", v.style(ui.Style { font: dt_font_semi(11.0), color: .Some(p.muted) }))
+                        }
+                        v.col("dt_fps_r", ui.Box { w: .Hug, h: .Hug, align: .End, gap: 1.0 }) { mut v =>
+                            v.text("dt_fps_avg", "Avg ${fmt_us_ms(d.avg_frame_us)}", v.style(ui.Style { font: dt_font_mono_semi(11.5), color: .Some(p.ink) }))
+                            v.text("dt_fps_cnt", "${bloodpad.state.format_u64_commas(d.total_frames)} frames", sub_st)
+                        }
+                    }
+                    draw_sparkline(mut v, p, d, 332.0)
+                    v.row("dt_leg", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                        v.text("dt_leg_l", "■ CPU  ■ GPU  ― 120Hz (8.3ms)  ― 60Hz (16.7ms)", v.style(ui.Style { font: dt_font_sans(9.5), color: .Some(p.muted) }))
+                    }
+                    draw_kv_row(mut v, p, "dt_ttfr", "Time to First Render", fmt_us_ms(d.ttfr_us), ui.Color.srgb(52, 211, 153, 1.0))
+                    draw_kv_row(mut v, p, "dt_last", "Last (CPU / GPU)", "${fmt_us_ms(d.last_frame_us)} (${fmt_us_ms(d.last_cpu_us)}/${fmt_us_ms(d.last_gpu_us)})", p.ink)
+                    draw_kv_row(mut v, p, "dt_mm", "Min / Max Frame", "${fmt_us_ms(d.min_frame_us)} / ${fmt_us_ms(d.max_frame_us)}", p.ink_soft)
+                    draw_kv_row(mut v, p, "dt_prim", "GPU Tris / Icons / Strokes", "${d.last_tris} / ${d.last_icons} / ${d.last_strokes}", p.ink_soft)
+                }
+
+                // 2. Memory & CPU Telemetry Card
+                let os_gpu = if std.os.macos() { "Metal" } else if std.os.windows() { "D3D12" } else { "Vulkan" }
+                v.col("dt_c_mem", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+                    v.text("dt_mem_lbl", "MEMORY & PROCESS CPU", hdr_lbl_st)
+                    draw_kv_row(mut v, p, "dt_fp", "Physical Footprint", fmt_bytes(d.footprint_bytes), ui.Color.srgb(52, 211, 153, 1.0))
+                    draw_kv_row(mut v, p, "dt_rss", "Resident Set (RSS)", fmt_bytes(d.rss_bytes), p.ink)
+                    draw_kv_row(mut v, p, "dt_exe", "Executable Binary", fmt_bytes(d.exe_bytes), p.ink_soft)
+                    draw_kv_row(mut v, p, "dt_cpu", "Live CPU Usage", "${fmt_fixed1(d.cpu_pct_x10)}%", ui.Color.srgb(56, 189, 248, 1.0))
+                    draw_kv_row(mut v, p, "dt_cput", "CPU User / System", "${d.cpu_user_ms} ms / ${d.cpu_sys_ms} ms", p.ink_soft)
+                    draw_kv_row(mut v, p, "dt_hw", "Hardware / Renderer", "${d.cpu_cores} cores · ${fmt_fixed2(d.ram_mb, 1024u64)} GiB · $os_gpu", p.muted)
+                }
+
+                // 3. Active Document & Piece-Table Engine Card
+                if s.active_tab < s.tabs.len() {
+                    let tab = s.tabs[s.active_tab]
+                    let (ln, col) = tab.buf.offset_to_line_col(tab.cursor)
+                    let mode_s = if tab.buf.is_paged() { "Paged 64 KiB LRU" } else { "In-Memory Piece Table" }
+                    let cache_s = if tab.buf.is_paged() {
+                        "${tab.buf.cached_pages()} / 32 (${tab.buf.cached_pages() * 64u64} KiB)"
+                    } else {
+                        "0 / 32 (in RAM)"
+                    }
+                    let dirty_s = if tab.buf.dirty { "Modified" } else { "Clean" }
+                    v.col("dt_c_buf", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+                        v.text("dt_buf_lbl", "DOCUMENT & BUFFER ENGINE", hdr_lbl_st)
+                        draw_kv_row(mut v, p, "dt_tab", "Active Tab (${s.active_tab + 1u64}/${s.tabs.len()})", ui.tokens.fit(tab.title, 22, .Middle), p.ink)
+                        draw_kv_row(mut v, p, "dt_mod", "Storage Mode", mode_s, if tab.buf.is_paged() { p.paged_badge } else { p.ink_soft })
+                        draw_kv_row(mut v, p, "dt_sz", "Size / Lines", "${fmt_bytes(tab.buf.total_bytes)} · ${bloodpad.state.format_u64_commas(tab.buf.total_lines)} ln", p.ink)
+                        draw_kv_row(mut v, p, "dt_pc", "Pieces / Checkpoints", "${tab.buf.pieces.len()} / ${tab.buf.orig_checkpoints.len()}", p.ink_soft)
+                        draw_kv_row(mut v, p, "dt_lru", "64K LRU Page Cache", cache_s, p.ink_soft)
+                        draw_kv_row(mut v, p, "dt_ur", "Undo / Redo Stack", "${tab.buf.undo_stack.len()} / ${tab.buf.redo_stack.len()} · $dirty_s", p.ink_soft)
+                        draw_kv_row(mut v, p, "dt_pos", "Caret (Ln, Col, Byte)", "${ln + 1u64}, ${col + 1u64} (off ${tab.cursor})", p.ink_soft)
+                        draw_kv_row(mut v, p, "dt_eol", "Line Endings / Hits", "${tab.buf.eol.label()} · ${tab.find_hits.len()} find · ${tab.bookmarks.len()} bm", p.muted)
+                    }
+
+                    // 4. Syntax, Theme & Scene Card
+                    let g = s.grammars[if tab.grammar_idx < s.grammars.len() { tab.grammar_idx } else { 0u64 }]
+                    let role = bloodpad.textmate.scope_to_role(tab.cursor_scope)
+                    let role_col = bloodpad.theme.role_color(p, role)
+                    let font_lbl = if s.font_family.is_empty() { "System Mono" } else { s.font_family.clone() }
+                    let fx_lbl = if p.is_gpu_fancy { "${s.theme.label()} (GPU 60Hz)" } else { "${s.theme.label()} (Matte)" }
+                    v.col("dt_c_syn", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+                        v.text("dt_syn_lbl", "SYNTAX, THEME & VIEWPORT", hdr_lbl_st)
+                        draw_kv_row(mut v, p, "dt_gr", "Grammar (${s.grammars.len()} loaded)", "${g.name} (${g.compiled_rules} rules)", p.ink)
+                        draw_kv_row(mut v, p, "dt_sc", "Caret Scope", ui.tokens.fit(tab.cursor_scope, 26, .Middle), role_col)
+                        draw_kv_row(mut v, p, "dt_th", "Theme", ui.tokens.fit(fx_lbl, 26, .Middle), p.accent)
+                        draw_kv_row(mut v, p, "dt_vp", "Viewport", "${s.viewport_w.to_u64()}×${s.viewport_h.to_u64()} pt (${s.viewport_rows}×${s.viewport_cols})", p.ink_soft)
+                        draw_kv_row(mut v, p, "dt_fn", "Font", "${ui.tokens.fit(font_lbl, 16, .Right)} ${s.font_pt.to_u64()}pt", p.ink_soft)
+                        draw_kv_row(mut v, p, "dt_vr", "Build", "v${bloodpad.model.APP_VERSION} (${bloodpad.model.BUILD_GIT_SHA}) · ${bloodpad.model.BUILD_TOOLCHAIN}", p.muted)
+                    }
+                }
+            }
+        }
+
+        // Bottom DevTools action bar
+        v.rect("dt_f_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+        v.row("dt_foot", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, justify: .SpaceBetween, align: .Center, style: v.style(ui.Style { bg: .Some(p.statusbar_bg), pad: ui.Insets.xy(12.0, 0.0) }) }) { mut v =>
+            v.row("dt_fl", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.row("dt_rep", ui.Box { w: .Hug, h: .Hug, align: .Center, style: btn_st }) { mut v =>
+                    v.on_click(.DevForceRepaint)
+                    v.text("dt_rep_t", "Repaint", btn_txt_st)
+                }
+                v.row("dt_rst", ui.Box { w: .Hug, h: .Hug, align: .Center, style: btn_st }) { mut v =>
+                    v.on_click(.DevResetStats)
+                    v.text("dt_rst_t", "Reset", btn_txt_st)
+                }
+            }
+            v.row("dt_cls", ui.Box { w: .Hug, h: .Hug, align: .Center, style: btn_st }) { mut v =>
+                v.on_click(.CloseDevTools)
+                v.text("dt_cls_t", "Close", btn_txt_st)
+            }
+        }
+    }
+}

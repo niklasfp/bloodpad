@@ -1,0 +1,2593 @@
+namespace bloodpad.textmate
+
+/// Maximum bytes tokenized per line so giant minified lines stay instant at 60 FPS.
+pub const MAX_TOKENIZE_BYTES: u64 = 1024u64
+
+/// Maximum rule applications per line to guard against pathological zero-width grammars.
+priv const MAX_STEPS_PER_LINE: u64 = 512u64
+
+/// Maximum `#include` recursion depth.
+priv const MAX_INCLUDE_DEPTH: u64 = 12u64
+
+/// Maximum nested `begin`/`end` stack depth.
+priv const MAX_STACK_DEPTH: u64 = 16u64
+
+/// Semantic token role resolved from a TextMate scope selector string (e.g. `keyword.control.blood`).
+@derive(Copy, Eq, Show)
+pub enum ScopeRole {
+    Plain
+    Comment
+    Keyword
+    Storage
+    StringLit
+    Escape
+    Number
+    Constant
+    Function
+    TypeName
+    Property
+    Attribute
+    Variable
+    Operator
+    Punctuation
+    Heading
+    ErrorTag
+    WarnTag
+    InfoTag
+    Timestamp
+}
+
+/// Maps a hierarchical TextMate scope string (e.g. `keyword.control.flow.blood`) to a `ScopeRole`.
+pub fn scope_to_role(scope: str) -> ScopeRole {
+    if scope.is_empty() { return .Plain }
+    if scope.starts_with("comment") { return .Comment }
+    if scope.starts_with("constant.character.escape") { return .Escape }
+    if scope.starts_with("string") { return .StringLit }
+    if scope.starts_with("constant.numeric") { return .Number }
+    if scope.starts_with("constant.language") || scope.starts_with("constant.other") { return .Constant }
+    if scope.starts_with("storage") { return .Storage }
+    if scope.starts_with("keyword.operator") { return .Operator }
+    if scope.starts_with("keyword") { return .Keyword }
+    if scope.starts_with("entity.name.function") || scope.starts_with("support.function") { return .Function }
+    if scope.starts_with("entity.name.type") || scope.starts_with("entity.name.class") || scope.starts_with("entity.name.struct") || scope.starts_with("entity.name.interface") || scope.starts_with("entity.name.enum") || scope.starts_with("entity.name.package") || scope.starts_with("entity.name.namespace") || scope.starts_with("support.type.builtin") || scope.starts_with("support.class") {
+        return .TypeName
+    }
+    if scope.starts_with("support.constant") { return .Constant }
+    if scope.starts_with("support.type.property-name") || scope.starts_with("variable.other.property") || scope.starts_with("entity.other.attribute-name") || scope.starts_with("entity.name.variable.property") {
+        return .Property
+    }
+    if scope.starts_with("meta.decorator") || scope.starts_with("meta.attribute") || scope.starts_with("entity.name.tag") || scope.starts_with("meta.preprocessor") {
+        return .Attribute
+    }
+    if scope.starts_with("variable") || scope.starts_with("entity.name.variable") { return .Variable }
+    if scope.starts_with("markup.heading") { return .Heading }
+    if scope.starts_with("invalid") || scope.starts_with("log.error") { return .ErrorTag }
+    if scope.starts_with("log.warning") || scope.starts_with("markup.bold") { return .WarnTag }
+    if scope.starts_with("log.info") || scope.starts_with("markup.italic") { return .InfoTag }
+    if scope.starts_with("log.date") || scope.starts_with("constant.other.timestamp") { return .Timestamp }
+    if scope.starts_with("punctuation") { return .Punctuation }
+    .Plain
+}
+
+/// Capture group index mapped to a TextMate scope name and/or nested sub-`patterns`
+/// (`"1": { "name": "entity.name.function" }` or `"1": { "patterns": [{ "include": "#type" }] }`).
+pub struct CaptureScope {
+    pub group: u64
+    pub name: str
+    pub patterns: Vec<u64>
+}
+
+/// One compiled TextMate rule stored in the grammar's flat rule arena.
+pub enum TmRule {
+    Match {
+        name: str
+        pattern_src: str
+        matcher: Option<regex.Matcher>
+        captures: Vec<CaptureScope>
+    }
+    BeginEnd {
+        name: str
+        content_name: str
+        begin_src: str
+        end_src: str
+        begin_matcher: Option<regex.Matcher>
+        end_matcher: Option<regex.Matcher>
+        while_matcher: Option<regex.Matcher>
+        has_while: bool
+        begin_captures: Vec<CaptureScope>
+        end_captures: Vec<CaptureScope>
+        while_captures: Vec<CaptureScope>
+        patterns: Vec<u64>
+    }
+    Include {
+        target: str
+    }
+    Group {
+        patterns: Vec<u64>
+    }
+}
+
+/// A compiled TextMate `.tmLanguage.json` grammar.
+pub struct TmGrammar {
+    pub name: str
+    pub scope_name: str
+    pub file_types: Vec<str>
+    pub root_patterns: Vec<u64>
+    pub rules: Vec<TmRule>
+    pub repo: Map<str, u64>
+    pub compiled_rules: u64
+    pub skipped_rules: u64
+    pub is_builtin: bool = false
+    pub source_path: str = ""
+}
+
+/// One open `begin`/`end` rule on the TextMate line-state stack.
+@derive(Eq)
+pub struct StackFrame {
+    pub rule_idx: u64
+    pub scope: str
+    pub content_scope: str
+}
+
+/// Persistent multi-line tokenizer state passed from line `i` to line `i + 1`.
+@derive(Eq)
+pub struct LineState {
+    pub stack: Vec<StackFrame>
+}
+
+pub fn LineState.initial() -> LineState {
+    LineState { stack: [] }
+}
+
+/// One syntax-highlighted byte span within a single line.
+@derive(Eq)
+pub struct TokenSpan {
+    pub start: u64
+    pub end: u64
+    pub scope: str
+    pub role: ScopeRole
+}
+
+/// Strips Oniguruma `(?x)` free-spacing whitespace and `# ...` comments outside character classes.
+priv fn strip_free_spacing(pat: str) -> str {
+    let n = pat.len()
+    let start: u64 = 0u64
+    if pat.starts_with("(?x)") {
+        start = 4u64
+    } else if pat.starts_with("(?x:") && n > 5u64 && pat.byte(n - 1u64) == ')' {
+        start = 4u64
+    } else {
+        return pat.clone()
+    }
+    let end_i = if pat.starts_with("(?x:") && n > 5u64 && pat.byte(n - 1u64) == ')' { n - 1u64 } else { n }
+    let out = std.bytes.Bytes.with_capacity(end_i - start)
+    let i = start
+    let in_class = false
+    while i < end_i {
+        let c = pat.byte(i)
+        if c == '\\' && i + 1u64 < end_i {
+            out.push_byte(c)
+            out.push_byte(pat.byte(i + 1u64))
+            i += 2u64
+            continue
+        }
+        if c == '[' && !in_class {
+            in_class = true
+            out.push_byte(c)
+            i += 1u64
+            continue
+        }
+        if c == ']' && in_class {
+            in_class = false
+            out.push_byte(c)
+            i += 1u64
+            continue
+        }
+        if !in_class {
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                i += 1u64
+                continue
+            }
+            if c == '#' {
+                while i < end_i && pat.byte(i) != '\n' {
+                    i += 1u64
+                }
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => pat.clone() }
+}
+
+/// Finds the index of the matching `)` for the `(` at `open_idx`, respecting escapes and `[...]`.
+priv fn find_matching_paren(pat: str, open_idx: u64) -> Option<u64> {
+    let n = pat.len()
+    let depth: u64 = 0u64
+    let in_class = false
+    let i = open_idx
+    while i < n {
+        let c = pat.byte(i)
+        if c == '\\' && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if c == '[' && !in_class {
+            in_class = true
+        } else if c == ']' && in_class {
+            in_class = false
+        } else if !in_class {
+            if c == '(' {
+                depth += 1u64
+            } else if c == ')' {
+                if depth <= 1u64 { return .Some(i) }
+                depth -= 1u64
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Expands Oniguruma `\g<name>` subexpression calls (heavily used in VS Code C# / Rust / C++ grammars)
+/// by substituting recorded `(?<name>...)` bodies, unrolling direct self-recursion cleanly.
+priv fn expand_oniguruma_subexprs(pat: str) -> str {
+    if !pat.contains("\\g<") { return pat.clone() }
+    let defs: Map<str, str> = Map.new()
+    let n = pat.len()
+    let i: u64 = 0u64
+    let in_class = false
+    while i < n {
+        let c = pat.byte(i)
+        if c == '\\' && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if c == '[' && !in_class {
+            in_class = true
+        } else if c == ']' && in_class {
+            in_class = false
+        } else if !in_class && c == '(' && i + 3u64 < n && pat.byte(i + 1u64) == '?' && pat.byte(i + 2u64) == '<' {
+            let after = pat.byte(i + 3u64)
+            if after != '=' && after != '!' {
+                let gt = i + 3u64
+                while gt < n && pat.byte(gt) != '>' { gt += 1u64 }
+                if gt < n {
+                    if find_matching_paren(pat, i) is .Some(close_p) {
+                        let name_v: view str = pat[(i + 3u64)..gt]
+                        let body_v: view str = pat[(gt + 1u64)..close_p]
+                        let gname = name_v.to_owned()
+                        let body = body_v.to_owned()
+                        let self_ref = "\\g<${gname}>"
+                        if body.contains(self_ref) {
+                            // Unroll self-recursive angle-bracket or paren balanced groups 1 level.
+                            let safe_body = if body.contains("<") && body.contains(">") {
+                                "\\s*<[^<>]*>\\s*"
+                            } else if body.contains("\\(") && body.contains("\\)") {
+                                "\\s*\\([^()]*\\)\\s*"
+                            } else {
+                                body.replace(self_ref, "")
+                            }
+                            defs.insert(move gname, move safe_body)
+                        } else {
+                            defs.insert(move gname, move body)
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    if defs.len() == 0u64 { return pat.clone() }
+
+    let cur = pat.clone()
+    for _pass in 0u64..3u64 {
+        if !cur.contains("\\g<") { break }
+        let out = std.bytes.Bytes.with_capacity(cur.len() + 64u64)
+        let cn = cur.len()
+        let p: u64 = 0u64
+        let changed = false
+        while p < cn {
+            if cur.byte(p) == '\\' && p + 3u64 < cn && cur.byte(p + 1u64) == 'g' && cur.byte(p + 2u64) == '<' {
+                let gt = p + 3u64
+                while gt < cn && cur.byte(gt) != '>' { gt += 1u64 }
+                if gt < cn {
+                    let nv: view str = cur[(p + 3u64)..gt]
+                    if defs.lookup(nv.to_owned()) is .Some(repl) {
+                        out.push_str("(?:")
+                        out.push_str(repl)
+                        out.push_byte(')')
+                        p = gt + 1u64
+                        changed = true
+                        continue
+                    }
+                }
+            }
+            out.push_byte(cur.byte(p))
+            p += 1u64
+        }
+        if !changed { break }
+        cur = try { out.to_str()? } catch { std.Malformed { .. } => break }
+        if cur.len() > 8192u64 { break }
+    }
+    move cur
+}
+
+/// Normalizes common Oniguruma regex extensions found in VS Code / GitHub Linguist `.tmLanguage.json`
+/// files into `pkg/regex`-compatible syntax.
+pub fn normalize_oniguruma(raw_pat: str) -> str {
+    let pat = expand_oniguruma_subexprs(strip_free_spacing(raw_pat))
+    let out = std.bytes.Bytes.with_capacity(pat.len() + 16u64)
+    let n = pat.len()
+    let i: u64 = 0u64
+    let in_class = false
+    while i < n {
+        let c = pat.byte(i)
+        if c == '\\' && i + 1u64 < n {
+            let nxt = pat.byte(i + 1u64)
+            if !in_class && nxt == 'A' {
+                out.push_byte('^')
+                i += 2u64
+                continue
+            }
+            if !in_class && (nxt == 'z' || nxt == 'Z') {
+                out.push_byte('$')
+                i += 2u64
+                continue
+            }
+            if !in_class && nxt == 'G' {
+                // Strip \G anchor (match-from-pos is handled by find_bytes_at).
+                i += 2u64
+                continue
+            }
+            if !in_class && nxt == 'h' {
+                out.push_str("[0-9A-Fa-f]")
+                i += 2u64
+                continue
+            }
+            if !in_class && nxt == 'H' {
+                out.push_str("[^0-9A-Fa-f]")
+                i += 2u64
+                continue
+            }
+            out.push_byte(c)
+            out.push_byte(nxt)
+            i += 2u64
+            continue
+        }
+        if c == '[' && !in_class {
+            in_class = true
+        } else if c == ']' && in_class {
+            in_class = false
+        }
+        // Convert atomic groups `(?>...)` to non-capturing `(?:...)`.
+        if !in_class && c == '(' && i + 2u64 < n && pat.byte(i + 1u64) == '?' && pat.byte(i + 2u64) == '>' {
+            out.push_str("(?:")
+            i += 3u64
+            continue
+        }
+        // Convert named capture groups `(?<name>...)` (excluding lookbehinds `(?<=` and `(?<!`) to plain `(...)`.
+        if !in_class && c == '(' && i + 3u64 < n && pat.byte(i + 1u64) == '?' && pat.byte(i + 2u64) == '<' {
+            let after_lt = pat.byte(i + 3u64)
+            if after_lt != '=' && after_lt != '!' {
+                let close_gt = i + 3u64
+                while close_gt < n && pat.byte(close_gt) != '>' {
+                    close_gt += 1u64
+                }
+                if close_gt < n {
+                    out.push_byte('(')
+                    i = close_gt + 1u64
+                    continue
+                }
+            }
+        }
+        // Convert possessive quantifiers (++ / *+ / ?+) to greedy (+ / * / ?).
+        if !in_class && (c == '+' || c == '*' || c == '?') && i + 1u64 < n && pat.byte(i + 1u64) == '+' {
+            out.push_byte(c)
+            i += 2u64
+            continue
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => pat.clone() }
+}
+
+/// Relaxes unsupported Oniguruma lookarounds (`(?<!...)`, `(?<=...)`, `(?!...)`, `(?=...)`)
+/// as a fallback when strict `pkg/regex` compilation refuses a pattern.
+/// - For `match` / `begin` (`is_end == false`): strips lookaround assertions while preserving all
+///   consuming tokens and capture group indices, returning `""` if the pattern was purely a lookaround.
+/// - For `end` (`is_end == true`): turns positive lookarounds `(?<=X)` / `(?=X)` into `(?:X)` so
+///   delimiters like `(?<=})|(?=;)` pop cleanly at `}` or `;`, while refusing negative-only `end`s like `(?!)`.
+priv fn relax_oniguruma_lookarounds(pat: str, is_end: bool) -> Option<str> {
+    let n = pat.len()
+    let out = std.bytes.Bytes.with_capacity(n + 8u64)
+    let i: u64 = 0u64
+    let in_class = false
+    let saw_look = false
+    while i < n {
+        let c = pat.byte(i)
+        if c == '\\' && i + 1u64 < n {
+            out.push_byte(c)
+            out.push_byte(pat.byte(i + 1u64))
+            i += 2u64
+            continue
+        }
+        if c == '[' && !in_class {
+            in_class = true
+            out.push_byte(c)
+            i += 1u64
+            continue
+        }
+        if c == ']' && in_class {
+            in_class = false
+            out.push_byte(c)
+            i += 1u64
+            continue
+        }
+        if !in_class && c == '(' && i + 2u64 < n && pat.byte(i + 1u64) == '?' {
+            let b2 = pat.byte(i + 2u64)
+            let is_pos_la = b2 == '='
+            let is_neg_la = b2 == '!'
+            let is_pos_lb = b2 == '<' && i + 3u64 < n && pat.byte(i + 3u64) == '='
+            let is_neg_lb = b2 == '<' && i + 3u64 < n && pat.byte(i + 3u64) == '!'
+            if is_pos_la || is_neg_la || is_pos_lb || is_neg_lb {
+                let .Some(close_p) = find_matching_paren(pat, i) else { return .None }
+                saw_look = true
+                if is_end {
+                    if is_neg_la || is_neg_lb {
+                        // Never turn a negative lookahead end like `(?! )` ("never end") into empty match.
+                        return .None
+                    }
+                    let hdr_len: u64 = if is_pos_lb { 4u64 } else { 3u64 }
+                    let body_v: view str = pat[(i + hdr_len)..close_p]
+                    let body_owned = body_v.to_owned()
+                    let body_use = relax_oniguruma_lookarounds(body_owned, true) ?? body_owned
+                    out.push_str("(?:")
+                    out.push_str(body_use)
+                    out.push_byte(')')
+                }
+                i = close_p + 1u64
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    if !saw_look { return .None }
+    try {
+        let s = out.to_str()?
+        if s.is_empty() { .None } else { .Some(move s) }
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+/// Compiles a normalized TextMate regex pattern with `pkg/regex` using Runtime budget fallback.
+/// When strict compilation fails due to unsupported Oniguruma lookarounds, retries with safe
+/// lookaround relaxation (rejecting any pattern that degenerates into matching empty input).
+priv fn compile_tm_regex(pat: str, is_end: bool = false) -> Option<regex.Matcher> {
+    if pat.is_empty() { return .None }
+    let norm = normalize_oniguruma(pat)
+    let opts = regex.CompileOptions { unicode: false, budget: .Runtime }
+    let strict: Option<regex.Matcher> = try {
+        let m = regex.Matcher.compile(norm, opts)?
+        .Some(move m)
+    } catch {
+        regex.Refused { .. } => .None
+    }
+    if strict.is_some() { return move strict }
+
+    let .Some(relaxed) = relax_oniguruma_lookarounds(norm, is_end) else { return .None }
+    let fallback: Option<regex.Matcher> = try {
+        let m = regex.Matcher.compile(relaxed, opts)?
+        .Some(move m)
+    } catch {
+        regex.Refused { .. } => .None
+    }
+    match move fallback {
+        .Some(m) => {
+            // Reject degenerate empty-matching fallback patterns on `match`/`begin` (e.g. pure lookahead wrappers).
+            let empty_bytes: Vec<u8> = []
+            if !is_end && m.find_bytes_at(empty_bytes.view_of(), 0u64).is_some() {
+                return .None
+            }
+            .Some(move m)
+        }
+        .None => .None
+    }
+}
+
+/// Reads an optional string field from a JSON cursor without swallowing errors into bare `""`.
+priv fn json_opt_str_field(cur: std.json.Cursor, key: str) -> Option<str> {
+    try {
+        cur.opt_str(key)?
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Decodes raw JSON object key bytes to UTF-8, returning `.None` if malformed.
+priv fn utf8_slice_opt(raw: [u8]) -> Option<str> {
+    try {
+        .Some(std.text.from_utf8_slice(raw)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+/// Parses a TextMate `captures` / `beginCaptures` / `endCaptures` JSON object (supporting both `name` and nested `patterns`).
+priv fn parse_captures_obj(
+    cur: std.json.Cursor,
+    mut rules: Vec<TmRule>,
+    mut compiled: u64,
+    mut skipped: u64,
+) -> Vec<CaptureScope> {
+    let out: Vec<CaptureScope> = []
+    let c = cur
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => return out }
+    if !(kind is .Object) { return out }
+    loop {
+        let f_opt = try { c.next_field()? } catch { std.json.Bad { .. } => break }
+        let .Some(f) = f_opt else { break }
+        let .Some(key_str) = utf8_slice_opt(f.key_raw) else { continue }
+        let group_idx: u64 = try {
+            std.num.parse_u64(key_str)?
+        } catch {
+            std.Malformed { .. } => 9999u64
+            std.Overflow { .. } => 9999u64
+        }
+        if group_idx < 64u64 {
+            let scope_name = json_opt_str_field(f.value, "name") ?? ""
+            let sub_pats = match (try { f.value.opt_field("patterns")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(pc) => parse_patterns_array(pc, mut rules, mut compiled, mut skipped)
+                .None => []
+            }
+            if !scope_name.is_empty() || !sub_pats.is_empty() {
+                out.push(CaptureScope { group: group_idx, name: move scope_name, patterns: move sub_pats })
+            }
+        }
+    }
+    move out
+}
+
+/// Parses a JSON array of TextMate rule objects into `rules` arena indices.
+priv fn parse_patterns_array(
+    cur: std.json.Cursor,
+    mut rules: Vec<TmRule>,
+    mut compiled: u64,
+    mut skipped: u64,
+) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    let c = cur
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => return ids }
+    if !(kind is .Array) { return ids }
+    loop {
+        let e_opt = try { c.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(elem) = e_opt else { break }
+        match parse_rule_obj(elem, mut rules, mut compiled, mut skipped) {
+            .Some(id) => ids.push(id)
+            .None => {}
+        }
+    }
+    move ids
+}
+
+/// Parses one TextMate rule object into the `rules` arena.
+priv fn parse_rule_obj(
+    cur: std.json.Cursor,
+    mut rules: Vec<TmRule>,
+    mut compiled: u64,
+    mut skipped: u64,
+) -> Option<u64> {
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(kind is .Object) { return .None }
+
+    if json_opt_str_field(cur, "include") is .Some(include) {
+        if !include.is_empty() {
+            let id = rules.len()
+            rules.push(.Include { target: move include })
+            return .Some(id)
+        }
+    }
+
+    let name = json_opt_str_field(cur, "name") ?? ""
+    let content_name = json_opt_str_field(cur, "contentName") ?? ""
+    let match_pat = json_opt_str_field(cur, "match") ?? ""
+    let begin_pat = json_opt_str_field(cur, "begin") ?? ""
+    let end_pat = json_opt_str_field(cur, "end") ?? ""
+    let while_pat = json_opt_str_field(cur, "while") ?? ""
+
+    if !match_pat.is_empty() {
+        let matcher = compile_tm_regex(match_pat)
+        if matcher.is_some() { compiled += 1u64 } else { skipped += 1u64 }
+        let captures = match (try { cur.opt_field("captures")? } catch { std.json.Bad { .. } => .None }) {
+            .Some(fc) => parse_captures_obj(fc, mut rules, mut compiled, mut skipped)
+            .None => []
+        }
+        let id = rules.len()
+        rules.push(.Match {
+            name
+            pattern_src: match_pat
+            matcher: move matcher
+            captures: move captures
+        })
+        return .Some(id)
+    }
+
+    if !begin_pat.is_empty() {
+        let bm = compile_tm_regex(begin_pat, false)
+        let em: Option<regex.Matcher> = if !end_pat.is_empty() { compile_tm_regex(end_pat, true) } else { .None }
+        let has_while = !while_pat.is_empty()
+        let wm: Option<regex.Matcher> = if has_while { compile_tm_regex(while_pat, false) } else { .None }
+        let b_caps = match (try { cur.opt_field("beginCaptures")? } catch { std.json.Bad { .. } => .None }) {
+            .Some(fc) => parse_captures_obj(fc, mut rules, mut compiled, mut skipped)
+            .None => match (try { cur.opt_field("captures")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(fc2) => parse_captures_obj(fc2, mut rules, mut compiled, mut skipped)
+                .None => []
+            }
+        }
+        let e_caps = match (try { cur.opt_field("endCaptures")? } catch { std.json.Bad { .. } => .None }) {
+            .Some(fc) => parse_captures_obj(fc, mut rules, mut compiled, mut skipped)
+            .None => match (try { cur.opt_field("captures")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(fc2) => parse_captures_obj(fc2, mut rules, mut compiled, mut skipped)
+                .None => []
+            }
+        }
+        let w_caps = match (try { cur.opt_field("whileCaptures")? } catch { std.json.Bad { .. } => .None }) {
+            .Some(fc) => parse_captures_obj(fc, mut rules, mut compiled, mut skipped)
+            .None => match (try { cur.opt_field("captures")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(fc2) => parse_captures_obj(fc2, mut rules, mut compiled, mut skipped)
+                .None => []
+            }
+        }
+        let sub_pats = match (try { cur.opt_field("patterns")? } catch { std.json.Bad { .. } => .None }) {
+            .Some(pc) => parse_patterns_array(pc, mut rules, mut compiled, mut skipped)
+            .None => []
+        }
+        // When a grammar wraps inner declaration/block rules inside a pure positive-lookahead `begin`
+        // (e.g. VS Code C#'s `class-declaration` `begin: "(?=(\\brecord\\b\\s+)?\\bclass\\b)"`),
+        // preserve its inner patterns as a transparent `.Group` so the inner rules still run!
+        if bm.is_none() && begin_pat.trim().starts_with("(?=") && sub_pats.len() > 0u64 {
+            let id = rules.len()
+            rules.push(.Group { patterns: move sub_pats })
+            return .Some(id)
+        }
+        // Guard against "roach motel" stack traps: if `begin` compiled but has neither a working
+        // `end` matcher nor a working `while` matcher, degrade cleanly to a single-token `Match` on `begin`.
+        let terminator_broken = (!end_pat.is_empty() && em.is_none()) || (has_while && wm.is_none()) || (end_pat.is_empty() && !has_while)
+        if bm.is_some() && terminator_broken {
+            compiled += 1u64
+            let id = rules.len()
+            rules.push(.Match {
+                name
+                pattern_src: begin_pat
+                matcher: move bm
+                captures: move b_caps
+            })
+            return .Some(id)
+        }
+        if bm.is_some() { compiled += 1u64 } else { skipped += 1u64 }
+        let id = rules.len()
+        rules.push(.BeginEnd {
+            name
+            content_name
+            begin_src: begin_pat
+            end_src: end_pat
+            begin_matcher: move bm
+            end_matcher: move em
+            while_matcher: move wm
+            has_while
+            begin_captures: move b_caps
+            end_captures: move e_caps
+            while_captures: move w_caps
+            patterns: move sub_pats
+        })
+        return .Some(id)
+    }
+
+    // Repository wrapper object with only `patterns: [...]`.
+    match (try { cur.opt_field("patterns")? } catch { std.json.Bad { .. } => .None }) {
+        .Some(pc) => {
+            let sub = parse_patterns_array(pc, mut rules, mut compiled, mut skipped)
+            let id = rules.len()
+            rules.push(.Group { patterns: move sub })
+            .Some(id)
+        }
+        .None => .None
+    }
+}
+
+/// Infers standard file extensions and filenames from a TextMate `scopeName`
+/// when an upstream VS Code or GitHub Linguist `.tmLanguage.json` omits `"fileTypes"`.
+pub fn default_file_types_for_scope(scope_name: str) -> Vec<str> {
+    let sc = scope_name.lower()
+    if sc == "source.go" { return ["go"] }
+    if sc == "source.cs" || sc == "source.csharp" { return ["cs", "csx", "cake"] }
+    if sc == "source.java" { return ["java"] }
+    if sc == "source.swift" { return ["swift"] }
+    if sc == "source.kotlin" { return ["kt", "kts"] }
+    if sc == "source.ruby" { return ["rb", "rake", "gemspec", "Gemfile", "Rakefile"] }
+    if sc == "source.shell" || sc == "source.bash" || sc == "source.zsh" { return ["sh", "bash", "zsh", "ksh"] }
+    if sc == "source.sql" { return ["sql"] }
+    if sc == "source.yaml" { return ["yml", "yaml"] }
+    if sc == "source.toml" { return ["toml", "Cargo.toml", "pyproject.toml"] }
+    if sc == "text.html.basic" || sc == "text.html.derivative" || sc == "text.html" { return ["html", "htm", "xhtml"] }
+    if sc == "source.css" { return ["css"] }
+    if sc == "source.css.scss" || sc == "source.scss" { return ["scss"] }
+    if sc == "source.css.less" || sc == "source.less" { return ["less"] }
+    if sc == "text.xml" { return ["xml", "svg", "csproj", "fsproj", "props", "targets", "plist", "xaml"] }
+    if sc == "source.php" || sc == "text.html.php" { return ["php", "phtml"] }
+    if sc == "source.lua" { return ["lua"] }
+    if sc == "source.zig" { return ["zig", "zon", "build.zig.zon"] }
+    if sc == "source.dockerfile" { return ["Dockerfile", "dockerfile", "Containerfile"] }
+    if sc == "source.makefile" { return ["Makefile", "makefile", "GNUmakefile", "mk"] }
+    if sc == "source.proto" { return ["proto"] }
+    if sc == "source.graphql" { return ["graphql", "gql"] }
+    if sc == "source.dart" { return ["dart"] }
+    if sc == "source.elixir" { return ["ex", "exs"] }
+    if sc == "source.erlang" { return ["erl", "hrl"] }
+    if sc == "source.haskell" { return ["hs", "lhs"] }
+    if sc == "source.ocaml" { return ["ml", "mli"] }
+    if sc == "source.fsharp" { return ["fs", "fsi", "fsx"] }
+    if sc == "source.scala" { return ["scala", "sc"] }
+    if sc == "source.clojure" { return ["clj", "cljs", "cljc", "edn"] }
+    if sc == "source.nix" { return ["nix"] }
+    if sc == "source.powershell" { return ["ps1", "psm1", "psd1"] }
+    if sc == "source.perl" { return ["pl", "pm"] }
+    if sc == "source.r" { return ["r"] }
+    if sc == "source.julia" { return ["jl"] }
+    if sc == "source.groovy" { return ["groovy", "gradle"] }
+    if sc == "source.objc" { return ["m", "mm"] }
+    if sc == "source.cpp" || sc == "source.c++" { return ["cpp", "cc", "cxx", "hpp", "hh", "hxx", "ipp"] }
+    if sc == "source.c" { return ["c", "h"] }
+    if sc == "source.ts" { return ["ts", "mts", "cts"] }
+    if sc == "source.tsx" { return ["tsx"] }
+    if sc == "source.js" { return ["js", "mjs", "cjs"] }
+    if sc == "source.jsx" { return ["jsx"] }
+    if sc == "source.python" { return ["py", "pyi", "pyw"] }
+    if sc == "source.rust" { return ["rs"] }
+    if sc == "source.json" || sc == "source.json.comments" { return ["json", "jsonc"] }
+    if sc == "text.html.markdown" { return ["md", "markdown", "mdx"] }
+    if sc == "source.vue" { return ["vue"] }
+    if sc == "source.svelte" { return ["svelte"] }
+    if sc == "source.hcl" || sc == "source.terraform" { return ["tf", "tfvars", "hcl"] }
+    if sc == "source.ini" { return ["ini", "cfg", "conf"] }
+    if sc == "source.cmake" { return ["CMakeLists.txt", "cmake"] }
+    if sc == "source.bat" || sc == "source.batchfile" { return ["bat", "cmd"] }
+    if sc == "source.diff" { return ["diff", "patch"] }
+    if sc == "source.glsl" { return ["glsl", "vert", "frag", "comp"] }
+    if sc == "source.wgsl" { return ["wgsl"] }
+    if sc == "source.hlsl" { return ["hlsl"] }
+    if sc == "source.blood" { return ["blood"] }
+    // Universal fallback: extract suffix right after `source.` or `text.` (e.g. `source.odin` -> `["odin"]`).
+    let prefix_len: u64 = if sc.starts_with("source.") {
+        7u64
+    } else if sc.starts_with("text.") {
+        5u64
+    } else {
+        0u64
+    }
+    if prefix_len > 0u64 && sc.len() > prefix_len {
+        let rest_v: view str = sc[prefix_len..sc.len()]
+        let rest = rest_v.to_owned()
+        let end_dot: u64 = rest.len()
+        for i in 0u64..rest.len() {
+            if rest.byte(i) == '.' {
+                end_dot = i
+                break
+            }
+        }
+        if end_dot > 0u64 {
+            let ext_v: view str = rest[0u64..end_dot]
+            let ext = ext_v.to_owned()
+            if ext != "plain" && ext != "custom" && ext != "generic" {
+                return [move ext]
+            }
+        }
+    }
+    []
+}
+
+/// Parses a standard VS Code / TextMate `.tmLanguage.json` document into a compiled `TmGrammar`.
+pub fn parse_tmlanguage_json(json_text: str) -> Result<TmGrammar, str> {
+    let bytes = std.bytes.of_str(json_text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let kind = try { root.kind()? } catch { std.json.Bad { .. } => return .Err("Invalid JSON syntax") }
+    if !(kind is .Object) {
+        return .Err("TextMate grammar root must be a JSON object")
+    }
+
+    let name = try { root.str_or("name", "Custom Grammar")? } catch { std.json.Bad { .. } => "Custom Grammar" }
+    let scope_name = try { root.str_or("scopeName", "source.custom")? } catch { std.json.Bad { .. } => "source.custom" }
+
+    let file_types: Vec<str> = []
+    match (try { root.opt_field("fileTypes")? } catch { std.json.Bad { .. } => .None }) {
+        .Some(ft_cur) => {
+            let c = ft_cur
+            let fk = try { c.kind()? } catch { std.json.Bad { .. } => .Null }
+            if fk is .Array {
+                loop {
+                    let e_opt = try { c.next_elem()? } catch { std.json.Bad { .. } => break }
+                    let .Some(el) = e_opt else { break }
+                    let ext_opt: Option<str> = try { .Some(el.as_str()?) } catch { std.json.Bad { .. } => .None }
+                    if ext_opt is .Some(ext) {
+                        if !ext.is_empty() { file_types.push(move ext) }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    if file_types.is_empty() {
+        file_types = default_file_types_for_scope(scope_name)
+    }
+
+    let rules: Vec<TmRule> = []
+    let repo: Map<str, u64> = Map.new()
+    let compiled: u64 = 0u64
+    let skipped: u64 = 0u64
+
+    let root_patterns = match (try { root.opt_field("patterns")? } catch { std.json.Bad { .. } => .None }) {
+        .Some(pc) => parse_patterns_array(pc, mut rules, mut compiled, mut skipped)
+        .None => []
+    }
+
+    match (try { root.opt_field("repository")? } catch { std.json.Bad { .. } => .None }) {
+        .Some(rc) => {
+            let c = rc
+            let rk = try { c.kind()? } catch { std.json.Bad { .. } => .Null }
+            if rk is .Object {
+                loop {
+                    let f_opt = try { c.next_field()? } catch { std.json.Bad { .. } => break }
+                    let .Some(f) = f_opt else { break }
+                    if utf8_slice_opt(f.key_raw) is .Some(rname) {
+                        if !rname.is_empty() {
+                            match parse_rule_obj(f.value, mut rules, mut compiled, mut skipped) {
+                                .Some(id) => repo.insert(move rname, id)
+                                .None => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+
+    .Ok(TmGrammar {
+        name
+        scope_name
+        file_types: move file_types
+        root_patterns: move root_patterns
+        rules: move rules
+        repo: move repo
+        compiled_rules: compiled
+        skipped_rules: skipped
+        is_builtin: false
+        source_path: ""
+    })
+}
+
+/// Candidate match picked during one step of the TextMate leftmost-earliest rule competition.
+@derive(Copy)
+priv struct Candidate {
+    pub found: bool
+    pub is_end: bool
+    pub rule_idx: u64
+    pub lo: u64
+    pub hi: u64
+}
+
+/// Recursively evaluates a list of rule IDs at byte offset `pos`, updating `best` if an earlier match is found.
+priv fn scan_rule_list(
+    g: TmGrammar,
+    rule_ids: [u64],
+    line_bytes: [u8],
+    pos: u64,
+    depth: u64,
+    mut best: Candidate,
+) {
+    if depth >= MAX_INCLUDE_DEPTH { return }
+    for i in 0u64..rule_ids.len() {
+        // Early exit: cannot beat a match right at `pos`.
+        if best.found && best.lo == pos { return }
+        let rid = rule_ids[i]
+        if rid >= g.rules.len() { continue }
+        match g.rules[rid] {
+            .Match { matcher, .. } => {
+                match matcher {
+                    .Some(m) => {
+                        match m.find_bytes_at(line_bytes, pos) {
+                            .Some(sp) => {
+                                if !best.found || sp.lo < best.lo {
+                                    best = Candidate {
+                                        found: true
+                                        is_end: false
+                                        rule_idx: rid
+                                        lo: sp.lo
+                                        hi: sp.hi
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .BeginEnd { begin_matcher, .. } => {
+                match begin_matcher {
+                    .Some(m) => {
+                        match m.find_bytes_at(line_bytes, pos) {
+                            .Some(sp) => {
+                                if !best.found || sp.lo < best.lo {
+                                    best = Candidate {
+                                        found: true
+                                        is_end: false
+                                        rule_idx: rid
+                                        lo: sp.lo
+                                        hi: sp.hi
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .Include { target } => {
+                if target == "$$self" || target == "$$base" {
+                    scan_rule_list(g, g.root_patterns.view_of(), line_bytes, pos, depth + 1u64, mut best)
+                } else if target.starts_with("#") && target.len() > 1u64 {
+                    let key_v: view str = target[1u64..target.len()]
+                    match g.repo.lookup(key_v.to_owned()) {
+                        .Some(ref_id) => {
+                            let one: Vec<u64> = [ref_id]
+                            scan_rule_list(g, one.view_of(), line_bytes, pos, depth + 1u64, mut best)
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .Group { patterns } => {
+                scan_rule_list(g, patterns.view_of(), line_bytes, pos, depth + 1u64, mut best)
+            }
+        }
+    }
+}
+
+/// Appends a span, coalescing with the previous span if they share the same scope.
+priv fn push_span(mut out: Vec<TokenSpan>, start: u64, end: u64, scope: str) {
+    if end <= start { return }
+    let role = scope_to_role(scope)
+    if out.len() > 0u64 {
+        let last_idx = out.len() - 1u64
+        if out[last_idx].end == start && out[last_idx].scope == scope {
+            out[last_idx].end = end
+            return
+        }
+    }
+    out.push(TokenSpan { start, end, scope: scope.clone(), role })
+}
+
+/// Tokenizes a sub-slice `[slo, shi)` of `line` using nested capture `patterns` (e.g. VS Code C# `#type` / `#numeric-literal`).
+priv fn tokenize_capture_patterns(
+    g: TmGrammar,
+    rule_ids: [u64],
+    line: str,
+    slo: u64,
+    shi: u64,
+    fallback_scope: str,
+    depth: u64,
+    mut out: Vec<TokenSpan>,
+) {
+    if shi <= slo || depth >= 3u64 || rule_ids.len() == 0u64 {
+        push_span(mut out, slo, shi, fallback_scope)
+        return
+    }
+    let slice_v: view str = line[slo..shi]
+    let slice_str = slice_v.to_owned()
+    let slice_bytes = std.bytes.of_str(slice_str)
+    let bv = slice_bytes.view_of()
+    let slen = slice_str.len()
+    let p: u64 = 0u64
+    let steps: u64 = 0u64
+    while p < slen && steps < 64u64 {
+        steps += 1u64
+        let best = Candidate { found: false, is_end: false, rule_idx: 0u64, lo: slen, hi: slen }
+        scan_rule_list(g, rule_ids, bv, p, 0u64, mut best)
+        if !best.found {
+            push_span(mut out, slo + p, slo + slen, fallback_scope)
+            return
+        }
+        if best.lo > p {
+            push_span(mut out, slo + p, slo + best.lo, fallback_scope)
+        }
+        let rid = best.rule_idx
+        if rid < g.rules.len() {
+            match g.rules[rid] {
+                .Match { name, matcher, captures, .. } => {
+                    let sc = if !name.is_empty() { name } else { fallback_scope }
+                    let local_out: Vec<TokenSpan> = []
+                    match matcher {
+                        .Some(m) => emit_captured_spans(g, slice_str, m, best.lo, best.hi, sc, captures.view_of(), depth + 1u64, mut local_out)
+                        .None => push_span(mut local_out, best.lo, best.hi, sc)
+                    }
+                    for li in 0u64..local_out.len() {
+                        push_span(mut out, slo + local_out[li].start, slo + local_out[li].end, local_out[li].scope)
+                    }
+                }
+                .BeginEnd { name, begin_matcher, begin_captures, .. } => {
+                    let sc = if !name.is_empty() { name } else { fallback_scope }
+                    let local_out: Vec<TokenSpan> = []
+                    match begin_matcher {
+                        .Some(bm) => emit_captured_spans(g, slice_str, bm, best.lo, best.hi, sc, begin_captures.view_of(), depth + 1u64, mut local_out)
+                        .None => push_span(mut local_out, best.lo, best.hi, sc)
+                    }
+                    for li in 0u64..local_out.len() {
+                        push_span(mut out, slo + local_out[li].start, slo + local_out[li].end, local_out[li].scope)
+                    }
+                }
+                _ => push_span(mut out, slo + best.lo, slo + best.hi, fallback_scope)
+            }
+        }
+        p = if best.hi > p { best.hi } else { best.lo + 1u64 }
+    }
+    if p < slen {
+        push_span(mut out, slo + p, slo + slen, fallback_scope)
+    }
+}
+
+/// Emits capture sub-spans (if configured, including nested `patterns`) for a matched `[lo, hi)` span, falling back to `fallback_scope`.
+priv fn emit_captured_spans(
+    g: TmGrammar,
+    line: str,
+    m: regex.Matcher,
+    lo: u64,
+    hi: u64,
+    fallback_scope: str,
+    captures: [CaptureScope],
+    depth: u64,
+    mut out: Vec<TokenSpan>,
+) {
+    if captures.len() == 0u64 {
+        push_span(mut out, lo, hi, fallback_scope)
+        return
+    }
+    let cap_opt = m.captures_at(line, lo)
+    let .Some(caps) = cap_opt else {
+        push_span(mut out, lo, hi, fallback_scope)
+        return
+    }
+    // Check group 0 override or group 0 nested patterns first.
+    let base_scope = fallback_scope.clone()
+    let grp0_pat_ci: Option<u64> = .None
+    for ci in 0u64..captures.len() {
+        if captures[ci].group == 0u64 {
+            if !captures[ci].name.is_empty() {
+                base_scope = captures[ci].name.clone()
+            }
+            if captures[ci].patterns.len() > 0u64 {
+                grp0_pat_ci = .Some(ci)
+            }
+        }
+    }
+    // Collect non-zero capture sub-spans ordered by start position.
+    let sub_lo: Vec<u64> = []
+    let sub_hi: Vec<u64> = []
+    let sub_ci: Vec<u64> = []
+    for ci in 0u64..captures.len() {
+        let grp = captures[ci].group
+        if grp == 0u64 { continue }
+        match caps.get(grp) {
+            .Some(sp) => {
+                if sp.lo >= lo && sp.hi <= hi && sp.hi > sp.lo {
+                    sub_lo.push(sp.lo)
+                    sub_hi.push(sp.hi)
+                    sub_ci.push(ci)
+                }
+            }
+            .None => {}
+        }
+    }
+    if sub_lo.len() == 0u64 {
+        if grp0_pat_ci is .Some(ci0) {
+            tokenize_capture_patterns(g, captures[ci0].patterns.view_of(), line, lo, hi, base_scope, depth, mut out)
+        } else {
+            push_span(mut out, lo, hi, base_scope)
+        }
+        return
+    }
+    // Insertion-sort sub-spans by start offset (tiny array, typically 1..4 groups).
+    for i in 1u64..sub_lo.len() {
+        let j = i
+        while j > 0u64 && sub_lo[j] < sub_lo[j - 1u64] {
+            let tl = sub_lo[j - 1u64]
+            let th = sub_hi[j - 1u64]
+            let tc = sub_ci[j - 1u64]
+            sub_lo[j - 1u64] = sub_lo[j]
+            sub_hi[j - 1u64] = sub_hi[j]
+            sub_ci[j - 1u64] = sub_ci[j]
+            sub_lo[j] = tl
+            sub_hi[j] = th
+            sub_ci[j] = tc
+            j -= 1u64
+        }
+    }
+    let cursor = lo
+    for k in 0u64..sub_lo.len() {
+        let slo = sub_lo[k]
+        let shi = sub_hi[k]
+        let ci = sub_ci[k]
+        if slo < cursor { continue }
+        if slo > cursor {
+            push_span(mut out, cursor, slo, base_scope)
+        }
+        let c_sc = if !captures[ci].name.is_empty() { captures[ci].name } else { base_scope }
+        if captures[ci].patterns.len() > 0u64 {
+            tokenize_capture_patterns(g, captures[ci].patterns.view_of(), line, slo, shi, c_sc, depth, mut out)
+        } else {
+            push_span(mut out, slo, shi, c_sc)
+        }
+        cursor = shi
+    }
+    if cursor < hi {
+        push_span(mut out, cursor, hi, base_scope)
+    }
+}
+
+/// Returns the active fallback scope name for the current stack.
+priv fn active_scope(g: TmGrammar, stack: [StackFrame]) -> str {
+    if stack.len() == 0u64 { return g.scope_name.clone() }
+    let top = stack[stack.len() - 1u64]
+    if !top.content_scope.is_empty() {
+        top.content_scope.clone()
+    } else if !top.scope.is_empty() {
+        top.scope.clone()
+    } else {
+        g.scope_name.clone()
+    }
+}
+
+/// Tokenizes one line with the compiled TextMate grammar, returning its `TokenSpan`s and updated `LineState`.
+pub fn tokenize_line(g: TmGrammar, line: str, in_state: LineState) -> (Vec<TokenSpan>, LineState) {
+    let out: Vec<TokenSpan> = []
+    let stack = in_state.stack.clone()
+    let total_len = line.len()
+    if total_len == 0u64 {
+        return (move out, LineState { stack: move stack })
+    }
+
+    let tok_len = if total_len > MAX_TOKENIZE_BYTES {
+        line.floor_char_boundary(MAX_TOKENIZE_BYTES)
+    } else {
+        total_len
+    }
+    let sub_v: view str = line[0u64..tok_len]
+    let sub_str = sub_v.to_owned()
+    let line_bytes = std.bytes.of_str(sub_str)
+    let bytes_v = line_bytes.view_of()
+
+    let pos: u64 = 0u64
+    let steps: u64 = 0u64
+
+    // Standard TextMate `begin`/`while` line-start check: validate active `while` frames from
+    // bottom to top. The first `while` frame that fails to match at `pos` pops itself and all frames above it.
+    let wi: u64 = 0u64
+    while wi < stack.len() {
+        let fr = stack[wi]
+        let keep = true
+        if fr.rule_idx < g.rules.len() {
+            match g.rules[fr.rule_idx] {
+                .BeginEnd { name, has_while, while_matcher, while_captures, .. } => {
+                    if has_while {
+                        match while_matcher {
+                            .Some(wm) => {
+                                match wm.find_bytes_at(bytes_v, pos) {
+                                    .Some(sp) => {
+                                        if sp.lo == pos {
+                                            let sc = if !name.is_empty() { name } else { g.scope_name }
+                                            emit_captured_spans(g, sub_str, wm, sp.lo, sp.hi, sc, while_captures.view_of(), 0u64, mut out)
+                                            pos = sp.hi
+                                        } else {
+                                            keep = false
+                                        }
+                                    }
+                                    .None => { keep = false }
+                                }
+                            }
+                            .None => { keep = false }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !keep {
+            while stack.len() > wi {
+                let _ = stack.pop() catch { NotFound => StackFrame { rule_idx: 0u64, scope: "", content_scope: "" } }
+            }
+            break
+        }
+        wi += 1u64
+    }
+
+    while pos < tok_len && steps < MAX_STEPS_PER_LINE {
+        steps += 1u64
+        let best = Candidate { found: false, is_end: false, rule_idx: 0u64, lo: tok_len, hi: tok_len }
+
+        if stack.len() == 0u64 {
+            scan_rule_list(g, g.root_patterns.view_of(), bytes_v, pos, 0u64, mut best)
+        } else {
+            let top = stack[stack.len() - 1u64]
+            if top.rule_idx < g.rules.len() {
+                match g.rules[top.rule_idx] {
+                    .BeginEnd { end_matcher, patterns, .. } => {
+                        // First check `end` pattern of the active BeginEnd frame.
+                        match end_matcher {
+                            .Some(em) => {
+                                match em.find_bytes_at(bytes_v, pos) {
+                                    .Some(sp) => {
+                                        best = Candidate {
+                                            found: true
+                                            is_end: true
+                                            rule_idx: top.rule_idx
+                                            lo: sp.lo
+                                            hi: sp.hi
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                        // Inner rules compete for strictly earlier match positions.
+                        scan_rule_list(g, patterns.view_of(), bytes_v, pos, 0u64, mut best)
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !best.found {
+            push_span(mut out, pos, tok_len, active_scope(g, stack.view_of()))
+            pos = tok_len
+            break
+        }
+
+        // Emit gap before match under active container scope.
+        if best.lo > pos {
+            push_span(mut out, pos, best.lo, active_scope(g, stack.view_of()))
+        }
+
+        if best.is_end {
+            let top_sc = active_scope(g, stack.view_of())
+            if best.rule_idx < g.rules.len() {
+                match g.rules[best.rule_idx] {
+                    .BeginEnd { name, end_matcher, end_captures, .. } => {
+                        let sc = if !name.is_empty() { name.clone() } else { top_sc }
+                        match end_matcher {
+                            .Some(em) => emit_captured_spans(g, sub_str, em, best.lo, best.hi, sc, end_captures.view_of(), 0u64, mut out)
+                            .None => push_span(mut out, best.lo, best.hi, sc)
+                        }
+                    }
+                    _ => push_span(mut out, best.lo, best.hi, top_sc)
+                }
+            }
+            if stack.len() > 0u64 {
+                let _ = stack.pop() catch { NotFound => StackFrame { rule_idx: 0u64, scope: "", content_scope: "" } }
+            }
+            pos = if best.hi > pos { best.hi } else { best.lo + 1u64 }
+        } else {
+            let rid = best.rule_idx
+            match g.rules[rid] {
+                .Match { name, matcher, captures, .. } => {
+                    let sc = if !name.is_empty() { name.clone() } else { active_scope(g, stack.view_of()) }
+                    match matcher {
+                        .Some(m) => emit_captured_spans(g, sub_str, m, best.lo, best.hi, sc, captures.view_of(), 0u64, mut out)
+                        .None => push_span(mut out, best.lo, best.hi, sc)
+                    }
+                    pos = if best.hi > pos { best.hi } else { best.lo + 1u64 }
+                }
+                .BeginEnd { name, content_name, begin_matcher, begin_captures, .. } => {
+                    let sc = if !name.is_empty() { name.clone() } else { active_scope(g, stack.view_of()) }
+                    match begin_matcher {
+                        .Some(bm) => emit_captured_spans(g, sub_str, bm, best.lo, best.hi, sc, begin_captures.view_of(), 0u64, mut out)
+                        .None => push_span(mut out, best.lo, best.hi, sc)
+                    }
+                    if stack.len() < MAX_STACK_DEPTH {
+                        stack.push(StackFrame {
+                            rule_idx: rid
+                            scope: sc
+                            content_scope: content_name.clone()
+                        })
+                    }
+                    pos = if best.hi > pos { best.hi } else { best.lo + 1u64 }
+                }
+                _ => {
+                    pos = if best.hi > pos { best.hi } else { pos + 1u64 }
+                }
+            }
+        }
+    }
+
+    if pos < tok_len {
+        push_span(mut out, pos, tok_len, active_scope(g, stack.view_of()))
+    }
+    if tok_len < total_len {
+        push_span(mut out, tok_len, total_len, active_scope(g, stack.view_of()))
+    }
+
+    // Pop any active BeginEnd frames whose `end` pattern matches at end-of-line (e.g. `$`, `(?:\n|$)`, `\n`),
+    // matching standard TextMate/VS Code line-end semantics so single-line `begin`/`end` rules never leak across lines.
+    let eol_pops: u64 = 0u64
+    let nl_only = std.bytes.of_str("\n")
+    while stack.len() > 0u64 && eol_pops < MAX_STACK_DEPTH {
+        let top = stack[stack.len() - 1u64]
+        let popped = false
+        if top.rule_idx < g.rules.len() {
+            match g.rules[top.rule_idx] {
+                .BeginEnd { end_src, end_matcher, .. } => {
+                    match end_matcher {
+                        .Some(em) => {
+                            if em.find_bytes_at(bytes_v, tok_len).is_some() {
+                                popped = true
+                            } else if end_src == "\\n" || end_src == "\\r?\\n" || end_src == "(?:\\n|$)" {
+                                if em.find_bytes_at(nl_only.view_of(), 0u64).is_some() {
+                                    popped = true
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        if popped {
+            let _ = stack.pop() catch { NotFound => StackFrame { rule_idx: 0u64, scope: "", content_scope: "" } }
+            eol_pops += 1u64
+        } else {
+            break
+        }
+    }
+
+    (move out, LineState { stack: move stack })
+}
+
+/// Returns the TextMate scope name at byte `col` inside a tokenized line.
+pub fn scope_at_col(spans: [TokenSpan], col: u64, fallback: str) -> str {
+    for i in 0u64..spans.len() {
+        if col >= spans[i].start && col < spans[i].end {
+            return spans[i].scope.clone()
+        }
+    }
+    if spans.len() > 0u64 && col == spans[spans.len() - 1u64].end {
+        return spans[spans.len() - 1u64].scope.clone()
+    }
+    fallback.clone()
+}
+
+/// Built-in Blood TextMate grammar (`.tmLanguage.json`).
+pub fn blood_tmlanguage_json() -> str {
+    r##"{
+  "name": "Blood",
+  "scopeName": "source.blood",
+  "fileTypes": ["blood"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#attributes" },
+    { "include": "#strings" },
+    { "include": "#functions" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#constants" },
+    { "include": "#numbers" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.documentation.blood", "match": "///.*$" },
+        { "name": "comment.line.double-slash.blood", "match": "//.*$" }
+      ]
+    },
+    "attributes": {
+      "patterns": [
+        { "name": "meta.attribute.blood", "match": "@[A-Za-z_][A-Za-z0-9_.]*" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.triple.blood",
+          "begin": "\"\"\"",
+          "end": "\"\"\"",
+          "patterns": [
+            { "name": "constant.character.escape.blood", "match": "\\\\." }
+          ]
+        },
+        {
+          "name": "string.quoted.double.blood",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            { "name": "constant.character.escape.blood", "match": "\\\\." },
+            { "name": "variable.other.interpolation.blood", "match": "\\$\\{[^}]+\\}|\\$[A-Za-z_][A-Za-z0-9_]*" }
+          ]
+        },
+        {
+          "name": "string.quoted.single.blood",
+          "match": "'(\\\\.|[^'\\\\])'"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_.]*)",
+          "captures": {
+            "1": { "name": "storage.type.function.blood" },
+            "2": { "name": "entity.name.function.blood" }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.blood",
+          "match": "\\b(if|else|match|for|while|loop|in|return|break|continue|defer|errdefer|try|catch|fail|provide|needs|fails|requires|ensures|is|as)\\b"
+        },
+        {
+          "name": "storage.modifier.blood",
+          "match": "\\b(pub|priv|let|const|mut|move|view|linear|struct|enum|trait|impl|namespace|service|layer|extern|test|type)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.builtin.blood",
+          "match": "\\b(u8|u16|u32|u64|i8|i16|i32|i64|f32|f64|bool|str|buf|Vec|Map|Set|Option|Result|Ordering)\\b"
+        },
+        {
+          "name": "entity.name.type.blood",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        { "name": "constant.language.blood", "match": "\\b(true|false)\\b" }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.hex.blood", "match": "\\b0x[0-9A-Fa-f_]+(?:u8|u16|u32|u64|i64)?\\b" },
+        { "name": "constant.numeric.blood", "match": "\\b[0-9][0-9_]*(?:\\.[0-9_]+)?(?:u8|u16|u32|u64|i32|i64|f32|f64)?\\b" }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.blood", "match": "->|=>|\\.\\.=|\\.\\.|\\?\\?|&&|\\|\\||==|!=|<=|>=|\\+=|-=" }
+      ]
+    }
+  }
+}"##
+}
+
+/// Built-in TypeScript / JavaScript TextMate grammar (`.tmLanguage.json`).
+pub fn typescript_tmlanguage_json() -> str {
+    r##"{
+  "name": "TypeScript",
+  "scopeName": "source.ts",
+  "fileTypes": ["ts", "tsx", "js", "jsx", "mjs"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#decorators" },
+    { "include": "#strings" },
+    { "include": "#declarations" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#constants" },
+    { "include": "#numbers" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.block.ts", "begin": "/\\*", "end": "\\*/" },
+        { "name": "comment.line.double-slash.ts", "match": "//.*$" }
+      ]
+    },
+    "decorators": {
+      "patterns": [
+        { "name": "meta.decorator.ts", "match": "@[A-Za-z_][A-Za-z0-9_]*" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.template.ts",
+          "begin": "`",
+          "end": "`",
+          "patterns": [
+            { "name": "constant.character.escape.ts", "match": "\\\\." },
+            { "name": "variable.other.interpolation.ts", "match": "\\$\\{[^}]+\\}" }
+          ]
+        },
+        {
+          "name": "string.quoted.double.ts",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [{ "name": "constant.character.escape.ts", "match": "\\\\." }]
+        },
+        {
+          "name": "string.quoted.single.ts",
+          "begin": "'",
+          "end": "'",
+          "patterns": [{ "name": "constant.character.escape.ts", "match": "\\\\." }]
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(function|class|interface|type)\\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+          "captures": {
+            "1": { "name": "storage.type.ts" },
+            "2": { "name": "entity.name.function.ts" }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.ts",
+          "match": "\\b(if|else|switch|case|default|for|while|do|break|continue|return|try|catch|finally|throw|await|yield|import|export|from|as|new|typeof|instanceof|in|of)\\b"
+        },
+        {
+          "name": "storage.modifier.ts",
+          "match": "\\b(const|let|var|async|function|class|interface|type|enum|extends|implements|public|private|protected|readonly|static)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        { "name": "support.type.builtin.ts", "match": "\\b(string|number|boolean|void|never|unknown|any|object|Promise|Record|Array|Map|Set)\\b" },
+        { "name": "entity.name.type.ts", "match": "\\b[A-Z][A-Za-z0-9_]*\\b" }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        { "name": "constant.language.ts", "match": "\\b(true|false|null|undefined|this|super)\\b" }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.hex.ts", "match": "\\b0x[0-9A-Fa-f_]+n?\\b" },
+        { "name": "constant.numeric.ts", "match": "\\b[0-9][0-9_]*(?:\\.[0-9_]+)?\\b" }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.ts", "match": "=>|===|!==|==|!=|<=|>=|\\?\\?|&&|\\|\\|" }
+      ]
+    }
+  }
+}"##
+}
+
+/// Built-in Rust TextMate grammar (`.tmLanguage.json`).
+pub fn rust_tmlanguage_json() -> str {
+    r##"{
+  "name": "Rust",
+  "scopeName": "source.rust",
+  "fileTypes": ["rs"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#attributes" },
+    { "include": "#strings" },
+    { "include": "#functions" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#numbers" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.block.rust", "begin": "/\\*", "end": "\\*/" },
+        { "name": "comment.line.double-slash.rust", "match": "//.*$" }
+      ]
+    },
+    "attributes": {
+      "patterns": [
+        { "name": "meta.attribute.rust", "match": "#!?\\[[^\\]]*\\]" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.rust",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [{ "name": "constant.character.escape.rust", "match": "\\\\." }]
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.function.rust" },
+            "2": { "name": "entity.name.function.rust" }
+          }
+        },
+        { "name": "entity.name.function.macro.rust", "match": "\\b[a-z_][a-z0-9_]*!" }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        { "name": "keyword.control.rust", "match": "\\b(if|else|match|for|while|loop|in|return|break|continue|async|await|where|use|mod|as)\\b" },
+        { "name": "storage.modifier.rust", "match": "\\b(pub|let|mut|const|static|struct|enum|trait|impl|type|unsafe|ref|move|dyn)\\b" },
+        { "name": "constant.language.rust", "match": "\\b(true|false|self|Self)\\b" }
+      ]
+    },
+    "types": {
+      "patterns": [
+        { "name": "support.type.builtin.rust", "match": "\\b(u8|u16|u32|u64|usize|i8|i16|i32|i64|isize|f32|f64|bool|str|String|Vec|Option|Result|Box|Arc)\\b" },
+        { "name": "entity.name.type.rust", "match": "\\b[A-Z][A-Za-z0-9_]*\\b" }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.rust", "match": "\\b(?:0x[0-9A-Fa-f_]+|[0-9][0-9_]*(?:\\.[0-9_]+)?)\\b" }
+      ]
+    }
+  }
+}"##
+}
+
+/// Built-in Python TextMate grammar (`.tmLanguage.json`).
+pub fn python_tmlanguage_json() -> str {
+    r##"{
+  "name": "Python",
+  "scopeName": "source.python",
+  "fileTypes": ["py", "pyi"],
+  "patterns": [
+    { "name": "comment.line.number-sign.python", "match": "#.*$" },
+    { "name": "meta.decorator.python", "match": "@[A-Za-z_][A-Za-z0-9_.]*" },
+    {
+      "name": "string.quoted.triple.python",
+      "begin": "\"\"\"",
+      "end": "\"\"\"",
+      "patterns": [{ "name": "constant.character.escape.python", "match": "\\\\." }]
+    },
+    {
+      "name": "string.quoted.double.python",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [{ "name": "constant.character.escape.python", "match": "\\\\." }]
+    },
+    {
+      "name": "string.quoted.single.python",
+      "begin": "'",
+      "end": "'",
+      "patterns": [{ "name": "constant.character.escape.python", "match": "\\\\." }]
+    },
+    {
+      "match": "\\b(def|class)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "captures": {
+        "1": { "name": "storage.type.python" },
+        "2": { "name": "entity.name.function.python" }
+      }
+    },
+    { "name": "keyword.control.python", "match": "\\b(if|elif|else|for|while|in|return|yield|break|continue|pass|try|except|finally|raise|with|as|import|from|async|await|lambda|and|or|not|is)\\b" },
+    { "name": "constant.language.python", "match": "\\b(True|False|None|self)\\b" },
+    { "name": "support.type.builtin.python", "match": "\\b(int|float|str|bool|list|dict|set|tuple|bytes|Any|Optional)\\b" },
+    { "name": "constant.numeric.python", "match": "\\b(?:0x[0-9A-Fa-f_]+|[0-9][0-9_]*(?:\\.[0-9_]+)?)\\b" }
+  ]
+}"##
+}
+
+/// Built-in JSON TextMate grammar (`.tmLanguage.json`).
+pub fn json_tmlanguage_json() -> str {
+    r##"{
+  "name": "JSON",
+  "scopeName": "source.json",
+  "fileTypes": ["json", "tmLanguage.json", "jsonl"],
+  "patterns": [
+    {
+      "match": "(\"(?:\\\\.|[^\"\\\\])*\")\\s*(:)",
+      "captures": {
+        "1": { "name": "support.type.property-name.json" },
+        "2": { "name": "punctuation.separator.dictionary.key-value.json" }
+      }
+    },
+    {
+      "name": "string.quoted.double.json",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [{ "name": "constant.character.escape.json", "match": "\\\\." }]
+    },
+    { "name": "constant.language.json", "match": "\\b(true|false|null)\\b" },
+    { "name": "constant.numeric.json", "match": "-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?" },
+    { "name": "punctuation.definition.json", "match": "[{}\\[\\],]" }
+  ]
+}"##
+}
+
+/// Built-in C / C++ TextMate grammar (`.tmLanguage.json`).
+pub fn c_tmlanguage_json() -> str {
+    r##"{
+  "name": "C / C++",
+  "scopeName": "source.c",
+  "fileTypes": ["c", "h", "cpp", "hpp", "cc", "cxx"],
+  "patterns": [
+    { "name": "comment.block.c", "begin": "/\\*", "end": "\\*/" },
+    { "name": "comment.line.double-slash.c", "match": "//.*$" },
+    { "name": "meta.preprocessor.c", "match": "^\\s*#[A-Za-z_][A-Za-z0-9_]*" },
+    {
+      "name": "string.quoted.double.c",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [{ "name": "constant.character.escape.c", "match": "\\\\." }]
+    },
+    { "name": "keyword.control.c", "match": "\\b(if|else|switch|case|default|for|while|do|break|continue|return|goto|sizeof|namespace|using|template|typename)\\b" },
+    { "name": "storage.type.c", "match": "\\b(void|char|short|int|long|float|double|signed|unsigned|bool|auto|const|static|extern|inline|struct|union|enum|class|typedef|uint8_t|uint32_t|uint64_t|int64_t|size_t)\\b" },
+    { "name": "constant.language.c", "match": "\\b(true|false|NULL|nullptr)\\b" },
+    { "name": "constant.numeric.c", "match": "\\b(?:0x[0-9A-Fa-f]+|[0-9]+(?:\\.[0-9]+)?)\\b" }
+  ]
+}"##
+}
+
+/// Built-in Markdown TextMate grammar (`.tmLanguage.json`).
+pub fn markdown_tmlanguage_json() -> str {
+    r##"{
+  "name": "Markdown",
+  "scopeName": "text.html.markdown",
+  "fileTypes": ["md", "markdown"],
+  "patterns": [
+    { "name": "markup.heading.markdown", "match": "^#{1,6}\\s+.*$" },
+    { "name": "string.fenced.markdown", "begin": "^```", "end": "^```" },
+    { "name": "string.inline.markdown", "match": "`[^`]+`" },
+    { "name": "markup.bold.markdown", "match": "\\*\\*[^*]+\\*\\*" },
+    { "name": "markup.italic.markdown", "match": "\\*[^*]+\\*" },
+    { "name": "entity.name.function.link.markdown", "match": "\\[[^\\]]+\\]\\([^)]+\\)" },
+    { "name": "comment.quote.markdown", "match": "^>.*$" }
+  ]
+}"##
+}
+
+/// Built-in Structured Log TextMate grammar (`.tmLanguage.json`) — ideal for huge 50–100+ MB server logs!
+pub fn log_tmlanguage_json() -> str {
+    r##"{
+  "name": "Log File",
+  "scopeName": "text.log",
+  "fileTypes": ["log"],
+  "patterns": [
+    { "name": "log.date.iso", "match": "\\b[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?Z?\\b" },
+    { "name": "log.error.level", "match": "\\b(ERROR|FATAL|CRITICAL|PANIC|FAIL)\\b" },
+    { "name": "log.warning.level", "match": "\\b(WARN|WARNING|RETRY|TIMEOUT)\\b" },
+    { "name": "log.info.level", "match": "\\b(INFO|OK|READY|COMMIT)\\b" },
+    { "name": "comment.debug.level", "match": "\\b(DEBUG|TRACE)\\b" },
+    { "name": "entity.name.tag.component.log", "match": "\\[[A-Za-z0-9_.:/-]+\\]" },
+    {
+      "match": "\\b([A-Za-z_][A-Za-z0-9_.-]*)(=)",
+      "captures": {
+        "1": { "name": "support.type.property-name.log" },
+        "2": { "name": "punctuation.separator.log" }
+      }
+    },
+    { "name": "string.quoted.double.log", "match": "\"[^\"]*\"" },
+    { "name": "constant.numeric.hex.log", "match": "\\b0x[0-9A-Fa-f]+\\b" },
+    { "name": "constant.numeric.ip.log", "match": "\\b[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}(?::[0-9]+)?\\b" },
+    { "name": "constant.numeric.log", "match": "\\b[0-9]+(?:\\.[0-9]+)?(?:ms|us|ns|s|MB|KB|B|%)?\\b" }
+  ]
+}"##
+}
+
+/// Built-in C# grammar (`.tmLanguage.json`, zero skipped rules — seamlessly overridable by upstream VS Code `source.cs`).
+pub fn csharp_tmlanguage_json() -> str {
+    r##"{
+  "name": "C#",
+  "scopeName": "source.cs",
+  "fileTypes": ["cs", "csx", "cake"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#preprocessor" },
+    { "include": "#strings" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#functions" },
+    { "include": "#constants" },
+    { "include": "#numbers" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.block.cs", "begin": "/\\*", "end": "\\*/" },
+        {
+          "name": "comment.block.documentation.cs",
+          "begin": "///",
+          "end": "$",
+          "patterns": [
+            { "name": "entity.name.tag.xml.cs", "match": "</?[A-Za-z_][A-Za-z0-9_:-]*(?:\\s+[^>]*)?/?>" }
+          ]
+        },
+        { "name": "comment.line.double-slash.cs", "match": "//.*$" }
+      ]
+    },
+    "preprocessor": {
+      "patterns": [
+        { "name": "meta.preprocessor.cs", "match": "^\\s*#\\s*(?:if|else|elif|endif|region|endregion|define|undef|nullable|pragma|warning|error)\\b.*$" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        { "name": "string.quoted.double.verbatim.cs", "match": "@\"(?:[^\"]|\"\")*\"" },
+        {
+          "name": "string.quoted.double.cs",
+          "begin": "\\$?\"",
+          "end": "\"|$",
+          "patterns": [
+            { "name": "constant.character.escape.cs", "match": "\\\\." }
+          ]
+        },
+        { "name": "string.quoted.single.cs", "match": "'(?:[^'\\\\]|\\\\.)*'" }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        { "name": "keyword.control.cs", "match": "\\b(using|namespace|if|else|switch|case|default|for|foreach|while|do|break|continue|return|yield|throw|try|catch|finally|await|lock|checked|unchecked|goto|where|when|from|select|in|is|as|new|typeof|sizeof|nameof|stackalloc|with)\\b" },
+        { "name": "storage.modifier.cs", "match": "\\b(public|private|protected|internal|static|readonly|const|volatile|virtual|override|abstract|sealed|partial|extern|async|unsafe|ref|out|params|required|file|scoped|get|set|init|add|remove)\\b" },
+        { "name": "storage.type.cs", "match": "\\b(class|struct|interface|enum|record|delegate|event|operator|implicit|explicit|var|dynamic|void|bool|byte|sbyte|char|decimal|double|float|int|uint|nint|nuint|long|ulong|short|ushort|object|string)\\b" }
+      ]
+    },
+    "types": {
+      "patterns": [
+        { "name": "entity.name.type.cs", "match": "\\b[A-Z][A-Za-z0-9_]*\\b" }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*\\(",
+          "captures": {
+            "1": { "name": "entity.name.function.cs" }
+          }
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        { "name": "constant.language.cs", "match": "\\b(true|false|null|this|base|value)\\b" }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.hex.cs", "match": "\\b0[xX][0-9A-Fa-f_]+[uUlL]*\\b" },
+        { "name": "constant.numeric.cs", "match": "\\b[0-9][0-9_]*(?:\\.[0-9_]+)?(?:[eE][+-]?[0-9_]+)?[fFdDmMuUlL]*\\b" }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.cs", "match": "=>|\\?\\?=?|\\?\\.|==|!=|<=|>=|&&|\\|\\||\\+\\+|--|[+\\-*/%&|^~!<>?=]" }
+      ]
+    }
+  }
+}"##
+}
+
+/// Built-in Go grammar (`.tmLanguage.json`, zero skipped rules — seamlessly overridable by upstream VS Code `source.go`).
+pub fn go_tmlanguage_json() -> str {
+    r##"{
+  "name": "Go",
+  "scopeName": "source.go",
+  "fileTypes": ["go"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#functions" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#constants" },
+    { "include": "#numbers" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.block.go", "begin": "/\\*", "end": "\\*/" },
+        { "name": "comment.line.double-slash.go", "match": "//.*$" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        { "name": "string.quoted.raw.go", "begin": "`", "end": "`" },
+        {
+          "name": "string.quoted.double.go",
+          "begin": "\"",
+          "end": "\"|$",
+          "patterns": [
+            { "name": "constant.character.escape.go", "match": "\\\\." }
+          ]
+        },
+        { "name": "string.quoted.rune.go", "match": "'(?:[^'\\\\]|\\\\.)*'" }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "match": "\\b(func)\\s+(?:\\([^)]*\\)\\s+)?([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.function.go" },
+            "2": { "name": "entity.name.function.go" }
+          }
+        },
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*\\(",
+          "captures": {
+            "1": { "name": "entity.name.function.go" }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        { "name": "keyword.control.go", "match": "\\b(package|import|if|else|switch|case|default|for|range|select|go|defer|return|break|continue|goto|fallthrough)\\b" },
+        { "name": "storage.type.go", "match": "\\b(func|type|struct|interface|map|chan|var|const)\\b" }
+      ]
+    },
+    "types": {
+      "patterns": [
+        { "name": "support.type.builtin.go", "match": "\\b(bool|byte|complex64|complex128|error|float32|float64|int|int8|int16|int32|int64|rune|string|uint|uint8|uint16|uint32|uint64|uintptr|any|comparable)\\b" },
+        { "name": "entity.name.type.go", "match": "\\b[A-Z][A-Za-z0-9_]*\\b" }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        { "name": "constant.language.go", "match": "\\b(true|false|nil|iota)\\b" }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.hex.go", "match": "\\b0[xX][0-9A-Fa-f_]+\\b" },
+        { "name": "constant.numeric.go", "match": "\\b[0-9][0-9_]*(?:\\.[0-9_]+)?(?:[eE][+-]?[0-9_]+)?i?\\b" }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.go", "match": ":=|<-|\\.\\.\\.|==|!=|<=|>=|&&|\\|\\||\\+\\+|--|[+\\-*/%&|^!<>=]" }
+      ]
+    }
+  }
+}"##
+}
+
+/// Built-in Java grammar (`.tmLanguage.json`, zero skipped rules).
+pub fn java_tmlanguage_json() -> str {
+    r##"{
+  "name": "Java",
+  "scopeName": "source.java",
+  "fileTypes": ["java"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#annotations" },
+    { "include": "#strings" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#functions" },
+    { "include": "#constants" },
+    { "include": "#numbers" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.block.javadoc.java", "begin": "/\\*\\*", "end": "\\*/" },
+        { "name": "comment.block.java", "begin": "/\\*", "end": "\\*/" },
+        { "name": "comment.line.double-slash.java", "match": "//.*$" }
+      ]
+    },
+    "annotations": {
+      "patterns": [
+        { "name": "meta.decorator.java", "match": "@[A-Za-z_][A-Za-z0-9_.]*" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        { "name": "string.quoted.triple.java", "begin": "\"\"\"", "end": "\"\"\"" },
+        {
+          "name": "string.quoted.double.java",
+          "begin": "\"",
+          "end": "\"|$",
+          "patterns": [
+            { "name": "constant.character.escape.java", "match": "\\\\." }
+          ]
+        },
+        { "name": "string.quoted.single.java", "match": "'(?:[^'\\\\]|\\\\.)*'" }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        { "name": "keyword.control.java", "match": "\\b(package|import|if|else|switch|case|default|for|while|do|break|continue|return|throw|throws|try|catch|finally|new|instanceof|assert|yield|when)\\b" },
+        { "name": "storage.modifier.java", "match": "\\b(public|private|protected|static|final|abstract|synchronized|volatile|transient|native|strictfp|sealed|non-sealed|permits|extends|implements)\\b" },
+        { "name": "storage.type.java", "match": "\\b(class|interface|enum|record|void|boolean|byte|short|int|long|char|float|double|var)\\b" }
+      ]
+    },
+    "types": {
+      "patterns": [
+        { "name": "entity.name.type.java", "match": "\\b[A-Z][A-Za-z0-9_]*\\b" }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*\\(",
+          "captures": { "1": { "name": "entity.name.function.java" } }
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        { "name": "constant.language.java", "match": "\\b(true|false|null|this|super)\\b" }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.hex.java", "match": "\\b0[xX][0-9A-Fa-f_]+[lL]?\\b" },
+        { "name": "constant.numeric.java", "match": "\\b[0-9][0-9_]*(?:\\.[0-9_]+)?(?:[eE][+-]?[0-9_]+)?[fFdDlL]?\\b" }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.java", "match": "->|::|==|!=|<=|>=|&&|\\|\\||\\+\\+|--|[+\\-*/%&|^~!<>?=]" }
+      ]
+    }
+  }
+}"##
+}
+
+/// Built-in Swift grammar (`.tmLanguage.json`, zero skipped rules).
+pub fn swift_tmlanguage_json() -> str {
+    r##"{
+  "name": "Swift",
+  "scopeName": "source.swift",
+  "fileTypes": ["swift"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#attributes" },
+    { "include": "#strings" },
+    { "include": "#functions" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#constants" },
+    { "include": "#numbers" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.block.swift", "begin": "/\\*", "end": "\\*/" },
+        { "name": "comment.line.documentation.swift", "match": "///.*$" },
+        { "name": "comment.line.double-slash.swift", "match": "//.*$" }
+      ]
+    },
+    "attributes": {
+      "patterns": [
+        { "name": "meta.attribute.swift", "match": "@[A-Za-z_][A-Za-z0-9_]*" },
+        { "name": "meta.preprocessor.swift", "match": "#(?:if|elseif|else|endif|available|selector|keyPath|file|line|function|warning|error)\\b" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        { "name": "string.quoted.triple.swift", "begin": "\"\"\"", "end": "\"\"\"" },
+        {
+          "name": "string.quoted.double.swift",
+          "begin": "\"",
+          "end": "\"|$",
+          "patterns": [
+            { "name": "constant.character.escape.swift", "match": "\\\\." }
+          ]
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "match": "\\b(func)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.function.swift" },
+            "2": { "name": "entity.name.function.swift" }
+          }
+        },
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*\\(",
+          "captures": { "1": { "name": "entity.name.function.swift" } }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        { "name": "keyword.control.swift", "match": "\\b(import|if|else|guard|switch|case|default|for|in|while|repeat|break|continue|fallthrough|return|throw|throws|rethrows|try|catch|async|await|defer|where|do|as|is)\\b" },
+        { "name": "storage.modifier.swift", "match": "\\b(public|private|fileprivate|internal|open|static|final|override|mutating|nonmutating|weak|unowned|lazy|indirect|convenience|required|optional|inout|some|any|consuming|borrowing|sending)\\b" },
+        { "name": "storage.type.swift", "match": "\\b(func|let|var|struct|class|enum|protocol|extension|actor|init|deinit|subscript|typealias|associatedtype|operator|precedencegroup|macro)\\b" }
+      ]
+    },
+    "types": {
+      "patterns": [
+        { "name": "entity.name.type.swift", "match": "\\b[A-Z][A-Za-z0-9_]*\\b" }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        { "name": "constant.language.swift", "match": "\\b(true|false|nil|self|Self|super)\\b" }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.hex.swift", "match": "\\b0x[0-9A-Fa-f_]+\\b" },
+        { "name": "constant.numeric.swift", "match": "\\b[0-9][0-9_]*(?:\\.[0-9_]+)?(?:[eE][+-]?[0-9_]+)?\\b" }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.swift", "match": "->|\\?\\?|\\.\\.\\.|\\.\\.<|==|!=|<=|>=|&&|\\|\\||[+\\-*/%&|^~!<>?=]" }
+      ]
+    }
+  }
+}"##
+}
+
+/// Built-in SQL grammar (`.tmLanguage.json`, case-insensitive keywords, zero skipped rules).
+pub fn sql_tmlanguage_json() -> str {
+    r##"{
+  "name": "SQL",
+  "scopeName": "source.sql",
+  "fileTypes": ["sql"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#params" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#functions" },
+    { "include": "#constants" },
+    { "include": "#numbers" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.block.sql", "begin": "/\\*", "end": "\\*/" },
+        { "name": "comment.line.double-dash.sql", "match": "--.*$" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        { "name": "string.quoted.single.sql", "match": "'(?:[^']|'')*'" },
+        { "name": "string.quoted.double.sql", "match": "\"(?:[^\"]|\"\")*\"" }
+      ]
+    },
+    "params": {
+      "patterns": [
+        { "name": "variable.parameter.sql", "match": "(?:\\$[0-9]+|:[A-Za-z_][A-Za-z0-9_]*|@[A-Za-z_][A-Za-z0-9_]*)" }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        { "name": "keyword.other.DML.sql", "match": "(?i)\\b(SELECT|DISTINCT|FROM|WHERE|JOIN|INNER|LEFT|RIGHT|FULL|OUTER|CROSS|ON|USING|GROUP|BY|HAVING|ORDER|ASC|DESC|LIMIT|OFFSET|FETCH|INSERT|INTO|VALUES|UPDATE|SET|DELETE|MERGE|RETURNING|WITH|RECURSIVE|UNION|INTERSECT|EXCEPT|ALL|AS|AND|OR|NOT|IN|IS|LIKE|ILIKE|BETWEEN|EXISTS|CASE|WHEN|THEN|ELSE|END|OVER|PARTITION|WINDOW|FILTER)\\b" },
+        { "name": "storage.modifier.sql", "match": "(?i)\\b(CREATE|ALTER|DROP|TRUNCATE|TABLE|VIEW|MATERIALIZED|INDEX|UNIQUE|PRIMARY|FOREIGN|KEY|REFERENCES|CONSTRAINT|DEFAULT|CHECK|CASCADE|RESTRICT|IF|BEGIN|COMMIT|ROLLBACK|TRANSACTION|SAVEPOINT|EXPLAIN|ANALYZE|VACUUM|PRAGMA|GRANT|REVOKE|TRIGGER|FUNCTION|PROCEDURE|SCHEMA|DATABASE|TEMP|TEMPORARY|AUTOINCREMENT|GENERATED|ALWAYS|STORED)\\b" }
+      ]
+    },
+    "types": {
+      "patterns": [
+        { "name": "support.type.builtin.sql", "match": "(?i)\\b(INT|INTEGER|BIGINT|SMALLINT|TINYINT|SERIAL|BIGSERIAL|NUMERIC|DECIMAL|REAL|FLOAT|DOUBLE|BOOLEAN|BOOL|CHAR|VARCHAR|NVARCHAR|TEXT|BLOB|BYTEA|UUID|DATE|TIME|TIMESTAMP|TIMESTAMPTZ|INTERVAL|JSON|JSONB|XML|INET|CIDR|ARRAY)\\b" }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*\\(",
+          "captures": { "1": { "name": "support.function.sql" } }
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        { "name": "constant.language.sql", "match": "(?i)\\b(TRUE|FALSE|NULL|CURRENT_TIMESTAMP|CURRENT_DATE|CURRENT_TIME)\\b" }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.sql", "match": "\\b[0-9]+(?:\\.[0-9]+)?\\b" }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.sql", "match": "!=|<>|<=|>=|\\|\\||::|->>|->|[+\\-*/%=<>]" }
+      ]
+    }
+  }
+}"##
+}
+
+/// Built-in Shell / Bash / Zsh grammar (`.tmLanguage.json`, zero skipped rules).
+pub fn shell_tmlanguage_json() -> str {
+    r##"{
+  "name": "Shell",
+  "scopeName": "source.shell",
+  "fileTypes": ["sh", "bash", "zsh", "ksh"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#variables" },
+    { "include": "#keywords" },
+    { "include": "#builtins" },
+    { "include": "#numbers" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "meta.preprocessor.shebang.shell", "match": "^#!.*$" },
+        { "name": "comment.line.number-sign.shell", "match": "#.*$" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        { "name": "string.quoted.single.shell", "match": "'[^']*'" },
+        {
+          "name": "string.quoted.double.shell",
+          "begin": "\"",
+          "end": "\"|$",
+          "patterns": [
+            { "name": "constant.character.escape.shell", "match": "\\\\." },
+            { "name": "variable.other.shell", "match": "\\$(?:\\{[^}]*\\}|[A-Za-z_][A-Za-z0-9_]*|[0-9@#?*!$])" }
+          ]
+        }
+      ]
+    },
+    "variables": {
+      "patterns": [
+        { "name": "variable.other.shell", "match": "\\$(?:\\{[^}]*\\}|[A-Za-z_][A-Za-z0-9_]*|[0-9@#?*!$])" },
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)(=)",
+          "captures": {
+            "1": { "name": "variable.other.assignment.shell" },
+            "2": { "name": "keyword.operator.assignment.shell" }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        { "name": "keyword.control.shell", "match": "\\b(if|then|elif|else|fi|for|in|do|done|while|until|case|esac|select|function|return|break|continue|exit|trap)\\b" },
+        { "name": "storage.modifier.shell", "match": "\\b(local|export|readonly|declare|typeset|unset|shift|source)\\b" }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        { "name": "support.function.builtin.shell", "match": "\\b(echo|printf|cd|pwd|ls|cat|grep|rg|sed|awk|find|xargs|mkdir|rm|cp|mv|chmod|chown|curl|git|test|set|env|exec|eval|read|true|false)\\b" }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.shell", "match": "\\b[0-9]+\\b" }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.shell", "match": "&&|\\|\\||;;|>>|<<|2>&1|[|&;<>()\\[\\]]" }
+      ]
+    }
+  }
+}"##
+}
+
+/// Built-in YAML grammar (`.tmLanguage.json`, zero skipped rules).
+pub fn yaml_tmlanguage_json() -> str {
+    r##"{
+  "name": "YAML",
+  "scopeName": "source.yaml",
+  "fileTypes": ["yml", "yaml"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#docmarkers" },
+    { "include": "#anchors" },
+    { "include": "#keys" },
+    { "include": "#strings" },
+    { "include": "#constants" },
+    { "include": "#numbers" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.number-sign.yaml", "match": "#.*$" }
+      ]
+    },
+    "docmarkers": {
+      "patterns": [
+        { "name": "keyword.control.document.yaml", "match": "^(?:---|\\.\\.\\.)\\s*$" }
+      ]
+    },
+    "anchors": {
+      "patterns": [
+        { "name": "meta.attribute.anchor.yaml", "match": "[&*][A-Za-z0-9_.-]+" },
+        { "name": "entity.name.type.tag.yaml", "match": "!!?[A-Za-z0-9_:/.-]+" }
+      ]
+    },
+    "keys": {
+      "patterns": [
+        {
+          "match": "^(\\s*-?\\s*)([A-Za-z0-9_./-]+)(\\s*:)(?:\\s|$)",
+          "captures": {
+            "2": { "name": "support.type.property-name.yaml" },
+            "3": { "name": "punctuation.separator.key-value.yaml" }
+          }
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.yaml",
+          "begin": "\"",
+          "end": "\"|$",
+          "patterns": [
+            { "name": "constant.character.escape.yaml", "match": "\\\\." }
+          ]
+        },
+        { "name": "string.quoted.single.yaml", "match": "'(?:[^']|'')*'" }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        { "name": "constant.language.yaml", "match": "\\b(true|false|True|False|TRUE|FALSE|null|Null|NULL|yes|no|on|off)\\b" }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.other.timestamp.yaml", "match": "\\b[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})?)?\\b" },
+        { "name": "constant.numeric.yaml", "match": "\\b-?(?:0x[0-9A-Fa-f]+|[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\\b" }
+      ]
+    }
+  }
+}"##
+}
+
+/// Built-in HTML grammar (`.tmLanguage.json`, zero skipped rules).
+pub fn html_tmlanguage_json() -> str {
+    r##"{
+  "name": "HTML",
+  "scopeName": "text.html.basic",
+  "fileTypes": ["html", "htm", "xhtml"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#doctype" },
+    { "include": "#entities" },
+    { "include": "#tags" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.block.html", "begin": "<!--", "end": "-->" }
+      ]
+    },
+    "doctype": {
+      "patterns": [
+        { "name": "meta.preprocessor.doctype.html", "match": "<!DOCTYPE[^>]*>" }
+      ]
+    },
+    "entities": {
+      "patterns": [
+        { "name": "constant.character.escape.html", "match": "&(?:#[0-9]+|#x[0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]+);" }
+      ]
+    },
+    "tags": {
+      "patterns": [
+        {
+          "begin": "(</?)([A-Za-z][A-Za-z0-9:-]*)",
+          "beginCaptures": {
+            "1": { "name": "punctuation.definition.tag.begin.html" },
+            "2": { "name": "entity.name.tag.html" }
+          },
+          "end": "/?>",
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.tag.end.html" }
+          },
+          "patterns": [
+            { "name": "string.quoted.double.html", "match": "\"[^\"]*\"" },
+            { "name": "string.quoted.single.html", "match": "'[^']*'" },
+            { "name": "entity.other.attribute-name.html", "match": "\\b[A-Za-z_:][A-Za-z0-9_.:-]*\\b" },
+            { "name": "punctuation.separator.key-value.html", "match": "=" }
+          ]
+        }
+      ]
+    }
+  }
+}"##
+}
+
+/// Built-in XML grammar (`.tmLanguage.json`, zero skipped rules).
+pub fn xml_tmlanguage_json() -> str {
+    r##"{
+  "name": "XML",
+  "scopeName": "text.xml",
+  "fileTypes": ["xml", "svg", "csproj", "fsproj", "props", "targets", "plist", "xaml"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#cdata" },
+    { "include": "#prolog" },
+    { "include": "#entities" },
+    { "include": "#tags" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.block.xml", "begin": "<!--", "end": "-->" }
+      ]
+    },
+    "cdata": {
+      "patterns": [
+        { "name": "string.unquoted.cdata.xml", "begin": "<!\\[CDATA\\[", "end": "\\]\\]>" }
+      ]
+    },
+    "prolog": {
+      "patterns": [
+        { "name": "meta.preprocessor.xml", "match": "<\\?xml[^>]*\\?>" },
+        { "name": "meta.preprocessor.doctype.xml", "match": "<!DOCTYPE[^>]*>" }
+      ]
+    },
+    "entities": {
+      "patterns": [
+        { "name": "constant.character.escape.xml", "match": "&(?:#[0-9]+|#x[0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]+);" }
+      ]
+    },
+    "tags": {
+      "patterns": [
+        {
+          "begin": "(</?)([A-Za-z_][A-Za-z0-9_.:-]*)",
+          "beginCaptures": {
+            "1": { "name": "punctuation.definition.tag.begin.xml" },
+            "2": { "name": "entity.name.tag.xml" }
+          },
+          "end": "/?>",
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.tag.end.xml" }
+          },
+          "patterns": [
+            { "name": "string.quoted.double.xml", "match": "\"[^\"]*\"" },
+            { "name": "string.quoted.single.xml", "match": "'[^']*'" },
+            { "name": "entity.other.attribute-name.xml", "match": "\\b[A-Za-z_][A-Za-z0-9_.:-]*\\b" },
+            { "name": "punctuation.separator.key-value.xml", "match": "=" }
+          ]
+        }
+      ]
+    }
+  }
+}"##
+}
+
+/// Built-in Plain Text fallback grammar.
+pub fn plain_tmlanguage_json() -> str {
+    r##"{
+  "name": "Plain Text",
+  "scopeName": "text.plain",
+  "fileTypes": ["txt"],
+  "patterns": []
+}"##
+}
+
+/// Returns true if `scope_name` is already covered by one of BloodPad's 18 built-in grammars.
+pub fn is_builtin_scope(scope_name: str) -> bool {
+    let sc = scope_name.lower()
+    sc == "source.blood"
+        || sc == "source.ts"
+        || sc == "source.tsx"
+        || sc == "source.js"
+        || sc == "source.jsx"
+        || sc == "source.rust"
+        || sc == "source.python"
+        || sc == "source.json"
+        || sc == "source.json.comments"
+        || sc == "source.c"
+        || sc == "source.cpp"
+        || sc == "source.c++"
+        || sc == "source.cs"
+        || sc == "source.go"
+        || sc == "source.java"
+        || sc == "source.swift"
+        || sc == "source.sql"
+        || sc == "source.shell"
+        || sc == "source.yaml"
+        || sc == "text.html.basic"
+        || sc == "text.xml"
+        || sc == "text.html.markdown"
+        || sc == "text.log"
+        || sc == "text.plain"
+}
+
+/// Builds the default registry of 18 built-in `.tmLanguage.json` grammars:
+/// Blood, TypeScript, Rust, Python, JSON, C/C++, C#, Go, Java, Swift, SQL, Shell, YAML, HTML, XML, Markdown, Log File, Plain Text.
+pub fn builtin_grammars() -> Vec<TmGrammar> {
+    let raw_list: Vec<str> = [
+        blood_tmlanguage_json(),
+        typescript_tmlanguage_json(),
+        rust_tmlanguage_json(),
+        python_tmlanguage_json(),
+        json_tmlanguage_json(),
+        c_tmlanguage_json(),
+        csharp_tmlanguage_json(),
+        go_tmlanguage_json(),
+        java_tmlanguage_json(),
+        swift_tmlanguage_json(),
+        sql_tmlanguage_json(),
+        shell_tmlanguage_json(),
+        yaml_tmlanguage_json(),
+        html_tmlanguage_json(),
+        xml_tmlanguage_json(),
+        markdown_tmlanguage_json(),
+        log_tmlanguage_json(),
+        plain_tmlanguage_json(),
+    ]
+    let out: Vec<TmGrammar> = []
+    for i in 0u64..raw_list.len() {
+        match parse_tmlanguage_json(raw_list[i]) {
+            .Ok(g) => {
+                g.is_builtin = true
+                g.source_path = ""
+                out.push(move g)
+            }
+            .Err(_) => {}
+        }
+    }
+    move out
+}
+
+/// Detects the best matching grammar index in `grammars` for a filename or path.
+/// Supports both extension matching (`"rs"`, `"ts"`) and exact filenames (`"Dockerfile"`, `"Makefile"`, `"Cargo.toml"`).
+pub fn detect_grammar_index(grammars: [TmGrammar], filename: str) -> u64 {
+    let lower = filename.lower()
+    // Extract basename for exact filename matches (e.g. `Dockerfile`, `Makefile`).
+    let base = lower.clone()
+    let k = lower.len()
+    while k > 0u64 {
+        let b = lower.byte(k - 1u64)
+        if b == '/' || b == '\\' {
+            let bv: view str = lower[k..lower.len()]
+            base = bv.to_owned()
+            break
+        }
+        k -= 1u64
+    }
+    for gi in 0u64..grammars.len() {
+        let fts = grammars[gi].file_types.view_of()
+        for fi in 0u64..fts.len() {
+            let ext = fts[fi].lower()
+            if ext.is_empty() { continue }
+            if base == ext {
+                return gi
+            }
+            let suffix = ".$ext"
+            if lower.ends_with(suffix) {
+                return gi
+            }
+        }
+    }
+    // Fallback to Plain Text (`text.plain`) if present, else last grammar.
+    for gi in 0u64..grammars.len() {
+        if grammars[gi].scope_name == "text.plain" {
+            return gi
+        }
+    }
+    if grammars.len() > 0u64 { grammars.len() - 1u64 } else { 0u64 }
+}

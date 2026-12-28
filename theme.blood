@@ -1,0 +1,1015 @@
+namespace bloodpad.theme
+
+/// Curated BloodPad editor themes: 6 classic matte themes (incl. GitHub Black) + 7 hardware-accelerated GPU animated themes.
+@derive(Copy, Eq, Hash, Show)
+pub enum ThemeId {
+    ObsidianDark
+    GitHubBlack
+    BloodCrimson
+    ClassicLight
+    MonokaiPro
+    SolarizedDark
+    BorealAurora
+    PlasticBlood
+    BioluminescentAbyss
+    VolcanicForge
+    SakuraTwilight
+    SynthwaveHorizon
+    SolarSilk
+}
+
+pub fn ThemeId.label(t: ThemeId) -> str {
+    match t {
+        .ObsidianDark => "Obsidian Dark"
+        .GitHubBlack => "GitHub Black"
+        .BloodCrimson => "Blood Crimson"
+        .ClassicLight => "Classic Light"
+        .MonokaiPro => "Monokai Pro"
+        .SolarizedDark => "Solarized Dark"
+        .BorealAurora => "Boreal Aurora"
+        .PlasticBlood => "Plastic Blood"
+        .BioluminescentAbyss => "Bioluminescent Abyss"
+        .VolcanicForge => "Volcanic Forge"
+        .SakuraTwilight => "Sakura Twilight"
+        .SynthwaveHorizon => "Synthwave Horizon"
+        .SolarSilk => "Solar Silk"
+    }
+}
+
+pub fn ThemeId.short_label(t: ThemeId) -> str {
+    match t {
+        .BioluminescentAbyss => "Bio Abyss"
+        .SynthwaveHorizon => "Synthwave"
+        _ => t.label()
+    }
+}
+
+pub fn ThemeId.key(t: ThemeId) -> str {
+    match t {
+        .ObsidianDark => "obsidian-dark"
+        .GitHubBlack => "github-black"
+        .BloodCrimson => "blood-crimson"
+        .ClassicLight => "classic-light"
+        .MonokaiPro => "monokai-pro"
+        .SolarizedDark => "solarized-dark"
+        .BorealAurora => "boreal-aurora"
+        .PlasticBlood => "plastic-blood"
+        .BioluminescentAbyss => "bioluminescent-abyss"
+        .VolcanicForge => "volcanic-forge"
+        .SakuraTwilight => "sakura-twilight"
+        .SynthwaveHorizon => "synthwave-horizon"
+        .SolarSilk => "solar-silk"
+    }
+}
+
+pub fn ThemeId.is_gpu_fancy(t: ThemeId) -> bool {
+    match t {
+        .BorealAurora
+        | .PlasticBlood
+        | .BioluminescentAbyss
+        | .VolcanicForge
+        | .SakuraTwilight
+        | .SynthwaveHorizon
+        | .SolarSilk => true
+        _ => false
+    }
+}
+
+pub fn ThemeId.next(t: ThemeId) -> ThemeId {
+    match t {
+        .ObsidianDark => .GitHubBlack
+        .GitHubBlack => .BloodCrimson
+        .BloodCrimson => .ClassicLight
+        .ClassicLight => .MonokaiPro
+        .MonokaiPro => .SolarizedDark
+        .SolarizedDark => .BorealAurora
+        .BorealAurora => .PlasticBlood
+        .PlasticBlood => .BioluminescentAbyss
+        .BioluminescentAbyss => .VolcanicForge
+        .VolcanicForge => .SakuraTwilight
+        .SakuraTwilight => .SynthwaveHorizon
+        .SynthwaveHorizon => .SolarSilk
+        .SolarSilk => .ObsidianDark
+    }
+}
+
+pub fn ThemeId.from_name(name: str) -> ThemeId {
+    let lo = name.lower()
+    if lo == "github" || lo == "github-black" || lo == "black" || lo == "oled" || lo == "pitch-black" {
+        .GitHubBlack
+    } else if lo == "blood" || lo == "crimson" || lo == "blood-crimson" {
+        .BloodCrimson
+    } else if lo == "light" || lo == "classic" || lo == "classic-light" {
+        .ClassicLight
+    } else if lo == "monokai" || lo == "monokai-pro" {
+        .MonokaiPro
+    } else if lo == "solarized" || lo == "solarized-dark" {
+        .SolarizedDark
+    } else if lo == "boreal" || lo == "boreal-aurora" || lo == "aurora" || lo == "aurora-gpu" || lo == "aurora-gpu-glass" || lo == "aurora-glass" || lo == "glass" || lo == "gpu" {
+        .BorealAurora
+    } else if lo == "plastic-blood" || lo == "plastic" || lo == "liquid-blood" {
+        .PlasticBlood
+    } else if lo == "bioluminescent-abyss" || lo == "abyss" || lo == "bio-abyss" {
+        .BioluminescentAbyss
+    } else if lo == "volcanic-forge" || lo == "volcanic" || lo == "forge" {
+        .VolcanicForge
+    } else if lo == "sakura-twilight" || lo == "sakura" || lo == "twilight" {
+        .SakuraTwilight
+    } else if lo == "synthwave-horizon" || lo == "synthwave" || lo == "horizon" {
+        .SynthwaveHorizon
+    } else if lo == "solar-silk" || lo == "silk" || lo == "light-gpu" {
+        .SolarSilk
+    } else {
+        .ObsidianDark
+    }
+}
+
+/// Complete resolved color palette for BloodPad chrome and TextMate scopes.
+pub struct Palette {
+    pub kit_theme: ui.tokens.Theme
+    pub is_light: bool
+    pub is_gpu_fancy: bool
+    pub window_bg: ui.Color
+    pub titlebar_bg: ui.Color
+    pub toolbar_bg: ui.Color
+    pub tab_inactive_bg: ui.Color
+    pub tab_active_bg: ui.Color
+    pub tab_hover_bg: ui.Color
+    pub editor_bg: ui.Color
+    pub gutter_bg: ui.Color
+    pub minimap_bg: ui.Color
+    pub statusbar_bg: ui.Color
+    pub panel_bg: ui.Color
+    pub modal_bg: ui.Color
+    pub backdrop: ui.Color
+    pub input_bg: ui.Color
+    pub hairline: ui.Color
+    pub border_strong: ui.Color
+    pub accent: ui.Color
+    pub accent_alt: ui.Color
+    pub accent_soft: ui.Color
+    pub on_accent: ui.Color
+    pub ink: ui.Color
+    pub ink_soft: ui.Color
+    pub muted: ui.Color
+    pub gutter_num: ui.Color
+    pub gutter_active: ui.Color
+    pub current_line_bg: ui.Color
+    pub selection_bg: ui.Color
+    pub caret_color: ui.Color
+    pub match_bg: ui.Color
+    pub match_active_bg: ui.Color
+    pub bracket_bg: ui.Color
+    pub bookmark_color: ui.Color
+    pub dirty_dot: ui.Color
+    pub paged_badge: ui.Color
+    pub whitespace_color: ui.Color
+    // TextMate scope colors
+    pub syn_comment: ui.Color
+    pub syn_keyword: ui.Color
+    pub syn_storage: ui.Color
+    pub syn_string: ui.Color
+    pub syn_escape: ui.Color
+    pub syn_number: ui.Color
+    pub syn_constant: ui.Color
+    pub syn_function: ui.Color
+    pub syn_type: ui.Color
+    pub syn_property: ui.Color
+    pub syn_attribute: ui.Color
+    pub syn_variable: ui.Color
+    pub syn_operator: ui.Color
+    pub syn_punctuation: ui.Color
+    pub syn_heading: ui.Color
+    pub syn_error: ui.Color
+    pub syn_warn: ui.Color
+    pub syn_info: ui.Color
+    pub syn_timestamp: ui.Color
+}
+
+pub fn resolve_palette(id: ThemeId) -> Palette {
+    match id {
+        .ObsidianDark => Palette {
+            kit_theme: .Dark
+            is_light: false
+            is_gpu_fancy: false
+            window_bg: ui.Color.srgb(22, 24, 29, 1.0)
+            titlebar_bg: ui.Color.srgb(19, 21, 26, 1.0)
+            toolbar_bg: ui.Color.srgb(26, 29, 36, 1.0)
+            tab_inactive_bg: ui.Color.srgb(22, 24, 30, 1.0)
+            tab_active_bg: ui.Color.srgb(30, 33, 41, 1.0)
+            tab_hover_bg: ui.Color.srgb(36, 40, 50, 1.0)
+            editor_bg: ui.Color.srgb(30, 33, 41, 1.0)
+            gutter_bg: ui.Color.srgb(26, 29, 36, 1.0)
+            minimap_bg: ui.Color.srgb(25, 28, 35, 1.0)
+            statusbar_bg: ui.Color.srgb(21, 24, 31, 1.0)
+            panel_bg: ui.Color.srgb(34, 38, 48, 0.97)
+            modal_bg: ui.Color.srgb(31, 35, 44, 0.98)
+            backdrop: ui.Color.srgb(8, 10, 14, 0.56)
+            input_bg: ui.Color.srgb(21, 23, 29, 1.0)
+            hairline: ui.Color.srgb(46, 51, 63, 1.0)
+            border_strong: ui.Color.srgb(66, 73, 90, 1.0)
+            accent: ui.Color.srgb(97, 175, 239, 1.0)
+            accent_alt: ui.Color.srgb(138, 122, 245, 1.0)
+            accent_soft: ui.Color.srgb(97, 175, 239, 0.18)
+            on_accent: ui.Color.srgb(16, 19, 24, 1.0)
+            ink: ui.Color.srgb(220, 226, 238, 1.0)
+            ink_soft: ui.Color.srgb(178, 186, 202, 1.0)
+            muted: ui.Color.srgb(118, 127, 146, 1.0)
+            gutter_num: ui.Color.srgb(92, 101, 120, 1.0)
+            gutter_active: ui.Color.srgb(210, 218, 234, 1.0)
+            current_line_bg: ui.Color.srgb(40, 45, 57, 0.72)
+            selection_bg: ui.Color.srgb(68, 114, 180, 0.42)
+            caret_color: ui.Color.srgb(97, 175, 239, 1.0)
+            match_bg: ui.Color.srgb(229, 192, 123, 0.28)
+            match_active_bg: ui.Color.srgb(229, 192, 123, 0.58)
+            bracket_bg: ui.Color.srgb(97, 175, 239, 0.28)
+            bookmark_color: ui.Color.srgb(86, 182, 194, 1.0)
+            dirty_dot: ui.Color.srgb(229, 192, 123, 1.0)
+            paged_badge: ui.Color.srgb(152, 195, 121, 1.0)
+            whitespace_color: ui.Color.srgb(74, 82, 99, 0.75)
+            syn_comment: ui.Color.srgb(112, 124, 146, 1.0)
+            syn_keyword: ui.Color.srgb(198, 120, 221, 1.0)
+            syn_storage: ui.Color.srgb(198, 120, 221, 1.0)
+            syn_string: ui.Color.srgb(152, 195, 121, 1.0)
+            syn_escape: ui.Color.srgb(86, 182, 194, 1.0)
+            syn_number: ui.Color.srgb(209, 154, 102, 1.0)
+            syn_constant: ui.Color.srgb(209, 154, 102, 1.0)
+            syn_function: ui.Color.srgb(97, 175, 239, 1.0)
+            syn_type: ui.Color.srgb(229, 192, 123, 1.0)
+            syn_property: ui.Color.srgb(224, 108, 117, 1.0)
+            syn_attribute: ui.Color.srgb(86, 182, 194, 1.0)
+            syn_variable: ui.Color.srgb(212, 224, 242, 1.0)
+            syn_operator: ui.Color.srgb(86, 182, 194, 1.0)
+            syn_punctuation: ui.Color.srgb(154, 164, 182, 1.0)
+            syn_heading: ui.Color.srgb(97, 175, 239, 1.0)
+            syn_error: ui.Color.srgb(240, 102, 114, 1.0)
+            syn_warn: ui.Color.srgb(229, 192, 123, 1.0)
+            syn_info: ui.Color.srgb(152, 195, 121, 1.0)
+            syn_timestamp: ui.Color.srgb(86, 182, 194, 1.0)
+        }
+        .GitHubBlack => Palette {
+            kit_theme: .Dark
+            is_light: false
+            is_gpu_fancy: false
+            window_bg: ui.Color.srgb(1, 4, 9, 1.0)
+            titlebar_bg: ui.Color.srgb(1, 4, 9, 1.0)
+            toolbar_bg: ui.Color.srgb(5, 8, 14, 1.0)
+            tab_inactive_bg: ui.Color.srgb(1, 4, 9, 1.0)
+            tab_active_bg: ui.Color.srgb(13, 17, 23, 1.0)
+            tab_hover_bg: ui.Color.srgb(22, 27, 34, 1.0)
+            editor_bg: ui.Color.srgb(4, 6, 10, 1.0)
+            gutter_bg: ui.Color.srgb(1, 4, 9, 1.0)
+            minimap_bg: ui.Color.srgb(1, 4, 9, 1.0)
+            statusbar_bg: ui.Color.srgb(1, 4, 9, 1.0)
+            panel_bg: ui.Color.srgb(13, 17, 23, 0.98)
+            modal_bg: ui.Color.srgb(10, 14, 20, 0.99)
+            backdrop: ui.Color.srgb(0, 0, 0, 0.72)
+            input_bg: ui.Color.srgb(1, 4, 9, 1.0)
+            hairline: ui.Color.srgb(33, 38, 45, 1.0)
+            border_strong: ui.Color.srgb(56, 63, 73, 1.0)
+            accent: ui.Color.srgb(88, 166, 255, 1.0)
+            accent_alt: ui.Color.srgb(121, 192, 255, 1.0)
+            accent_soft: ui.Color.srgb(56, 139, 253, 0.20)
+            on_accent: ui.Color.srgb(1, 4, 9, 1.0)
+            ink: ui.Color.srgb(240, 246, 252, 1.0)
+            ink_soft: ui.Color.srgb(201, 209, 217, 1.0)
+            muted: ui.Color.srgb(125, 133, 144, 1.0)
+            gutter_num: ui.Color.srgb(98, 108, 120, 1.0)
+            gutter_active: ui.Color.srgb(240, 246, 252, 1.0)
+            current_line_bg: ui.Color.srgb(22, 27, 34, 0.85)
+            selection_bg: ui.Color.srgb(31, 111, 235, 0.42)
+            caret_color: ui.Color.srgb(88, 166, 255, 1.0)
+            match_bg: ui.Color.srgb(227, 179, 65, 0.28)
+            match_active_bg: ui.Color.srgb(227, 179, 65, 0.58)
+            bracket_bg: ui.Color.srgb(88, 166, 255, 0.28)
+            bookmark_color: ui.Color.srgb(88, 166, 255, 1.0)
+            dirty_dot: ui.Color.srgb(227, 179, 65, 1.0)
+            paged_badge: ui.Color.srgb(86, 211, 100, 1.0)
+            whitespace_color: ui.Color.srgb(58, 66, 78, 0.85)
+            syn_comment: ui.Color.srgb(139, 148, 158, 1.0)
+            syn_keyword: ui.Color.srgb(255, 123, 114, 1.0)
+            syn_storage: ui.Color.srgb(255, 123, 114, 1.0)
+            syn_string: ui.Color.srgb(165, 214, 255, 1.0)
+            syn_escape: ui.Color.srgb(121, 192, 255, 1.0)
+            syn_number: ui.Color.srgb(121, 192, 255, 1.0)
+            syn_constant: ui.Color.srgb(121, 192, 255, 1.0)
+            syn_function: ui.Color.srgb(210, 168, 255, 1.0)
+            syn_type: ui.Color.srgb(255, 166, 87, 1.0)
+            syn_property: ui.Color.srgb(121, 192, 255, 1.0)
+            syn_attribute: ui.Color.srgb(255, 166, 87, 1.0)
+            syn_variable: ui.Color.srgb(230, 237, 243, 1.0)
+            syn_operator: ui.Color.srgb(255, 123, 114, 1.0)
+            syn_punctuation: ui.Color.srgb(180, 190, 200, 1.0)
+            syn_heading: ui.Color.srgb(88, 166, 255, 1.0)
+            syn_error: ui.Color.srgb(255, 123, 114, 1.0)
+            syn_warn: ui.Color.srgb(227, 179, 65, 1.0)
+            syn_info: ui.Color.srgb(86, 211, 100, 1.0)
+            syn_timestamp: ui.Color.srgb(121, 192, 255, 1.0)
+        }
+        .BloodCrimson => Palette {
+            kit_theme: .Dark
+            is_light: false
+            is_gpu_fancy: false
+            window_bg: ui.Color.srgb(18, 14, 17, 1.0)
+            titlebar_bg: ui.Color.srgb(15, 11, 14, 1.0)
+            toolbar_bg: ui.Color.srgb(23, 18, 21, 1.0)
+            tab_inactive_bg: ui.Color.srgb(19, 15, 18, 1.0)
+            tab_active_bg: ui.Color.srgb(28, 22, 26, 1.0)
+            tab_hover_bg: ui.Color.srgb(38, 28, 34, 1.0)
+            editor_bg: ui.Color.srgb(24, 19, 22, 1.0)
+            gutter_bg: ui.Color.srgb(20, 16, 19, 1.0)
+            minimap_bg: ui.Color.srgb(19, 15, 18, 1.0)
+            statusbar_bg: ui.Color.srgb(16, 12, 15, 1.0)
+            panel_bg: ui.Color.srgb(30, 23, 27, 0.98)
+            modal_bg: ui.Color.srgb(27, 21, 25, 0.98)
+            backdrop: ui.Color.srgb(8, 5, 7, 0.62)
+            input_bg: ui.Color.srgb(16, 12, 15, 1.0)
+            hairline: ui.Color.srgb(52, 38, 46, 1.0)
+            border_strong: ui.Color.srgb(86, 56, 68, 1.0)
+            accent: ui.Color.srgb(244, 63, 94, 1.0)
+            accent_alt: ui.Color.srgb(251, 113, 133, 1.0)
+            accent_soft: ui.Color.srgb(244, 63, 94, 0.20)
+            on_accent: ui.Color.srgb(255, 248, 250, 1.0)
+            ink: ui.Color.srgb(238, 228, 232, 1.0)
+            ink_soft: ui.Color.srgb(196, 180, 188, 1.0)
+            muted: ui.Color.srgb(138, 116, 126, 1.0)
+            gutter_num: ui.Color.srgb(108, 88, 98, 1.0)
+            gutter_active: ui.Color.srgb(251, 113, 133, 1.0)
+            current_line_bg: ui.Color.srgb(42, 28, 35, 0.78)
+            selection_bg: ui.Color.srgb(190, 24, 66, 0.38)
+            caret_color: ui.Color.srgb(244, 63, 94, 1.0)
+            match_bg: ui.Color.srgb(251, 191, 36, 0.28)
+            match_active_bg: ui.Color.srgb(251, 191, 36, 0.58)
+            bracket_bg: ui.Color.srgb(244, 63, 94, 0.28)
+            bookmark_color: ui.Color.srgb(251, 113, 133, 1.0)
+            dirty_dot: ui.Color.srgb(251, 191, 36, 1.0)
+            paged_badge: ui.Color.srgb(74, 222, 128, 1.0)
+            whitespace_color: ui.Color.srgb(84, 64, 74, 0.78)
+            syn_comment: ui.Color.srgb(128, 106, 118, 1.0)
+            syn_keyword: ui.Color.srgb(251, 96, 124, 1.0)
+            syn_storage: ui.Color.srgb(232, 121, 249, 1.0)
+            syn_string: ui.Color.srgb(134, 239, 172, 1.0)
+            syn_escape: ui.Color.srgb(103, 232, 249, 1.0)
+            syn_number: ui.Color.srgb(253, 186, 116, 1.0)
+            syn_constant: ui.Color.srgb(253, 186, 116, 1.0)
+            syn_function: ui.Color.srgb(147, 197, 253, 1.0)
+            syn_type: ui.Color.srgb(252, 211, 77, 1.0)
+            syn_property: ui.Color.srgb(253, 164, 175, 1.0)
+            syn_attribute: ui.Color.srgb(251, 146, 60, 1.0)
+            syn_variable: ui.Color.srgb(248, 224, 230, 1.0)
+            syn_operator: ui.Color.srgb(244, 114, 182, 1.0)
+            syn_punctuation: ui.Color.srgb(166, 146, 156, 1.0)
+            syn_heading: ui.Color.srgb(251, 113, 133, 1.0)
+            syn_error: ui.Color.srgb(251, 113, 133, 1.0)
+            syn_warn: ui.Color.srgb(252, 211, 77, 1.0)
+            syn_info: ui.Color.srgb(134, 239, 172, 1.0)
+            syn_timestamp: ui.Color.srgb(103, 232, 249, 1.0)
+        }
+        .ClassicLight => Palette {
+            kit_theme: .Light
+            is_light: true
+            is_gpu_fancy: false
+            window_bg: ui.Color.srgb(240, 242, 245, 1.0)
+            titlebar_bg: ui.Color.srgb(232, 235, 240, 1.0)
+            toolbar_bg: ui.Color.srgb(244, 246, 249, 1.0)
+            tab_inactive_bg: ui.Color.srgb(230, 233, 239, 1.0)
+            tab_active_bg: ui.Color.srgb(255, 255, 255, 1.0)
+            tab_hover_bg: ui.Color.srgb(238, 241, 247, 1.0)
+            editor_bg: ui.Color.srgb(255, 255, 255, 1.0)
+            gutter_bg: ui.Color.srgb(246, 247, 250, 1.0)
+            minimap_bg: ui.Color.srgb(247, 248, 251, 1.0)
+            statusbar_bg: ui.Color.srgb(235, 238, 243, 1.0)
+            panel_bg: ui.Color.srgb(248, 249, 252, 0.98)
+            modal_bg: ui.Color.srgb(252, 253, 255, 0.98)
+            backdrop: ui.Color.srgb(20, 24, 34, 0.30)
+            input_bg: ui.Color.srgb(255, 255, 255, 1.0)
+            hairline: ui.Color.srgb(212, 217, 226, 1.0)
+            border_strong: ui.Color.srgb(180, 188, 202, 1.0)
+            accent: ui.Color.srgb(26, 102, 204, 1.0)
+            accent_alt: ui.Color.srgb(56, 132, 232, 1.0)
+            accent_soft: ui.Color.srgb(26, 102, 204, 0.14)
+            on_accent: ui.Color.srgb(255, 255, 255, 1.0)
+            ink: ui.Color.srgb(28, 32, 40, 1.0)
+            ink_soft: ui.Color.srgb(70, 78, 92, 1.0)
+            muted: ui.Color.srgb(118, 126, 140, 1.0)
+            gutter_num: ui.Color.srgb(138, 146, 160, 1.0)
+            gutter_active: ui.Color.srgb(26, 102, 204, 1.0)
+            current_line_bg: ui.Color.srgb(236, 244, 255, 0.85)
+            selection_bg: ui.Color.srgb(156, 202, 255, 0.52)
+            caret_color: ui.Color.srgb(26, 102, 204, 1.0)
+            match_bg: ui.Color.srgb(255, 224, 120, 0.55)
+            match_active_bg: ui.Color.srgb(255, 178, 56, 0.72)
+            bracket_bg: ui.Color.srgb(26, 102, 204, 0.22)
+            bookmark_color: ui.Color.srgb(20, 140, 196, 1.0)
+            dirty_dot: ui.Color.srgb(210, 114, 24, 1.0)
+            paged_badge: ui.Color.srgb(24, 134, 72, 1.0)
+            whitespace_color: ui.Color.srgb(186, 194, 208, 0.90)
+            syn_comment: ui.Color.srgb(42, 128, 66, 1.0)
+            syn_keyword: ui.Color.srgb(0, 56, 196, 1.0)
+            syn_storage: ui.Color.srgb(132, 36, 168, 1.0)
+            syn_string: ui.Color.srgb(163, 21, 21, 1.0)
+            syn_escape: ui.Color.srgb(186, 92, 18, 1.0)
+            syn_number: ui.Color.srgb(192, 86, 16, 1.0)
+            syn_constant: ui.Color.srgb(0, 92, 168, 1.0)
+            syn_function: ui.Color.srgb(122, 62, 157, 1.0)
+            syn_type: ui.Color.srgb(18, 116, 134, 1.0)
+            syn_property: ui.Color.srgb(148, 42, 68, 1.0)
+            syn_attribute: ui.Color.srgb(154, 102, 16, 1.0)
+            syn_variable: ui.Color.srgb(148, 42, 68, 1.0)
+            syn_operator: ui.Color.srgb(52, 74, 108, 1.0)
+            syn_punctuation: ui.Color.srgb(96, 104, 120, 1.0)
+            syn_heading: ui.Color.srgb(0, 56, 196, 1.0)
+            syn_error: ui.Color.srgb(198, 28, 42, 1.0)
+            syn_warn: ui.Color.srgb(176, 104, 12, 1.0)
+            syn_info: ui.Color.srgb(22, 126, 68, 1.0)
+            syn_timestamp: ui.Color.srgb(18, 112, 138, 1.0)
+        }
+        .MonokaiPro => Palette {
+            kit_theme: .Dark
+            is_light: false
+            is_gpu_fancy: false
+            window_bg: ui.Color.srgb(30, 27, 30, 1.0)
+            titlebar_bg: ui.Color.srgb(25, 22, 25, 1.0)
+            toolbar_bg: ui.Color.srgb(34, 31, 34, 1.0)
+            tab_inactive_bg: ui.Color.srgb(30, 27, 30, 1.0)
+            tab_active_bg: ui.Color.srgb(45, 42, 46, 1.0)
+            tab_hover_bg: ui.Color.srgb(52, 48, 53, 1.0)
+            editor_bg: ui.Color.srgb(45, 42, 46, 1.0)
+            gutter_bg: ui.Color.srgb(39, 36, 40, 1.0)
+            minimap_bg: ui.Color.srgb(38, 35, 39, 1.0)
+            statusbar_bg: ui.Color.srgb(28, 25, 28, 1.0)
+            panel_bg: ui.Color.srgb(50, 47, 52, 0.97)
+            modal_bg: ui.Color.srgb(46, 43, 48, 0.98)
+            backdrop: ui.Color.srgb(10, 8, 10, 0.56)
+            input_bg: ui.Color.srgb(31, 28, 32, 1.0)
+            hairline: ui.Color.srgb(66, 62, 68, 1.0)
+            border_strong: ui.Color.srgb(90, 85, 92, 1.0)
+            accent: ui.Color.srgb(255, 216, 102, 1.0)
+            accent_alt: ui.Color.srgb(252, 152, 103, 1.0)
+            accent_soft: ui.Color.srgb(255, 216, 102, 0.16)
+            on_accent: ui.Color.srgb(28, 25, 28, 1.0)
+            ink: ui.Color.srgb(252, 252, 250, 1.0)
+            ink_soft: ui.Color.srgb(193, 192, 192, 1.0)
+            muted: ui.Color.srgb(138, 134, 139, 1.0)
+            gutter_num: ui.Color.srgb(108, 104, 110, 1.0)
+            gutter_active: ui.Color.srgb(255, 216, 102, 1.0)
+            current_line_bg: ui.Color.srgb(58, 54, 60, 0.72)
+            selection_bg: ui.Color.srgb(120, 114, 132, 0.45)
+            caret_color: ui.Color.srgb(255, 216, 102, 1.0)
+            match_bg: ui.Color.srgb(169, 220, 118, 0.24)
+            match_active_bg: ui.Color.srgb(169, 220, 118, 0.55)
+            bracket_bg: ui.Color.srgb(255, 216, 102, 0.25)
+            bookmark_color: ui.Color.srgb(120, 220, 232, 1.0)
+            dirty_dot: ui.Color.srgb(255, 97, 136, 1.0)
+            paged_badge: ui.Color.srgb(169, 220, 118, 1.0)
+            whitespace_color: ui.Color.srgb(88, 84, 90, 0.75)
+            syn_comment: ui.Color.srgb(122, 118, 126, 1.0)
+            syn_keyword: ui.Color.srgb(255, 97, 136, 1.0)
+            syn_storage: ui.Color.srgb(120, 220, 232, 1.0)
+            syn_string: ui.Color.srgb(255, 216, 102, 1.0)
+            syn_escape: ui.Color.srgb(171, 157, 242, 1.0)
+            syn_number: ui.Color.srgb(171, 157, 242, 1.0)
+            syn_constant: ui.Color.srgb(171, 157, 242, 1.0)
+            syn_function: ui.Color.srgb(169, 220, 118, 1.0)
+            syn_type: ui.Color.srgb(120, 220, 232, 1.0)
+            syn_property: ui.Color.srgb(252, 152, 103, 1.0)
+            syn_attribute: ui.Color.srgb(169, 220, 118, 1.0)
+            syn_variable: ui.Color.srgb(252, 152, 103, 1.0)
+            syn_operator: ui.Color.srgb(255, 97, 136, 1.0)
+            syn_punctuation: ui.Color.srgb(156, 152, 158, 1.0)
+            syn_heading: ui.Color.srgb(255, 216, 102, 1.0)
+            syn_error: ui.Color.srgb(255, 97, 136, 1.0)
+            syn_warn: ui.Color.srgb(252, 152, 103, 1.0)
+            syn_info: ui.Color.srgb(169, 220, 118, 1.0)
+            syn_timestamp: ui.Color.srgb(120, 220, 232, 1.0)
+        }
+        .SolarizedDark => Palette {
+            kit_theme: .Dark
+            is_light: false
+            is_gpu_fancy: false
+            window_bg: ui.Color.srgb(0, 35, 44, 1.0)
+            titlebar_bg: ui.Color.srgb(0, 31, 39, 1.0)
+            toolbar_bg: ui.Color.srgb(4, 43, 54, 1.0)
+            tab_inactive_bg: ui.Color.srgb(0, 36, 46, 1.0)
+            tab_active_bg: ui.Color.srgb(0, 43, 54, 1.0)
+            tab_hover_bg: ui.Color.srgb(7, 54, 66, 1.0)
+            editor_bg: ui.Color.srgb(0, 43, 54, 1.0)
+            gutter_bg: ui.Color.srgb(4, 49, 61, 1.0)
+            minimap_bg: ui.Color.srgb(3, 47, 58, 1.0)
+            statusbar_bg: ui.Color.srgb(0, 33, 42, 1.0)
+            panel_bg: ui.Color.srgb(7, 54, 66, 0.97)
+            modal_bg: ui.Color.srgb(6, 50, 62, 0.98)
+            backdrop: ui.Color.srgb(0, 14, 18, 0.56)
+            input_bg: ui.Color.srgb(0, 34, 43, 1.0)
+            hairline: ui.Color.srgb(18, 72, 86, 1.0)
+            border_strong: ui.Color.srgb(36, 96, 112, 1.0)
+            accent: ui.Color.srgb(38, 139, 210, 1.0)
+            accent_alt: ui.Color.srgb(42, 161, 152, 1.0)
+            accent_soft: ui.Color.srgb(38, 139, 210, 0.22)
+            on_accent: ui.Color.srgb(245, 250, 252, 1.0)
+            ink: ui.Color.srgb(147, 161, 161, 1.0)
+            ink_soft: ui.Color.srgb(131, 148, 150, 1.0)
+            muted: ui.Color.srgb(88, 110, 117, 1.0)
+            gutter_num: ui.Color.srgb(88, 110, 117, 1.0)
+            gutter_active: ui.Color.srgb(181, 137, 0, 1.0)
+            current_line_bg: ui.Color.srgb(7, 54, 66, 0.85)
+            selection_bg: ui.Color.srgb(38, 139, 210, 0.36)
+            caret_color: ui.Color.srgb(42, 161, 152, 1.0)
+            match_bg: ui.Color.srgb(181, 137, 0, 0.30)
+            match_active_bg: ui.Color.srgb(181, 137, 0, 0.62)
+            bracket_bg: ui.Color.srgb(42, 161, 152, 0.30)
+            bookmark_color: ui.Color.srgb(42, 161, 152, 1.0)
+            dirty_dot: ui.Color.srgb(203, 75, 22, 1.0)
+            paged_badge: ui.Color.srgb(133, 153, 0, 1.0)
+            whitespace_color: ui.Color.srgb(48, 86, 96, 0.80)
+            syn_comment: ui.Color.srgb(88, 110, 117, 1.0)
+            syn_keyword: ui.Color.srgb(133, 153, 0, 1.0)
+            syn_storage: ui.Color.srgb(211, 54, 130, 1.0)
+            syn_string: ui.Color.srgb(42, 161, 152, 1.0)
+            syn_escape: ui.Color.srgb(203, 75, 22, 1.0)
+            syn_number: ui.Color.srgb(211, 54, 130, 1.0)
+            syn_constant: ui.Color.srgb(108, 113, 196, 1.0)
+            syn_function: ui.Color.srgb(38, 139, 210, 1.0)
+            syn_type: ui.Color.srgb(181, 137, 0, 1.0)
+            syn_property: ui.Color.srgb(38, 139, 210, 1.0)
+            syn_attribute: ui.Color.srgb(203, 75, 22, 1.0)
+            syn_variable: ui.Color.srgb(147, 161, 161, 1.0)
+            syn_operator: ui.Color.srgb(133, 153, 0, 1.0)
+            syn_punctuation: ui.Color.srgb(101, 123, 131, 1.0)
+            syn_heading: ui.Color.srgb(181, 137, 0, 1.0)
+            syn_error: ui.Color.srgb(220, 50, 47, 1.0)
+            syn_warn: ui.Color.srgb(181, 137, 0, 1.0)
+            syn_info: ui.Color.srgb(133, 153, 0, 1.0)
+            syn_timestamp: ui.Color.srgb(42, 161, 152, 1.0)
+        }
+        // 1. Boreal Aurora (GPU FX): Subtle glacial Northern Lights drifting over Arctic midnight
+        .BorealAurora => Palette {
+            kit_theme: .Dark
+            is_light: false
+            is_gpu_fancy: true
+            window_bg: ui.Color.srgb(6, 11, 20, 1.0)
+            titlebar_bg: ui.Color.srgb(8, 15, 26, 0.82)
+            toolbar_bg: ui.Color.srgb(10, 18, 32, 0.80)
+            tab_inactive_bg: ui.Color.srgb(11, 20, 34, 0.52)
+            tab_active_bg: ui.Color.srgb(17, 31, 50, 0.86)
+            tab_hover_bg: ui.Color.srgb(22, 40, 64, 0.76)
+            editor_bg: ui.Color.srgb(7, 13, 24, 0.54)
+            gutter_bg: ui.Color.srgb(6, 11, 20, 0.68)
+            minimap_bg: ui.Color.srgb(7, 13, 24, 0.62)
+            statusbar_bg: ui.Color.srgb(7, 13, 23, 0.86)
+            panel_bg: ui.Color.srgb(13, 23, 38, 0.96)
+            modal_bg: ui.Color.srgb(11, 20, 34, 0.98)
+            backdrop: ui.Color.srgb(3, 6, 12, 0.68)
+            input_bg: ui.Color.srgb(8, 15, 26, 0.94)
+            hairline: ui.Color.srgb(52, 116, 132, 0.34)
+            border_strong: ui.Color.srgb(68, 168, 178, 0.52)
+            accent: ui.Color.srgb(52, 211, 153, 1.0)
+            accent_alt: ui.Color.srgb(129, 140, 248, 1.0)
+            accent_soft: ui.Color.srgb(52, 211, 153, 0.20)
+            on_accent: ui.Color.srgb(6, 14, 20, 1.0)
+            ink: ui.Color.srgb(226, 240, 246, 1.0)
+            ink_soft: ui.Color.srgb(178, 202, 214, 1.0)
+            muted: ui.Color.srgb(110, 142, 160, 1.0)
+            gutter_num: ui.Color.srgb(84, 116, 136, 1.0)
+            gutter_active: ui.Color.srgb(52, 211, 153, 1.0)
+            current_line_bg: ui.Color.srgb(45, 212, 191, 0.10)
+            selection_bg: ui.Color.srgb(45, 212, 191, 0.30)
+            caret_color: ui.Color.srgb(52, 211, 153, 1.0)
+            match_bg: ui.Color.srgb(250, 204, 21, 0.26)
+            match_active_bg: ui.Color.srgb(250, 204, 21, 0.56)
+            bracket_bg: ui.Color.srgb(52, 211, 153, 0.28)
+            bookmark_color: ui.Color.srgb(56, 189, 248, 1.0)
+            dirty_dot: ui.Color.srgb(251, 191, 36, 1.0)
+            paged_badge: ui.Color.srgb(52, 211, 153, 1.0)
+            whitespace_color: ui.Color.srgb(72, 108, 128, 0.72)
+            syn_comment: ui.Color.srgb(104, 136, 156, 1.0)
+            syn_keyword: ui.Color.srgb(167, 139, 250, 1.0)
+            syn_storage: ui.Color.srgb(56, 189, 248, 1.0)
+            syn_string: ui.Color.srgb(52, 211, 153, 1.0)
+            syn_escape: ui.Color.srgb(103, 232, 249, 1.0)
+            syn_number: ui.Color.srgb(253, 224, 71, 1.0)
+            syn_constant: ui.Color.srgb(251, 191, 36, 1.0)
+            syn_function: ui.Color.srgb(94, 234, 212, 1.0)
+            syn_type: ui.Color.srgb(147, 197, 253, 1.0)
+            syn_property: ui.Color.srgb(196, 181, 253, 1.0)
+            syn_attribute: ui.Color.srgb(52, 211, 153, 1.0)
+            syn_variable: ui.Color.srgb(224, 242, 250, 1.0)
+            syn_operator: ui.Color.srgb(103, 232, 249, 1.0)
+            syn_punctuation: ui.Color.srgb(144, 174, 192, 1.0)
+            syn_heading: ui.Color.srgb(52, 211, 153, 1.0)
+            syn_error: ui.Color.srgb(251, 113, 133, 1.0)
+            syn_warn: ui.Color.srgb(251, 191, 36, 1.0)
+            syn_info: ui.Color.srgb(52, 211, 153, 1.0)
+            syn_timestamp: ui.Color.srgb(103, 232, 249, 1.0)
+        }
+        // 2. Plastic Blood (GPU FX): Signature Blood-lang sculpted glossy liquid crimson lacquer
+        .PlasticBlood => Palette {
+            kit_theme: .Dark
+            is_light: false
+            is_gpu_fancy: true
+            window_bg: ui.Color.srgb(14, 3, 7, 1.0)
+            titlebar_bg: ui.Color.srgb(20, 4, 10, 0.84)
+            toolbar_bg: ui.Color.srgb(24, 5, 12, 0.82)
+            tab_inactive_bg: ui.Color.srgb(26, 6, 13, 0.56)
+            tab_active_bg: ui.Color.srgb(48, 10, 22, 0.88)
+            tab_hover_bg: ui.Color.srgb(66, 14, 30, 0.80)
+            editor_bg: ui.Color.srgb(16, 4, 8, 0.66)
+            gutter_bg: ui.Color.srgb(14, 3, 7, 0.78)
+            minimap_bg: ui.Color.srgb(16, 4, 8, 0.72)
+            statusbar_bg: ui.Color.srgb(18, 4, 9, 0.88)
+            panel_bg: ui.Color.srgb(30, 7, 15, 0.96)
+            modal_bg: ui.Color.srgb(24, 6, 12, 0.98)
+            backdrop: ui.Color.srgb(8, 1, 3, 0.72)
+            input_bg: ui.Color.srgb(16, 4, 8, 0.94)
+            hairline: ui.Color.srgb(168, 24, 58, 0.42)
+            border_strong: ui.Color.srgb(236, 44, 86, 0.64)
+            accent: ui.Color.srgb(255, 36, 76, 1.0)
+            accent_alt: ui.Color.srgb(255, 122, 148, 1.0)
+            accent_soft: ui.Color.srgb(255, 36, 76, 0.24)
+            on_accent: ui.Color.srgb(255, 248, 250, 1.0)
+            ink: ui.Color.srgb(248, 236, 240, 1.0)
+            ink_soft: ui.Color.srgb(218, 188, 198, 1.0)
+            muted: ui.Color.srgb(160, 114, 128, 1.0)
+            gutter_num: ui.Color.srgb(134, 86, 102, 1.0)
+            gutter_active: ui.Color.srgb(255, 76, 112, 1.0)
+            current_line_bg: ui.Color.srgb(255, 36, 76, 0.13)
+            selection_bg: ui.Color.srgb(225, 24, 68, 0.42)
+            caret_color: ui.Color.srgb(255, 64, 102, 1.0)
+            match_bg: ui.Color.srgb(253, 224, 71, 0.28)
+            match_active_bg: ui.Color.srgb(253, 224, 71, 0.58)
+            bracket_bg: ui.Color.srgb(255, 56, 94, 0.34)
+            bookmark_color: ui.Color.srgb(255, 118, 146, 1.0)
+            dirty_dot: ui.Color.srgb(253, 224, 71, 1.0)
+            paged_badge: ui.Color.srgb(74, 222, 128, 1.0)
+            whitespace_color: ui.Color.srgb(120, 62, 78, 0.78)
+            syn_comment: ui.Color.srgb(148, 104, 118, 1.0)
+            syn_keyword: ui.Color.srgb(255, 82, 116, 1.0)
+            syn_storage: ui.Color.srgb(255, 140, 168, 1.0)
+            syn_string: ui.Color.srgb(134, 239, 172, 1.0)
+            syn_escape: ui.Color.srgb(125, 211, 252, 1.0)
+            syn_number: ui.Color.srgb(253, 186, 116, 1.0)
+            syn_constant: ui.Color.srgb(252, 211, 77, 1.0)
+            syn_function: ui.Color.srgb(147, 197, 253, 1.0)
+            syn_type: ui.Color.srgb(254, 215, 170, 1.0)
+            syn_property: ui.Color.srgb(253, 164, 175, 1.0)
+            syn_attribute: ui.Color.srgb(251, 146, 60, 1.0)
+            syn_variable: ui.Color.srgb(252, 232, 238, 1.0)
+            syn_operator: ui.Color.srgb(255, 108, 140, 1.0)
+            syn_punctuation: ui.Color.srgb(186, 148, 160, 1.0)
+            syn_heading: ui.Color.srgb(255, 82, 116, 1.0)
+            syn_error: ui.Color.srgb(255, 88, 108, 1.0)
+            syn_warn: ui.Color.srgb(253, 224, 71, 1.0)
+            syn_info: ui.Color.srgb(134, 239, 172, 1.0)
+            syn_timestamp: ui.Color.srgb(125, 211, 252, 1.0)
+        }
+        // 3. Bioluminescent Abyss (GPU FX): Hadal deep-sea caustic rays & drifting luminous spores
+        .BioluminescentAbyss => Palette {
+            kit_theme: .Dark
+            is_light: false
+            is_gpu_fancy: true
+            window_bg: ui.Color.srgb(3, 9, 18, 1.0)
+            titlebar_bg: ui.Color.srgb(5, 14, 26, 0.84)
+            toolbar_bg: ui.Color.srgb(6, 17, 31, 0.82)
+            tab_inactive_bg: ui.Color.srgb(7, 20, 36, 0.54)
+            tab_active_bg: ui.Color.srgb(10, 32, 54, 0.88)
+            tab_hover_bg: ui.Color.srgb(14, 42, 68, 0.78)
+            editor_bg: ui.Color.srgb(4, 12, 23, 0.68)
+            gutter_bg: ui.Color.srgb(3, 10, 20, 0.78)
+            minimap_bg: ui.Color.srgb(4, 12, 23, 0.72)
+            statusbar_bg: ui.Color.srgb(4, 12, 24, 0.88)
+            panel_bg: ui.Color.srgb(8, 22, 38, 0.96)
+            modal_bg: ui.Color.srgb(7, 19, 34, 0.98)
+            backdrop: ui.Color.srgb(1, 5, 12, 0.72)
+            input_bg: ui.Color.srgb(4, 13, 24, 0.94)
+            hairline: ui.Color.srgb(28, 118, 152, 0.36)
+            border_strong: ui.Color.srgb(34, 211, 238, 0.54)
+            accent: ui.Color.srgb(34, 211, 238, 1.0)
+            accent_alt: ui.Color.srgb(99, 102, 241, 1.0)
+            accent_soft: ui.Color.srgb(34, 211, 238, 0.20)
+            on_accent: ui.Color.srgb(3, 12, 20, 1.0)
+            ink: ui.Color.srgb(220, 244, 252, 1.0)
+            ink_soft: ui.Color.srgb(166, 206, 224, 1.0)
+            muted: ui.Color.srgb(94, 144, 168, 1.0)
+            gutter_num: ui.Color.srgb(70, 116, 140, 1.0)
+            gutter_active: ui.Color.srgb(34, 211, 238, 1.0)
+            current_line_bg: ui.Color.srgb(34, 211, 238, 0.10)
+            selection_bg: ui.Color.srgb(14, 165, 233, 0.36)
+            caret_color: ui.Color.srgb(34, 211, 238, 1.0)
+            match_bg: ui.Color.srgb(250, 204, 21, 0.28)
+            match_active_bg: ui.Color.srgb(250, 204, 21, 0.56)
+            bracket_bg: ui.Color.srgb(34, 211, 238, 0.30)
+            bookmark_color: ui.Color.srgb(244, 114, 182, 1.0)
+            dirty_dot: ui.Color.srgb(251, 191, 36, 1.0)
+            paged_badge: ui.Color.srgb(45, 212, 191, 1.0)
+            whitespace_color: ui.Color.srgb(52, 106, 134, 0.72)
+            syn_comment: ui.Color.srgb(88, 136, 162, 1.0)
+            syn_keyword: ui.Color.srgb(129, 140, 248, 1.0)
+            syn_storage: ui.Color.srgb(56, 189, 248, 1.0)
+            syn_string: ui.Color.srgb(45, 212, 191, 1.0)
+            syn_escape: ui.Color.srgb(165, 243, 252, 1.0)
+            syn_number: ui.Color.srgb(244, 114, 182, 1.0)
+            syn_constant: ui.Color.srgb(251, 146, 60, 1.0)
+            syn_function: ui.Color.srgb(34, 211, 238, 1.0)
+            syn_type: ui.Color.srgb(196, 181, 253, 1.0)
+            syn_property: ui.Color.srgb(125, 211, 252, 1.0)
+            syn_attribute: ui.Color.srgb(45, 212, 191, 1.0)
+            syn_variable: ui.Color.srgb(218, 242, 252, 1.0)
+            syn_operator: ui.Color.srgb(103, 232, 249, 1.0)
+            syn_punctuation: ui.Color.srgb(128, 174, 198, 1.0)
+            syn_heading: ui.Color.srgb(34, 211, 238, 1.0)
+            syn_error: ui.Color.srgb(251, 113, 133, 1.0)
+            syn_warn: ui.Color.srgb(251, 191, 36, 1.0)
+            syn_info: ui.Color.srgb(45, 212, 191, 1.0)
+            syn_timestamp: ui.Color.srgb(125, 211, 252, 1.0)
+        }
+        // 4. Volcanic Forge (GPU FX): Basalt obsidian, breathing magma fissures & rising embers
+        .VolcanicForge => Palette {
+            kit_theme: .Dark
+            is_light: false
+            is_gpu_fancy: true
+            window_bg: ui.Color.srgb(15, 10, 8, 1.0)
+            titlebar_bg: ui.Color.srgb(22, 14, 11, 0.84)
+            toolbar_bg: ui.Color.srgb(26, 16, 13, 0.82)
+            tab_inactive_bg: ui.Color.srgb(28, 18, 14, 0.56)
+            tab_active_bg: ui.Color.srgb(46, 27, 20, 0.88)
+            tab_hover_bg: ui.Color.srgb(60, 34, 24, 0.80)
+            editor_bg: ui.Color.srgb(18, 12, 10, 0.68)
+            gutter_bg: ui.Color.srgb(15, 10, 8, 0.78)
+            minimap_bg: ui.Color.srgb(18, 12, 10, 0.72)
+            statusbar_bg: ui.Color.srgb(19, 12, 10, 0.88)
+            panel_bg: ui.Color.srgb(32, 20, 16, 0.96)
+            modal_bg: ui.Color.srgb(27, 17, 13, 0.98)
+            backdrop: ui.Color.srgb(8, 4, 2, 0.72)
+            input_bg: ui.Color.srgb(17, 11, 9, 0.94)
+            hairline: ui.Color.srgb(156, 74, 38, 0.36)
+            border_strong: ui.Color.srgb(249, 115, 22, 0.56)
+            accent: ui.Color.srgb(249, 115, 22, 1.0)
+            accent_alt: ui.Color.srgb(239, 68, 68, 1.0)
+            accent_soft: ui.Color.srgb(249, 115, 22, 0.22)
+            on_accent: ui.Color.srgb(22, 10, 4, 1.0)
+            ink: ui.Color.srgb(245, 236, 226, 1.0)
+            ink_soft: ui.Color.srgb(206, 186, 172, 1.0)
+            muted: ui.Color.srgb(148, 120, 104, 1.0)
+            gutter_num: ui.Color.srgb(122, 96, 82, 1.0)
+            gutter_active: ui.Color.srgb(251, 146, 60, 1.0)
+            current_line_bg: ui.Color.srgb(249, 115, 22, 0.11)
+            selection_bg: ui.Color.srgb(234, 88, 12, 0.38)
+            caret_color: ui.Color.srgb(251, 146, 60, 1.0)
+            match_bg: ui.Color.srgb(253, 224, 71, 0.28)
+            match_active_bg: ui.Color.srgb(253, 224, 71, 0.58)
+            bracket_bg: ui.Color.srgb(249, 115, 22, 0.32)
+            bookmark_color: ui.Color.srgb(250, 204, 21, 1.0)
+            dirty_dot: ui.Color.srgb(251, 146, 60, 1.0)
+            paged_badge: ui.Color.srgb(134, 239, 172, 1.0)
+            whitespace_color: ui.Color.srgb(112, 78, 60, 0.74)
+            syn_comment: ui.Color.srgb(138, 112, 98, 1.0)
+            syn_keyword: ui.Color.srgb(249, 115, 22, 1.0)
+            syn_storage: ui.Color.srgb(248, 113, 113, 1.0)
+            syn_string: ui.Color.srgb(163, 230, 53, 1.0)
+            syn_escape: ui.Color.srgb(103, 232, 249, 1.0)
+            syn_number: ui.Color.srgb(253, 224, 71, 1.0)
+            syn_constant: ui.Color.srgb(251, 191, 36, 1.0)
+            syn_function: ui.Color.srgb(253, 186, 116, 1.0)
+            syn_type: ui.Color.srgb(252, 211, 77, 1.0)
+            syn_property: ui.Color.srgb(252, 165, 165, 1.0)
+            syn_attribute: ui.Color.srgb(251, 146, 60, 1.0)
+            syn_variable: ui.Color.srgb(244, 232, 220, 1.0)
+            syn_operator: ui.Color.srgb(251, 146, 60, 1.0)
+            syn_punctuation: ui.Color.srgb(176, 152, 138, 1.0)
+            syn_heading: ui.Color.srgb(251, 146, 60, 1.0)
+            syn_error: ui.Color.srgb(248, 113, 113, 1.0)
+            syn_warn: ui.Color.srgb(253, 224, 71, 1.0)
+            syn_info: ui.Color.srgb(163, 230, 53, 1.0)
+            syn_timestamp: ui.Color.srgb(253, 186, 116, 1.0)
+        }
+        // 5. Sakura Twilight (GPU FX): Kyoto dusk plum sky & gently drifting cherry blossom petals
+        .SakuraTwilight => Palette {
+            kit_theme: .Dark
+            is_light: false
+            is_gpu_fancy: true
+            window_bg: ui.Color.srgb(17, 12, 27, 1.0)
+            titlebar_bg: ui.Color.srgb(24, 17, 36, 0.84)
+            toolbar_bg: ui.Color.srgb(28, 20, 42, 0.82)
+            tab_inactive_bg: ui.Color.srgb(30, 21, 46, 0.56)
+            tab_active_bg: ui.Color.srgb(48, 32, 68, 0.88)
+            tab_hover_bg: ui.Color.srgb(62, 42, 86, 0.80)
+            editor_bg: ui.Color.srgb(20, 14, 31, 0.68)
+            gutter_bg: ui.Color.srgb(17, 12, 27, 0.78)
+            minimap_bg: ui.Color.srgb(20, 14, 31, 0.72)
+            statusbar_bg: ui.Color.srgb(21, 15, 33, 0.88)
+            panel_bg: ui.Color.srgb(34, 24, 50, 0.96)
+            modal_bg: ui.Color.srgb(28, 20, 43, 0.98)
+            backdrop: ui.Color.srgb(8, 5, 16, 0.70)
+            input_bg: ui.Color.srgb(19, 13, 30, 0.94)
+            hairline: ui.Color.srgb(154, 96, 158, 0.36)
+            border_strong: ui.Color.srgb(244, 114, 182, 0.54)
+            accent: ui.Color.srgb(249, 168, 212, 1.0)
+            accent_alt: ui.Color.srgb(192, 132, 252, 1.0)
+            accent_soft: ui.Color.srgb(249, 168, 212, 0.20)
+            on_accent: ui.Color.srgb(24, 12, 32, 1.0)
+            ink: ui.Color.srgb(246, 236, 248, 1.0)
+            ink_soft: ui.Color.srgb(206, 186, 218, 1.0)
+            muted: ui.Color.srgb(144, 120, 166, 1.0)
+            gutter_num: ui.Color.srgb(116, 94, 140, 1.0)
+            gutter_active: ui.Color.srgb(249, 168, 212, 1.0)
+            current_line_bg: ui.Color.srgb(249, 168, 212, 0.10)
+            selection_bg: ui.Color.srgb(219, 39, 119, 0.34)
+            caret_color: ui.Color.srgb(249, 168, 212, 1.0)
+            match_bg: ui.Color.srgb(253, 224, 71, 0.26)
+            match_active_bg: ui.Color.srgb(253, 224, 71, 0.54)
+            bracket_bg: ui.Color.srgb(249, 168, 212, 0.28)
+            bookmark_color: ui.Color.srgb(192, 132, 252, 1.0)
+            dirty_dot: ui.Color.srgb(253, 186, 116, 1.0)
+            paged_badge: ui.Color.srgb(134, 239, 172, 1.0)
+            whitespace_color: ui.Color.srgb(104, 80, 130, 0.74)
+            syn_comment: ui.Color.srgb(138, 114, 162, 1.0)
+            syn_keyword: ui.Color.srgb(244, 114, 182, 1.0)
+            syn_storage: ui.Color.srgb(192, 132, 252, 1.0)
+            syn_string: ui.Color.srgb(134, 239, 172, 1.0)
+            syn_escape: ui.Color.srgb(125, 211, 252, 1.0)
+            syn_number: ui.Color.srgb(253, 186, 116, 1.0)
+            syn_constant: ui.Color.srgb(254, 215, 170, 1.0)
+            syn_function: ui.Color.srgb(147, 197, 253, 1.0)
+            syn_type: ui.Color.srgb(251, 207, 232, 1.0)
+            syn_property: ui.Color.srgb(253, 164, 175, 1.0)
+            syn_attribute: ui.Color.srgb(216, 180, 254, 1.0)
+            syn_variable: ui.Color.srgb(244, 232, 248, 1.0)
+            syn_operator: ui.Color.srgb(249, 168, 212, 1.0)
+            syn_punctuation: ui.Color.srgb(176, 152, 196, 1.0)
+            syn_heading: ui.Color.srgb(249, 168, 212, 1.0)
+            syn_error: ui.Color.srgb(251, 113, 133, 1.0)
+            syn_warn: ui.Color.srgb(253, 186, 116, 1.0)
+            syn_info: ui.Color.srgb(134, 239, 172, 1.0)
+            syn_timestamp: ui.Color.srgb(192, 132, 252, 1.0)
+        }
+        // 6. Synthwave Horizon (GPU FX): Subtle 3D perspective laser grid & warm retro-horizon bloom
+        .SynthwaveHorizon => Palette {
+            kit_theme: .Dark
+            is_light: false
+            is_gpu_fancy: true
+            window_bg: ui.Color.srgb(10, 6, 22, 1.0)
+            titlebar_bg: ui.Color.srgb(16, 10, 34, 0.84)
+            toolbar_bg: ui.Color.srgb(20, 12, 42, 0.82)
+            tab_inactive_bg: ui.Color.srgb(22, 13, 46, 0.56)
+            tab_active_bg: ui.Color.srgb(38, 20, 74, 0.88)
+            tab_hover_bg: ui.Color.srgb(52, 26, 94, 0.80)
+            editor_bg: ui.Color.srgb(12, 8, 27, 0.66)
+            gutter_bg: ui.Color.srgb(10, 6, 22, 0.78)
+            minimap_bg: ui.Color.srgb(12, 8, 27, 0.72)
+            statusbar_bg: ui.Color.srgb(14, 8, 30, 0.88)
+            panel_bg: ui.Color.srgb(24, 15, 48, 0.96)
+            modal_bg: ui.Color.srgb(20, 12, 40, 0.98)
+            backdrop: ui.Color.srgb(5, 2, 14, 0.72)
+            input_bg: ui.Color.srgb(13, 8, 28, 0.94)
+            hairline: ui.Color.srgb(192, 64, 168, 0.36)
+            border_strong: ui.Color.srgb(236, 72, 153, 0.58)
+            accent: ui.Color.srgb(236, 72, 153, 1.0)
+            accent_alt: ui.Color.srgb(34, 211, 238, 1.0)
+            accent_soft: ui.Color.srgb(236, 72, 153, 0.22)
+            on_accent: ui.Color.srgb(255, 248, 252, 1.0)
+            ink: ui.Color.srgb(238, 236, 255, 1.0)
+            ink_soft: ui.Color.srgb(194, 188, 232, 1.0)
+            muted: ui.Color.srgb(130, 122, 178, 1.0)
+            gutter_num: ui.Color.srgb(104, 96, 154, 1.0)
+            gutter_active: ui.Color.srgb(34, 211, 238, 1.0)
+            current_line_bg: ui.Color.srgb(236, 72, 153, 0.11)
+            selection_bg: ui.Color.srgb(192, 38, 211, 0.38)
+            caret_color: ui.Color.srgb(34, 211, 238, 1.0)
+            match_bg: ui.Color.srgb(250, 204, 21, 0.28)
+            match_active_bg: ui.Color.srgb(250, 204, 21, 0.60)
+            bracket_bg: ui.Color.srgb(34, 211, 238, 0.30)
+            bookmark_color: ui.Color.srgb(251, 191, 36, 1.0)
+            dirty_dot: ui.Color.srgb(251, 191, 36, 1.0)
+            paged_badge: ui.Color.srgb(52, 211, 153, 1.0)
+            whitespace_color: ui.Color.srgb(94, 80, 146, 0.74)
+            syn_comment: ui.Color.srgb(122, 114, 172, 1.0)
+            syn_keyword: ui.Color.srgb(244, 114, 182, 1.0)
+            syn_storage: ui.Color.srgb(192, 132, 252, 1.0)
+            syn_string: ui.Color.srgb(253, 224, 71, 1.0)
+            syn_escape: ui.Color.srgb(52, 211, 153, 1.0)
+            syn_number: ui.Color.srgb(251, 146, 60, 1.0)
+            syn_constant: ui.Color.srgb(251, 191, 36, 1.0)
+            syn_function: ui.Color.srgb(34, 211, 238, 1.0)
+            syn_type: ui.Color.srgb(167, 139, 250, 1.0)
+            syn_property: ui.Color.srgb(251, 113, 133, 1.0)
+            syn_attribute: ui.Color.srgb(52, 211, 153, 1.0)
+            syn_variable: ui.Color.srgb(234, 232, 255, 1.0)
+            syn_operator: ui.Color.srgb(34, 211, 238, 1.0)
+            syn_punctuation: ui.Color.srgb(164, 156, 210, 1.0)
+            syn_heading: ui.Color.srgb(236, 72, 153, 1.0)
+            syn_error: ui.Color.srgb(251, 113, 133, 1.0)
+            syn_warn: ui.Color.srgb(251, 191, 36, 1.0)
+            syn_info: ui.Color.srgb(52, 211, 153, 1.0)
+            syn_timestamp: ui.Color.srgb(34, 211, 238, 1.0)
+        }
+        // 7. Solar Silk (Light GPU FX): Warm sunlit alabaster paper with slow-flowing champagne & sky-prism silk
+        .SolarSilk => Palette {
+            kit_theme: .Light
+            is_light: true
+            is_gpu_fancy: true
+            window_bg: ui.Color.srgb(250, 247, 242, 1.0)
+            titlebar_bg: ui.Color.srgb(245, 240, 233, 0.84)
+            toolbar_bg: ui.Color.srgb(248, 244, 238, 0.82)
+            tab_inactive_bg: ui.Color.srgb(240, 234, 226, 0.62)
+            tab_active_bg: ui.Color.srgb(255, 253, 250, 0.90)
+            tab_hover_bg: ui.Color.srgb(246, 240, 232, 0.82)
+            editor_bg: ui.Color.srgb(255, 253, 249, 0.72)
+            gutter_bg: ui.Color.srgb(248, 244, 238, 0.80)
+            minimap_bg: ui.Color.srgb(250, 247, 241, 0.74)
+            statusbar_bg: ui.Color.srgb(243, 238, 230, 0.88)
+            panel_bg: ui.Color.srgb(252, 249, 244, 0.96)
+            modal_bg: ui.Color.srgb(254, 252, 248, 0.98)
+            backdrop: ui.Color.srgb(32, 24, 16, 0.28)
+            input_bg: ui.Color.srgb(255, 254, 251, 0.96)
+            hairline: ui.Color.srgb(212, 198, 180, 0.72)
+            border_strong: ui.Color.srgb(196, 152, 92, 0.72)
+            accent: ui.Color.srgb(217, 119, 6, 1.0)
+            accent_alt: ui.Color.srgb(2, 132, 199, 1.0)
+            accent_soft: ui.Color.srgb(217, 119, 6, 0.16)
+            on_accent: ui.Color.srgb(255, 253, 250, 1.0)
+            ink: ui.Color.srgb(34, 30, 26, 1.0)
+            ink_soft: ui.Color.srgb(84, 74, 64, 1.0)
+            muted: ui.Color.srgb(134, 120, 106, 1.0)
+            gutter_num: ui.Color.srgb(154, 140, 124, 1.0)
+            gutter_active: ui.Color.srgb(217, 119, 6, 1.0)
+            current_line_bg: ui.Color.srgb(245, 158, 11, 0.10)
+            selection_bg: ui.Color.srgb(245, 158, 11, 0.26)
+            caret_color: ui.Color.srgb(217, 119, 6, 1.0)
+            match_bg: ui.Color.srgb(253, 224, 71, 0.52)
+            match_active_bg: ui.Color.srgb(251, 146, 60, 0.62)
+            bracket_bg: ui.Color.srgb(217, 119, 6, 0.22)
+            bookmark_color: ui.Color.srgb(2, 132, 199, 1.0)
+            dirty_dot: ui.Color.srgb(217, 119, 6, 1.0)
+            paged_badge: ui.Color.srgb(21, 128, 61, 1.0)
+            whitespace_color: ui.Color.srgb(196, 184, 168, 0.88)
+            syn_comment: ui.Color.srgb(118, 124, 108, 1.0)
+            syn_keyword: ui.Color.srgb(180, 62, 14, 1.0)
+            syn_storage: ui.Color.srgb(147, 51, 234, 1.0)
+            syn_string: ui.Color.srgb(21, 128, 61, 1.0)
+            syn_escape: ui.Color.srgb(2, 132, 199, 1.0)
+            syn_number: ui.Color.srgb(194, 65, 12, 1.0)
+            syn_constant: ui.Color.srgb(3, 105, 161, 1.0)
+            syn_function: ui.Color.srgb(29, 78, 216, 1.0)
+            syn_type: ui.Color.srgb(15, 118, 110, 1.0)
+            syn_property: ui.Color.srgb(159, 18, 57, 1.0)
+            syn_attribute: ui.Color.srgb(180, 83, 9, 1.0)
+            syn_variable: ui.Color.srgb(48, 42, 36, 1.0)
+            syn_operator: ui.Color.srgb(92, 74, 58, 1.0)
+            syn_punctuation: ui.Color.srgb(122, 108, 94, 1.0)
+            syn_heading: ui.Color.srgb(180, 83, 9, 1.0)
+            syn_error: ui.Color.srgb(190, 18, 60, 1.0)
+            syn_warn: ui.Color.srgb(180, 83, 9, 1.0)
+            syn_info: ui.Color.srgb(21, 128, 61, 1.0)
+            syn_timestamp: ui.Color.srgb(3, 105, 161, 1.0)
+        }
+    }
+}
+
+/// Resolves a `ScopeRole` to its syntax color in the given `Palette`.
+pub fn role_color(p: Palette, role: bloodpad.textmate.ScopeRole) -> ui.Color {
+    match role {
+        .Plain => p.ink
+        .Comment => p.syn_comment
+        .Keyword => p.syn_keyword
+        .Storage => p.syn_storage
+        .StringLit => p.syn_string
+        .Escape => p.syn_escape
+        .Number => p.syn_number
+        .Constant => p.syn_constant
+        .Function => p.syn_function
+        .TypeName => p.syn_type
+        .Property => p.syn_property
+        .Attribute => p.syn_attribute
+        .Variable => p.syn_variable
+        .Operator => p.syn_operator
+        .Punctuation => p.syn_punctuation
+        .Heading => p.syn_heading
+        .ErrorTag => p.syn_error
+        .WarnTag => p.syn_warn
+        .InfoTag => p.syn_info
+        .Timestamp => p.syn_timestamp
+    }
+}
+
+/// Returns the highlight background tint for Notepad++ / Five-Pen slot `0..4`.
+pub fn pen_color(pen: u64, is_light: bool) -> ui.Color {
+    let a: f32 = if is_light { 0.42 } else { 0.34 }
+    match pen {
+        0u64 => ui.Color.srgb(245, 200, 66, a)
+        1u64 => ui.Color.srgb(244, 118, 108, a)
+        2u64 => ui.Color.srgb(92, 184, 248, a)
+        3u64 => ui.Color.srgb(122, 214, 134, a)
+        _ => ui.Color.srgb(196, 138, 246, a)
+    }
+}
+
+/// Returns the solid badge accent color for Pen slot `0..4`.
+pub fn pen_badge_color(pen: u64) -> ui.Color {
+    match pen {
+        0u64 => ui.Color.srgb(238, 186, 48, 1.0)
+        1u64 => ui.Color.srgb(238, 104, 96, 1.0)
+        2u64 => ui.Color.srgb(82, 174, 242, 1.0)
+        3u64 => ui.Color.srgb(104, 198, 118, 1.0)
+        _ => ui.Color.srgb(184, 124, 240, 1.0)
+    }
+}

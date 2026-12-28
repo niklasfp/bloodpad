@@ -1,0 +1,562 @@
+namespace bloodpad.linguist
+
+/// One installable syntax grammar entry from BloodPad's curated VS Code / GitHub Linguist catalog
+/// or from a live sync of `github-linguist/linguist` (`languages.yml` + `grammars.yml` + `.gitmodules`).
+@derive(Eq)
+pub struct CatalogEntry {
+    pub name: str
+    pub scope_name: str
+    pub extensions: str
+    pub source_label: str
+    pub grammar_url: str
+    pub repo_url: str
+}
+
+priv const LINGUIST_RAW_BASE: str = "https://raw.githubusercontent.com/github-linguist/linguist/main"
+priv const VSCODE_RAW_BASE: str = "https://raw.githubusercontent.com/microsoft/vscode/main/extensions"
+
+/// Fast curated catalog of 40+ extra languages (excluding BloodPad's 18 built-in grammars)
+/// with direct raw HTTPS URLs to official VS Code and GitHub Linguist grammars.
+pub fn curated_catalog() -> Vec<CatalogEntry> {
+    [
+        CatalogEntry { name: "Ruby", scope_name: "source.ruby", extensions: "rb, rake, gemspec, Gemfile", source_label: "VS Code", grammar_url: "${VSCODE_RAW_BASE}/ruby/syntaxes/ruby.tmLanguage.json", repo_url: "https://github.com/rubyide/vscode-ruby" },
+        CatalogEntry { name: "PHP", scope_name: "source.php", extensions: "php, phtml", source_label: "VS Code", grammar_url: "${VSCODE_RAW_BASE}/php/syntaxes/php.tmLanguage.json", repo_url: "https://github.com/atom/language-php" },
+        CatalogEntry { name: "CSS", scope_name: "source.css", extensions: "css", source_label: "VS Code", grammar_url: "${VSCODE_RAW_BASE}/css/syntaxes/css.tmLanguage.json", repo_url: "https://github.com/microsoft/vscode-css-languageservice" },
+        CatalogEntry { name: "SCSS", scope_name: "source.css.scss", extensions: "scss", source_label: "VS Code", grammar_url: "${VSCODE_RAW_BASE}/scss/syntaxes/scss.tmLanguage.json", repo_url: "https://github.com/atom/language-sass" },
+        CatalogEntry { name: "Less", scope_name: "source.css.less", extensions: "less", source_label: "VS Code", grammar_url: "${VSCODE_RAW_BASE}/less/syntaxes/less.tmLanguage.json", repo_url: "https://github.com/atom/language-less" },
+        CatalogEntry { name: "Lua", scope_name: "source.lua", extensions: "lua", source_label: "VS Code", grammar_url: "${VSCODE_RAW_BASE}/lua/syntaxes/lua.tmLanguage.json", repo_url: "https://github.com/sumneko/lua.tmbundle" },
+        CatalogEntry { name: "Dockerfile", scope_name: "source.dockerfile", extensions: "Dockerfile, Containerfile", source_label: "VS Code", grammar_url: "${VSCODE_RAW_BASE}/docker/syntaxes/docker.tmLanguage.json", repo_url: "https://github.com/moby/moby" },
+        CatalogEntry { name: "Makefile", scope_name: "source.makefile", extensions: "Makefile, mk", source_label: "VS Code", grammar_url: "${VSCODE_RAW_BASE}/make/syntaxes/make.tmLanguage.json", repo_url: "https://github.com/textmate/make.tmbundle" },
+        CatalogEntry { name: "F#", scope_name: "source.fsharp", extensions: "fs, fsi, fsx", source_label: "VS Code", grammar_url: "${VSCODE_RAW_BASE}/fsharp/syntaxes/fsharp.tmLanguage.json", repo_url: "https://github.com/ionide/ionide-fsgrammar" },
+        CatalogEntry { name: "PowerShell", scope_name: "source.powershell", extensions: "ps1, psm1, psd1", source_label: "VS Code", grammar_url: "${VSCODE_RAW_BASE}/powershell/syntaxes/powershell.tmLanguage.json", repo_url: "https://github.com/PowerShell/EditorSyntax" },
+        CatalogEntry { name: "Clojure", scope_name: "source.clojure", extensions: "clj, cljs, cljc, edn", source_label: "VS Code", grammar_url: "${VSCODE_RAW_BASE}/clojure/syntaxes/clojure.tmLanguage.json", repo_url: "https://github.com/atom/language-clojure" },
+        CatalogEntry { name: "Perl", scope_name: "source.perl", extensions: "pl, pm", source_label: "VS Code", grammar_url: "${VSCODE_RAW_BASE}/perl/syntaxes/perl.tmLanguage.json", repo_url: "https://github.com/textmate/perl.tmbundle" },
+        CatalogEntry { name: "R", scope_name: "source.r", extensions: "r", source_label: "VS Code", grammar_url: "${VSCODE_RAW_BASE}/r/syntaxes/r.tmLanguage.json", repo_url: "https://github.com/REditorSupport/vscode-R" },
+        CatalogEntry { name: "Julia", scope_name: "source.julia", extensions: "jl", source_label: "VS Code", grammar_url: "${VSCODE_RAW_BASE}/julia/syntaxes/julia.tmLanguage.json", repo_url: "https://github.com/JuliaEditorSupport/atom-language-julia" },
+        CatalogEntry { name: "Groovy", scope_name: "source.groovy", extensions: "groovy, gradle", source_label: "VS Code", grammar_url: "${VSCODE_RAW_BASE}/groovy/syntaxes/groovy.tmLanguage.json", repo_url: "https://github.com/textmate/groovy.tmbundle" },
+        CatalogEntry { name: "Objective-C", scope_name: "source.objc", extensions: "m, mm", source_label: "VS Code", grammar_url: "${VSCODE_RAW_BASE}/objective-c/syntaxes/objective-c.tmLanguage.json", repo_url: "https://github.com/jeff-hykin/better-objc-syntax" },
+        CatalogEntry { name: "Dart", scope_name: "source.dart", extensions: "dart", source_label: "VS Code", grammar_url: "${VSCODE_RAW_BASE}/dart/syntaxes/dart.tmLanguage.json", repo_url: "https://github.com/Dart-Code/Dart-Code" },
+        CatalogEntry { name: "Diff", scope_name: "source.diff", extensions: "diff, patch", source_label: "VS Code", grammar_url: "${VSCODE_RAW_BASE}/diff/syntaxes/diff.tmLanguage.json", repo_url: "https://github.com/textmate/diff.tmbundle" },
+        CatalogEntry { name: "INI", scope_name: "source.ini", extensions: "ini, cfg, conf", source_label: "VS Code", grammar_url: "${VSCODE_RAW_BASE}/ini/syntaxes/ini.tmLanguage.json", repo_url: "https://github.com/textmate/ini.tmbundle" },
+        CatalogEntry { name: "Batch", scope_name: "source.batchfile", extensions: "bat, cmd", source_label: "VS Code", grammar_url: "${VSCODE_RAW_BASE}/bat/syntaxes/batchfile.tmLanguage.json", repo_url: "https://github.com/mmims/language-batchfile" },
+        CatalogEntry { name: "HLSL", scope_name: "source.hlsl", extensions: "hlsl, fx", source_label: "VS Code", grammar_url: "${VSCODE_RAW_BASE}/hlsl/syntaxes/hlsl.tmLanguage.json", repo_url: "https://github.com/tgjones/shaders-tmLanguage" },
+        CatalogEntry { name: "Handlebars", scope_name: "text.html.handlebars", extensions: "hbs, handlebars", source_label: "VS Code", grammar_url: "${VSCODE_RAW_BASE}/handlebars/syntaxes/Handlebars.tmLanguage.json", repo_url: "https://github.com/daaain/Handlebars" },
+        CatalogEntry { name: "Pug", scope_name: "text.pug", extensions: "pug, jade", source_label: "VS Code", grammar_url: "${VSCODE_RAW_BASE}/pug/syntaxes/pug.tmLanguage.json", repo_url: "https://github.com/davidrios/pug-tmbundle" },
+        CatalogEntry { name: "CoffeeScript", scope_name: "source.coffee", extensions: "coffee", source_label: "VS Code", grammar_url: "${VSCODE_RAW_BASE}/coffeescript/syntaxes/coffeescript.tmLanguage.json", repo_url: "https://github.com/atom/language-coffee-script" },
+        CatalogEntry { name: "LaTeX", scope_name: "text.tex.latex", extensions: "tex, sty, cls", source_label: "VS Code", grammar_url: "${VSCODE_RAW_BASE}/latex/syntaxes/LaTeX.tmLanguage.json", repo_url: "https://github.com/jlelong/LaTeX-Workshop" },
+        CatalogEntry { name: "Zig", scope_name: "source.zig", extensions: "zig, zon", source_label: "Linguist", grammar_url: "", repo_url: "https://github.com/ziglang/sublime-zig-language" },
+        CatalogEntry { name: "Kotlin", scope_name: "source.kotlin", extensions: "kt, kts", source_label: "Linguist", grammar_url: "", repo_url: "https://github.com/fwcd/vscode-kotlin" },
+        CatalogEntry { name: "TOML", scope_name: "source.toml", extensions: "toml, Cargo.toml", source_label: "Linguist", grammar_url: "", repo_url: "https://github.com/textmate/toml.tmbundle" },
+        CatalogEntry { name: "Elixir", scope_name: "source.elixir", extensions: "ex, exs", source_label: "Linguist", grammar_url: "", repo_url: "https://github.com/elixir-editors/elixir-tmbundle" },
+        CatalogEntry { name: "Haskell", scope_name: "source.haskell", extensions: "hs, lhs", source_label: "Linguist", grammar_url: "", repo_url: "https://github.com/JustusAdam/language-haskell" },
+        CatalogEntry { name: "Scala", scope_name: "source.scala", extensions: "scala, sc", source_label: "Linguist", grammar_url: "", repo_url: "https://github.com/scala/vscode-scala-syntax" },
+        CatalogEntry { name: "Nix", scope_name: "source.nix", extensions: "nix", source_label: "Linguist", grammar_url: "", repo_url: "https://github.com/sambacha/nix-tmlanguage" },
+        CatalogEntry { name: "Protobuf", scope_name: "source.proto", extensions: "proto", source_label: "Linguist", grammar_url: "", repo_url: "https://github.com/zxh0/vscode-proto3" },
+        CatalogEntry { name: "GraphQL", scope_name: "source.graphql", extensions: "graphql, gql", source_label: "Linguist", grammar_url: "", repo_url: "https://github.com/graphql/graphiql" },
+        CatalogEntry { name: "Terraform / HCL", scope_name: "source.hcl", extensions: "tf, tfvars, hcl", source_label: "Linguist", grammar_url: "", repo_url: "https://github.com/hashicorp/syntax" },
+        CatalogEntry { name: "Svelte", scope_name: "source.svelte", extensions: "svelte", source_label: "Linguist", grammar_url: "", repo_url: "https://github.com/sveltejs/language-tools" },
+        CatalogEntry { name: "Vue", scope_name: "text.html.vue", extensions: "vue", source_label: "Linguist", grammar_url: "", repo_url: "https://github.com/vuejs/textmate" },
+        CatalogEntry { name: "OCaml", scope_name: "source.ocaml", extensions: "ml, mli", source_label: "Linguist", grammar_url: "", repo_url: "https://github.com/ocamllabs/vscode-ocaml-platform" },
+        CatalogEntry { name: "Erlang", scope_name: "source.erlang", extensions: "erl, hrl", source_label: "Linguist", grammar_url: "", repo_url: "https://github.com/erlang-ls/grammar" },
+        CatalogEntry { name: "Odin", scope_name: "source.odin", extensions: "odin", source_label: "Linguist", grammar_url: "", repo_url: "https://github.com/odin-lang/sublime-odin" },
+        CatalogEntry { name: "Gleam", scope_name: "source.gleam", extensions: "gleam", source_label: "Linguist", grammar_url: "", repo_url: "https://github.com/gleam-lang/vscode-gleam" },
+        CatalogEntry { name: "Nim", scope_name: "source.nim", extensions: "nim, nims", source_label: "Linguist", grammar_url: "", repo_url: "https://github.com/pragmagic/vscode-nim" },
+        CatalogEntry { name: "CMake", scope_name: "source.cmake", extensions: "cmake, CMakeLists.txt", source_label: "Linguist", grammar_url: "", repo_url: "https://github.com/twxs/vs.language.cmake" },
+        CatalogEntry { name: "GLSL", scope_name: "source.glsl", extensions: "glsl, vert, frag, comp", source_label: "Linguist", grammar_url: "", repo_url: "https://github.com/polym0rph/GLSL.tmbundle" },
+        CatalogEntry { name: "WGSL", scope_name: "source.wgsl", extensions: "wgsl", source_label: "Linguist", grammar_url: "", repo_url: "https://github.com/PolyMeilex/vscode-wgsl" },
+    ]
+}
+
+/// Fetches a UTF-8 text payload over HTTPS using the OS-bundled `curl` (audited system TLS on
+/// macOS, Linux, and Windows 10/11 — zero extra binary bloat).
+priv fn https_get_text(url: str) -> Result<str, str> needs { std.sys.Process } {
+    let prog = if std.os.windows() { "curl.exe" } else { "curl" }
+    let cmd = std.sys.Command {
+        program: prog.clone()
+        args: ["-fsSL", "--max-time", "20", "-H", "User-Agent: BloodPad/0.1", url.clone()]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 22_000_000_000u64
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        Result.Ok(out.stdout)
+    } catch {
+        std.sys.Nonzero { output, .. } => Result.Err("HTTP fetch failed for $url: ${output.stderr.trim()}")
+        std.sys.IoError { .. } => Result.Err("Could not invoke $prog to fetch $url")
+    }
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2u64 {
+        let a = t.byte(0u64)
+        let b = t.byte(t.len() - 1u64)
+        if (a == '"' && b == '"') || (a == '\'' && b == '\'') {
+            let v: view str = t[1u64..(t.len() - 1u64)]
+            return v.to_owned()
+        }
+    }
+    move t
+}
+
+/// Parses GitHub Linguist's `.gitmodules` into `submodule_path -> repo_url`.
+pub fn parse_gitmodules(raw: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let lines = raw.lines()
+    let cur_path = ""
+    let cur_url = ""
+    for i in 0u64..lines.len() {
+        let ln = lines[i].trim()
+        if ln.starts_with("[submodule ") {
+            if !cur_path.is_empty() && !cur_url.is_empty() {
+                out.insert(cur_path.clone(), cur_url.clone())
+            }
+            cur_path = ""
+            cur_url = ""
+        } else if ln.starts_with("path") {
+            let eq: Option<u64> = try { .Some(ln.find("=")?) } catch { NotFound => .None }
+            if eq is .Some(p) {
+                let rv: view str = ln[(p + 1u64)..ln.len()]
+                cur_path = rv.to_owned().trim()
+            }
+        } else if ln.starts_with("url") {
+            let eq: Option<u64> = try { .Some(ln.find("=")?) } catch { NotFound => .None }
+            if eq is .Some(p) {
+                let rv: view str = ln[(p + 1u64)..ln.len()]
+                let u = rv.to_owned().trim()
+                if u.ends_with(".git") && u.len() > 4u64 {
+                    let uv: view str = u[0u64..(u.len() - 4u64)]
+                    u = uv.to_owned()
+                }
+                cur_url = move u
+            }
+        }
+    }
+    if !cur_path.is_empty() && !cur_url.is_empty() {
+        out.insert(move cur_path, move cur_url)
+    }
+    move out
+}
+
+/// Parses GitHub Linguist's `grammars.yml` into `tm_scope -> submodule_path_or_url`.
+pub fn parse_grammars_yml(raw: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let lines = raw.lines()
+    let cur_key = ""
+    for i in 0u64..lines.len() {
+        let raw_ln = lines[i]
+        let t = raw_ln.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        if !raw_ln.starts_with(" ") && !raw_ln.starts_with("\t") && !t.starts_with("-") && t.ends_with(":") {
+            let kv: view str = t[0u64..(t.len() - 1u64)]
+            cur_key = strip_quotes(kv.to_owned())
+        } else if t.starts_with("- ") && !cur_key.is_empty() {
+            let sv: view str = t[2u64..t.len()]
+            let sc = strip_quotes(sv.to_owned())
+            if !sc.is_empty() && !out.contains(sc) {
+                out.insert(move sc, cur_key.clone())
+            }
+        }
+    }
+    move out
+}
+
+/// Parses GitHub Linguist's `lib/linguist/languages.yml` and joins each language's `tm_scope`
+/// with `grammars.yml` and `.gitmodules` to build full installable `CatalogEntry` rows.
+pub fn parse_languages_yml(
+    raw: str,
+    scope_to_mod: Map<str, str>,
+    mod_to_url: Map<str, str>,
+) -> Vec<CatalogEntry> {
+    let out: Vec<CatalogEntry> = []
+    let lines = raw.lines()
+    let cur_name = ""
+    let cur_scope = ""
+    let cur_exts: Vec<str> = []
+    let list_mode: u8 = 0u8 // 0=none, 1=extensions, 2=filenames
+
+    for i in 0u64..lines.len() {
+        let raw_ln = lines[i]
+        let t = raw_ln.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        let is_top = !raw_ln.starts_with(" ") && !raw_ln.starts_with("\t") && t.ends_with(":")
+        if is_top {
+            if !cur_name.is_empty() && !cur_scope.is_empty() && cur_scope != "none" {
+                let mod_or_url = scope_to_mod.lookup(cur_scope.clone()) ?? ""
+                let repo_u = if mod_or_url.starts_with("http") {
+                    ""
+                } else {
+                    mod_to_url.lookup(mod_or_url.clone()) ?? ""
+                }
+                let direct_u = if mod_or_url.starts_with("http") { mod_or_url } else { "" }
+                if !repo_u.is_empty() || !direct_u.is_empty() {
+                    out.push(CatalogEntry {
+                        name: cur_name.clone()
+                        scope_name: cur_scope.clone()
+                        extensions: std.text.join(cur_exts, ", ")
+                        source_label: "Linguist"
+                        grammar_url: move direct_u
+                        repo_url: move repo_u
+                    })
+                }
+            }
+            let nv: view str = t[0u64..(t.len() - 1u64)]
+            cur_name = strip_quotes(nv.to_owned())
+            cur_scope = ""
+            cur_exts = []
+            list_mode = 0u8
+            continue
+        }
+        if t.starts_with("tm_scope:") {
+            let sv: view str = t[9u64..t.len()]
+            cur_scope = strip_quotes(sv.to_owned())
+            list_mode = 0u8
+        } else if t == "extensions:" {
+            list_mode = 1u8
+        } else if t == "filenames:" {
+            list_mode = 2u8
+        } else if t.starts_with("- ") && list_mode != 0u8 {
+            if cur_exts.len() < 8u64 {
+                let ev: view str = t[2u64..t.len()]
+                let ext = strip_quotes(ev.to_owned())
+                if ext.starts_with(".") && ext.len() > 1u64 {
+                    let ev2: view str = ext[1u64..ext.len()]
+                    ext = ev2.to_owned()
+                }
+                if !ext.is_empty() { cur_exts.push(move ext) }
+            }
+        } else if !t.starts_with("-") {
+            list_mode = 0u8
+        }
+    }
+    if !cur_name.is_empty() && !cur_scope.is_empty() && cur_scope != "none" {
+        let mod_or_url = scope_to_mod.lookup(cur_scope.clone()) ?? ""
+        let repo_u = if mod_or_url.starts_with("http") { "" } else { mod_to_url.lookup(mod_or_url.clone()) ?? "" }
+        let direct_u = if mod_or_url.starts_with("http") { mod_or_url } else { "" }
+        if !repo_u.is_empty() || !direct_u.is_empty() {
+            out.push(CatalogEntry {
+                name: move cur_name
+                scope_name: move cur_scope
+                extensions: std.text.join(cur_exts, ", ")
+                source_label: "Linguist"
+                grammar_url: move direct_u
+                repo_url: move repo_u
+            })
+        }
+    }
+    move out
+}
+
+/// Merges curated direct-URL entries with synced GitHub Linguist entries,
+/// deduplicating by `scope_name` and excluding BloodPad's 18 built-in grammars.
+pub fn merge_catalogs(curated: Vec<CatalogEntry>, linguist: Vec<CatalogEntry>) -> Vec<CatalogEntry> {
+    let out: Vec<CatalogEntry> = []
+    let seen: Set<str> = Set.new()
+    for i in 0u64..curated.len() {
+        let sc = curated[i].scope_name.clone()
+        if !bloodpad.textmate.is_builtin_scope(sc) && !seen.contains(sc) {
+            seen.insert(move sc)
+            out.push(CatalogEntry {
+                name: curated[i].name.clone()
+                scope_name: curated[i].scope_name.clone()
+                extensions: curated[i].extensions.clone()
+                source_label: curated[i].source_label.clone()
+                grammar_url: curated[i].grammar_url.clone()
+                repo_url: curated[i].repo_url.clone()
+            })
+        }
+    }
+    for j in 0u64..linguist.len() {
+        let sc = linguist[j].scope_name.clone()
+        if !bloodpad.textmate.is_builtin_scope(sc) && !seen.contains(sc) {
+            seen.insert(move sc)
+            out.push(CatalogEntry {
+                name: linguist[j].name.clone()
+                scope_name: linguist[j].scope_name.clone()
+                extensions: linguist[j].extensions.clone()
+                source_label: linguist[j].source_label.clone()
+                grammar_url: linguist[j].grammar_url.clone()
+                repo_url: linguist[j].repo_url.clone()
+            })
+        }
+    }
+    move out
+}
+
+/// Encodes catalog entries as a compact tab-separated cache (`name\tscope\texts\tsrc\tgurl\trurl`).
+pub fn encode_catalog_tsv(entries: [CatalogEntry]) -> str {
+    let out = std.bytes.Bytes.with_capacity(entries.len() * 120u64 + 64u64)
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        out.push_str(e.name)
+        out.push_byte('\t')
+        out.push_str(e.scope_name)
+        out.push_byte('\t')
+        out.push_str(e.extensions)
+        out.push_byte('\t')
+        out.push_str(e.source_label)
+        out.push_byte('\t')
+        out.push_str(e.grammar_url)
+        out.push_byte('\t')
+        out.push_str(e.repo_url)
+        out.push_byte('\n')
+    }
+    bloodpad.buffer.bytes_to_utf8_lossy(out.view_of())
+}
+
+/// Decodes catalog entries from the local TSV cache.
+pub fn decode_catalog_tsv(raw: str) -> Vec<CatalogEntry> {
+    let out: Vec<CatalogEntry> = []
+    let lines = raw.lines()
+    for i in 0u64..lines.len() {
+        let parts = lines[i].split("\t")
+        if parts.len() >= 6u64 && !parts[0].is_empty() && !parts[1].is_empty() {
+            out.push(CatalogEntry {
+                name: parts[0].clone()
+                scope_name: parts[1].clone()
+                extensions: parts[2].clone()
+                source_label: parts[3].clone()
+                grammar_url: parts[4].clone()
+                repo_url: parts[5].clone()
+            })
+        }
+    }
+    move out
+}
+
+/// Path to BloodPad's cached Linguist catalog (`~/.config/bloodpad/linguist-catalog.tsv`).
+pub fn catalog_cache_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(sp) = bloodpad.config.settings_path() else { return .None }
+    let parent_opt: Option<str> = try { .Some(std.path.parent(sp)?) } catch { NotFound => .None }
+    match move parent_opt {
+        .Some(dir) => .Some(std.path.join(dir, "linguist-catalog.tsv"))
+        .None => .None
+    }
+}
+
+/// Loads curated catalog merged with any previously synced Linguist cache (zero network calls).
+pub fn load_catalog() -> Vec<CatalogEntry> needs { std.sys.Env, std.sys.Fs } {
+    let cur = curated_catalog()
+    let .Some(cp) = catalog_cache_path() else { return move cur }
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(cp)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    if raw_opt is .Some(raw) {
+        let cached = decode_catalog_tsv(raw)
+        if !cached.is_empty() {
+            return merge_catalogs(cur, cached)
+        }
+    }
+    move cur
+}
+
+/// Fetches live `.gitmodules`, `grammars.yml`, and `lib/linguist/languages.yml` from
+/// `github-linguist/linguist`, joins all 3 in pure Blood, saves the local TSV cache,
+/// and returns `(merged_catalog, linguist_lang_count, submodule_count)`.
+pub fn sync_linguist_catalog() -> Result<(Vec<CatalogEntry>, u64, u64), str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let gm_raw = match https_get_text("${LINGUIST_RAW_BASE}/.gitmodules") {
+        .Ok(s) => move s
+        .Err(e) => return Result.Err(e)
+    }
+    let gy_raw = match https_get_text("${LINGUIST_RAW_BASE}/grammars.yml") {
+        .Ok(s) => move s
+        .Err(e) => return Result.Err(e)
+    }
+    let ly_raw = match https_get_text("${LINGUIST_RAW_BASE}/lib/linguist/languages.yml") {
+        .Ok(s) => move s
+        .Err(e) => return Result.Err(e)
+    }
+
+    let mod_to_url = parse_gitmodules(gm_raw)
+    let sub_count = mod_to_url.len()
+    let scope_to_mod = parse_grammars_yml(gy_raw)
+    let ling_entries = parse_languages_yml(ly_raw, scope_to_mod, mod_to_url)
+    let ling_count = ling_entries.len()
+    let merged = merge_catalogs(curated_catalog(), ling_entries)
+
+    if catalog_cache_path() is .Some(cp) {
+        let parent_opt: Option<str> = try { .Some(std.path.parent(cp)?) } catch { NotFound => .None }
+        if parent_opt is .Some(dir) {
+            let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let tsv = encode_catalog_tsv(merged.view_of())
+        let _ = try {
+            std.sys.Fs.write_atomic(cp, std.bytes.of_str(tsv).view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    Result.Ok((move merged, ling_count, sub_count))
+}
+
+/// Extracts `owner/repo` from a `https://github.com/owner/repo` URL.
+priv fn github_owner_repo(repo_url: str) -> Option<str> {
+    let prefix = "https://github.com/"
+    if !repo_url.starts_with(prefix) { return .None }
+    let rest_v: view str = repo_url[prefix.len()..repo_url.len()]
+    let rest = rest_v.to_owned()
+    if rest.ends_with(".git") && rest.len() > 4u64 {
+        let rv: view str = rest[0u64..(rest.len() - 4u64)]
+        rest = rv.to_owned()
+    }
+    let parts = rest.split("/")
+    if parts.len() >= 2u64 && !parts[0].is_empty() && !parts[1].is_empty() {
+        .Some("${parts[0]}/${parts[1]}")
+    } else {
+        .None
+    }
+}
+
+/// Queries GitHub's recursive git tree API in pure Blood to locate the best `.tmLanguage.json` or
+/// `.tmLanguage` grammar file inside a Linguist submodule repository.
+priv fn resolve_github_grammar_url(repo_url: str, scope_name: str) -> Result<str, str>
+    needs { std.sys.Process }
+{
+    let .Some(slug) = github_owner_repo(repo_url) else {
+        return Result.Err("Unsupported grammar repository URL: $repo_url")
+    }
+    let api_url = "https://api.github.com/repos/${slug}/git/trees/HEAD?recursive=1"
+    let json_raw = match https_get_text(api_url) {
+        .Ok(s) => move s
+        .Err(e) => return Result.Err(e)
+    }
+    let bytes = std.bytes.of_str(json_raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let tree_opt: Option<std.json.Cursor> = try { root.opt_field("tree")? } catch { std.json.Bad { .. } => .None }
+    let .Some(tree_cur) = tree_opt else { return Result.Err("Could not inspect repository tree for $slug") }
+
+    let c = tree_cur
+    let best_path = ""
+    let best_score: u64 = 0u64
+    let scope_tail = scope_name.lower()
+    if scope_tail.starts_with("source.") && scope_tail.len() > 7u64 {
+        let tv: view str = scope_tail[7u64..scope_tail.len()]
+        scope_tail = tv.to_owned()
+    }
+    loop {
+        let e_opt = try { c.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(el) = e_opt else { break }
+        let p_opt: Option<str> = try { el.opt_str("path")? } catch { std.json.Bad { .. } => .None }
+        let .Some(p) = p_opt else { continue }
+        let lo = p.lower()
+        let score: u64 = if lo.ends_with(".tmlanguage.json") {
+            100u64
+        } else if lo.ends_with(".tmlanguage") {
+            85u64
+        } else if lo.ends_with(".plist") && (lo.contains("syntaxes") || lo.contains("grammar")) {
+            60u64
+        } else {
+            0u64
+        }
+        if score == 0u64 { continue }
+        if lo.contains("test") || lo.contains("fixture") { continue }
+        if !scope_tail.is_empty() && lo.contains(scope_tail) {
+            score += 20u64
+        }
+        if score > best_score {
+            best_score = score
+            best_path = move p
+        }
+    }
+    if best_path.is_empty() {
+        return Result.Err("No .tmLanguage.json or .tmLanguage file found in $slug")
+    }
+    // Percent-encode spaces in repo file paths if present.
+    let encoded = best_path.replace(" ", "%20")
+    Result.Ok("https://raw.githubusercontent.com/${slug}/HEAD/${encoded}")
+}
+
+/// Fetches, compiles, and installs a `CatalogEntry` into BloodPad's pluggable grammars folder,
+/// returning the compiled `TmGrammar` and a user-facing status summary.
+pub fn install_catalog_entry(entry: CatalogEntry) -> Result<(bloodpad.textmate.TmGrammar, str), str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let .Some(dir) = bloodpad.config.grammars_dir_path() else {
+        return Result.Err("Could not determine grammars config directory")
+    }
+    let fetch_url = if !entry.grammar_url.is_empty() {
+        entry.grammar_url.clone()
+    } else if !entry.repo_url.is_empty() {
+        match resolve_github_grammar_url(entry.repo_url, entry.scope_name) {
+            .Ok(u) => move u
+            .Err(e) => return Result.Err(e)
+        }
+    } else {
+        return Result.Err("No download URL available for ${entry.name}")
+    }
+
+    let raw = match https_get_text(fetch_url) {
+        .Ok(s) => move s
+        .Err(e) => return Result.Err(e)
+    }
+    match bloodpad.config.parse_any_tmlanguage(raw) {
+        .Err(e) => Result.Err("Grammar parse error for ${entry.name}: $e")
+        .Ok((g, json_text)) => {
+            let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+            let safe = std.bytes.Bytes.with_capacity(g.scope_name.len() + 20u64)
+            for i in 0u64..g.scope_name.len() {
+                let b = g.scope_name.byte(i)
+                let ok_ch = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_'
+                safe.push_byte(if ok_ch { b } else { '-' })
+            }
+            safe.push_str(".tmLanguage.json")
+            let fname = try { safe.to_str()? } catch { std.Malformed { .. } => "custom.tmLanguage.json" }
+            let dest = std.path.join(dir, fname)
+            let wrote = try {
+                std.sys.Fs.write_atomic(dest, std.bytes.of_str(json_text).view_of())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !wrote {
+                return Result.Err("Failed writing grammar to $dest")
+            }
+            g.is_builtin = false
+            g.source_path = dest.clone()
+            let summary = "Installed ${g.name} (${g.scope_name}, ${g.compiled_rules} rules) -> $dest"
+            Result.Ok((move g, move summary))
+        }
+    }
+}
+
+/// Case-insensitive search across catalog names, scope names, and file extensions.
+pub fn search_catalog(entries: [CatalogEntry], query: str) -> Vec<u64> {
+    let q = query.trim().lower()
+    let out: Vec<u64> = []
+    for i in 0u64..entries.len() {
+        if q.is_empty() {
+            out.push(i)
+            continue
+        }
+        if entries[i].name.lower().contains(q)
+            || entries[i].scope_name.lower().contains(q)
+            || entries[i].extensions.lower().contains(q)
+        {
+            out.push(i)
+        }
+    }
+    move out
+}
+
+/// Finds the best matching catalog entry for a CLI language query (exact name/scope/ext first, then substring).
+pub fn find_best_entry(entries: [CatalogEntry], query: str) -> Option<u64> {
+    let q = query.trim().lower()
+    if q.is_empty() { return .None }
+    for i in 0u64..entries.len() {
+        let nl = entries[i].name.lower()
+        let sl = entries[i].scope_name.lower()
+        if nl == q || sl == q || sl == "source.${q}" {
+            return .Some(i)
+        }
+    }
+    let matches = search_catalog(entries, q)
+    if matches.len() > 0u64 { .Some(matches[0]) } else { .None }
+}

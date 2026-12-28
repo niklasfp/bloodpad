@@ -1,0 +1,509 @@
+namespace bloodpad.model
+
+/// Application version and build metadata shown in the About dialog and `--version`.
+pub const APP_VERSION: str = "0.1.0"
+pub const BUILD_GIT_SHA: str = "1772b51"
+pub const BUILD_TOOLCHAIN: str = "blood 0.0.25"
+
+/// Active modal dialog overlay.
+@derive(Copy, Eq, Hash, Show)
+pub enum ModalKind {
+    None
+    GoToLine
+    LanguagePicker
+    ScopeInspector
+    Settings
+    About
+    CommandPalette
+}
+
+/// Active dropdown menu in the main menu bar.
+@derive(Copy, Eq, Hash, Show)
+pub enum MenuId {
+    None
+    File
+    Edit
+    Selection
+    Search
+    View
+    Language
+}
+
+/// Active right-click context menu overlay (on a document tab or inside the code editor).
+@derive(Copy, Eq, Show)
+pub enum ContextMenuKind {
+    None
+    Tab { tab_idx: u64, x: f32, y: f32 }
+    Editor { x: f32, y: f32 }
+}
+
+/// Category tabs inside the Preferences / Settings dialog (`Cmd+,`).
+@derive(Copy, Eq, Hash, Show)
+pub enum SettingsCategory {
+    Appearance
+    Typography
+    Editor
+    Keybindings
+    LargeFiles
+    Syntax
+}
+
+/// Cursor navigation & word-editing keybinding profile.
+@derive(Copy, Eq, Hash, Show)
+pub enum KeymapProfile {
+    Native
+    PcStandard
+}
+
+/// Visual caret shape in the editor viewport.
+@derive(Copy, Eq, Hash, Show)
+pub enum CursorStyle {
+    Bar
+    Block
+    Underline
+}
+
+pub fn CursorStyle.label(c: CursorStyle) -> str {
+    match c {
+        .Bar => "Line Bar"
+        .Block => "Solid Block"
+        .Underline => "Underline"
+    }
+}
+
+/// Categorized editor preferences managed by the Settings dialog (`Cmd+,` / `Ctrl+,`).
+@derive(Eq)
+pub struct EditorSettings {
+    // Appearance
+    pub show_line_numbers: bool = true
+    pub highlight_current_line: bool = true
+    pub match_brackets: bool = true
+    pub show_status_bar: bool = true
+    pub indent_guides: bool = true
+    pub ruler_col: u64 = 0u64
+    // Typography
+    pub line_height_pct: u64 = 150u64
+    pub cursor_style: CursorStyle = CursorStyle.Bar
+    pub font_weight: u8 = 0u8
+    pub font_ligatures: bool = true
+    // Editor & Indentation
+    pub tab_size: u64 = 4u64
+    pub insert_spaces: bool = true
+    pub auto_indent: bool = true
+    pub auto_close_brackets: bool = true
+    pub scroll_speed_pct: u64 = 100u64
+    pub scroll_past_end: bool = true
+    pub trim_trailing_on_save: bool = false
+    pub ensure_final_newline: bool = true
+    pub default_eol: bloodpad.buffer.EolMode = bloodpad.buffer.EolMode.Lf
+    // Keybindings & Cursor Navigation
+    pub keymap_profile: KeymapProfile = KeymapProfile.Native
+    pub smart_home: bool = true
+    pub subword_navigation: bool = true
+    pub macos_emacs_ctrl: bool = true
+    // Large Files & Performance
+    pub paged_threshold_mb: u64 = 4u64
+    pub max_cached_pages: u64 = 32u64
+    pub max_tokenize_bytes: u64 = 1024u64
+    pub max_search_hits: u64 = 5000u64
+    // Syntax & Languages
+    pub auto_detect_grammar: bool = true
+}
+
+/// Snapshot of a recently closed tab for `File -> Reopen Closed Tab (Cmd+Shift+T)`.
+pub struct ClosedTabInfo {
+    pub title: str
+    pub path: str
+    pub content: str
+    pub grammar_idx: u64
+}
+
+/// Host I/O action deferred from the pure UI reducer to the main event loop.
+@derive(Eq, Show)
+pub enum PendingIo {
+    None
+    OpenFileDialog
+    OpenSpecificPath { path: str }
+    SaveActiveTab
+    SaveActiveTabAs
+    SaveAllTabs
+    ReloadActiveTab
+    ReloadTabAt { idx: u64 }
+    RevealActiveFile
+    RevealPath { path: str }
+    LoadGrammarDialog
+    ReloadGrammarsFolder
+    SyncLinguistCatalog
+    InstallCatalogGrammar { idx: u64 }
+    RemoveGrammar { scope_name: str }
+    GenerateLargeDemo
+    ClipboardCopy { text: str }
+    ClipboardCut { text: str }
+    ClipboardPaste
+}
+
+/// One pre-tokenized viewport line cached for 60 FPS GPU rendering without re-lexing every frame.
+pub struct CachedHighlightLine {
+    pub line_idx: u64
+    pub byte_start: u64
+    pub text: str
+    pub spans: Vec<bloodpad.textmate.TokenSpan>
+}
+
+/// One open editor tab holding a Piece Table buffer, cursor/selection, bookmarks, find state,
+/// and cached TextMate viewport highlights.
+pub struct TabDoc {
+    pub id: u64
+    pub title: str
+    pub path: str
+    pub buf: bloodpad.buffer.TextBuffer
+    pub grammar_idx: u64
+    pub cursor: u64
+    pub anchor: u64
+    pub preferred_col: u64
+    pub scroll_line: u64
+    pub scroll_px_acc: f32
+    pub scroll_col: u64
+    pub scroll_col_px_acc: f32
+    pub bookmarks: Vec<u64>
+    pub find_hits: Vec<bloodpad.buffer.SearchHit>
+    pub find_truncated: bool
+    pub find_active_idx: u64
+    pub find_error: str
+    pub needs_prefetch: bool
+    pub needs_paged_search: bool
+    pub pending_goto_line: Option<u64>
+    pub pending_goto_col: u64
+    // Viewport highlight cache
+    pub hl_rev: u64
+    pub hl_grammar: u64
+    pub hl_first_line: u64
+    pub hl_count: u64
+    pub hl_valid: bool
+    pub hl_lines: Vec<CachedHighlightLine>
+    pub cursor_scope: str
+}
+
+/// One installed system font family discovered from the OS font catalog.
+@derive(Eq)
+pub struct SystemFontEntry {
+    pub family: str
+    pub is_mono: bool
+}
+
+/// Snapshot saved when opening Settings so `Cancel` / `Esc` cleanly reverts live previews.
+pub struct SettingsSnapshot {
+    pub settings: EditorSettings
+    pub theme: bloodpad.theme.ThemeId
+    pub font_pt: f32
+    pub font_family: str
+    pub word_wrap: bool
+    pub show_whitespace: bool
+    pub show_minimap: bool
+}
+
+/// Full application state for BloodPad.
+pub struct EditorState {
+    pub tabs: Vec<TabDoc>
+    pub active_tab: u64
+    pub next_tab_id: u64
+    pub grammars: Vec<bloodpad.textmate.TmGrammar>
+    pub catalog: Vec<bloodpad.linguist.CatalogEntry>
+    pub catalog_search: str
+    pub theme: bloodpad.theme.ThemeId
+    pub font_pt: f32
+    pub font_family: str
+    pub font_input: str
+    pub font_search: str
+    pub font_mono_only: bool
+    pub font_combo_open: bool
+    pub system_fonts: Vec<SystemFontEntry>
+    pub font_loaded_ok: bool
+    pub code_char_w_ratio: f32
+    pub word_wrap: bool
+    pub show_whitespace: bool
+    pub show_minimap: bool
+    pub overtype: bool
+    pub settings: EditorSettings
+    pub settings_dirty: bool
+    pub settings_cat: SettingsCategory
+    pub settings_snapshot: Option<SettingsSnapshot>
+    pub open_menu: MenuId
+    pub force_in_window_menu: bool
+    /// Notepad++ / Five-Pens persistent token highlighters (slots 0..4 for Pens 1..5).
+    pub pens: Vec<str>
+    pub closed_tabs: Vec<ClosedTabInfo>
+    pub recent_files: Vec<str>
+    pub find_open: bool
+    pub replace_open: bool
+    pub find_query: str
+    pub replace_text: str
+    pub find_opts: bloodpad.buffer.SearchOptions
+    pub goto_input: str
+    pub modal: ModalKind
+    pub viewport_rows: u64
+    pub viewport_cols: u64
+    pub viewport_w: f32
+    pub viewport_h: f32
+    pub mac_fullscreen: bool
+    pub mac_left_inset: f32
+    pub mac_titlebar_h: f32
+    pub mouse_selecting: bool
+    pub settings_scroll_y: f32
+    pub settings_scroll_h: f32
+    pub settings_content_h: f32
+    pub font_scroll_y: f32
+    pub font_scroll_h: f32
+    pub font_content_h: f32
+    pub busy_status: str
+    pub status_toast: str
+    pub pending_io: PendingIo
+    pub tooltip_key: str = ""
+    pub tooltip_title: str = ""
+    pub tooltip_detail: str = ""
+    pub tooltip_x: f32 = 0.0
+    pub tooltip_y: f32 = 0.0
+    pub tooltip_above: bool = false
+    pub tooltip_visible: bool = false
+    pub anim_time_s: f32 = 4.2
+    pub ctx_menu: ContextMenuKind = ContextMenuKind.None
+    pub palette_query: str = ""
+    pub palette_selected: u64 = 0u64
+    pub devtools_open: bool = false
+    pub dev: DevMetrics = DevMetrics {}
+}
+
+/// One searchable entry in the cross-platform Command Palette (`Cmd+K` / `Ctrl+K`).
+pub struct PaletteCommand {
+    pub category: str
+    pub label: str
+    pub shortcut: str
+    pub active: bool
+    pub msg: Msg
+}
+
+/// Live runtime telemetry displayed in the Developer Tools side window (`Opt+Cmd+I` / `Ctrl+Shift+I`).
+pub struct DevMetrics {
+    pub fps_x10: u64 = 0u64
+    pub is_idle: bool = true
+    pub ttfr_us: u64 = 0u64
+    pub total_frames: u64 = 0u64
+    pub last_frame_us: u64 = 0u64
+    pub last_cpu_us: u64 = 0u64
+    pub last_gpu_us: u64 = 0u64
+    pub avg_frame_us: u64 = 0u64
+    pub min_frame_us: u64 = 0u64
+    pub max_frame_us: u64 = 0u64
+    pub last_kind: str = "Idle"
+    pub last_tris: u64 = 0u64
+    pub last_icons: u64 = 0u64
+    pub last_strokes: u64 = 0u64
+    pub rss_bytes: u64 = 0u64
+    pub footprint_bytes: u64 = 0u64
+    pub exe_bytes: u64 = 0u64
+    pub cpu_pct_x10: u64 = 0u64
+    pub cpu_user_ms: u64 = 0u64
+    pub cpu_sys_ms: u64 = 0u64
+    pub cpu_cores: u32 = 0u32
+    pub ram_mb: u64 = 0u64
+    pub history_total_us: Vec<u64> = []
+    pub history_cpu_us: Vec<u64> = []
+    pub history_gpu_us: Vec<u64> = []
+}
+
+/// All UI and keyboard/pointer/host messages handled by the BloodPad reducer.
+pub enum Msg {
+    Noop
+    // Menus & Context Menus
+    ToggleMenu { id: MenuId }
+    CloseMenu
+    OpenTabContextMenu { tab_idx: u64, x: f32, y: f32 }
+    OpenEditorContextMenu { x: f32, y: f32 }
+    CloseContextMenu
+    // Tabs & File menu
+    NewTab
+    SelectTab { idx: u64 }
+    CloseTab { idx: u64 }
+    CloseOtherTabs
+    CloseOtherTabsKeeping { idx: u64 }
+    CloseTabsToRight { idx: u64 }
+    CloseAllTabs
+    ReopenClosedTab
+    NextTab
+    PrevTab
+    // File & Grammar host triggers
+    RequestOpenFile
+    RequestOpenRecent { path: str }
+    ClearRecentFiles
+    RequestSave
+    RequestSaveAs
+    RequestSaveAll
+    RequestReload
+    RequestReloadTab { idx: u64 }
+    RequestRevealInFinder
+    RequestRevealTab { idx: u64 }
+    RequestCopyTabPath { idx: u64 }
+    RequestLoadGrammar
+    RequestReloadGrammars
+    RequestSyncLinguist
+    RequestInstallCatalogGrammar { idx: u64 }
+    RequestRemoveGrammar { scope_name: str }
+    SetCatalogSearch { text: str }
+    RequestGenerateLargeDemo
+    OpenFileLoaded { title: str, path: str, buf: bloodpad.buffer.TextBuffer }
+    ReloadLoaded { buf: bloodpad.buffer.TextBuffer }
+    GrammarLoaded { grammar: bloodpad.textmate.TmGrammar }
+    FileSaved { path: str, title: str }
+    SetToast { text: str }
+    // Editing
+    InsertText { text: str }
+    InsertNewline
+    InsertTab
+    OutdentLine
+    Backspace
+    DeleteForward
+    DeleteWordLeft
+    DeleteWordRight
+    DeleteToLineStart
+    DeleteToLineEnd
+    DuplicateLine
+    MoveLineUp
+    MoveLineDown
+    ToggleLineComment
+    DeleteLine
+    TrimTrailingWhitespace
+    SortLinesAsc
+    Undo
+    Redo
+    // Clipboard
+    RequestCopy
+    RequestCut
+    RequestPaste
+    PasteReceived { text: str }
+    // Cursor & Selection
+    MoveLeft { extend: bool }
+    MoveRight { extend: bool }
+    MoveWordLeft { extend: bool }
+    MoveWordRight { extend: bool }
+    MoveSubwordLeft { extend: bool }
+    MoveSubwordRight { extend: bool }
+    MoveUp { extend: bool }
+    MoveDown { extend: bool }
+    MoveLineHome { extend: bool }
+    MoveLineEnd { extend: bool }
+    MoveDocStart { extend: bool }
+    MoveDocEnd { extend: bool }
+    PageUp { extend: bool }
+    PageDown { extend: bool }
+    SelectAll
+    SelectLine
+    ExpandSelectionToWord
+    JumpToMatchingBracket
+    ClickPosition { line: u64, col: u64, extend: bool }
+    DragSelectPosition { line: u64, col: u64 }
+    EndMouseSelect
+    DoubleClickWord { line: u64, col: u64 }
+    TripleClickLine { line: u64 }
+    // Scrolling
+    ScrollLines { delta: i64 }
+    ScrollWheel { dx: f32, dy: f32, row_h: f32, char_w: f32, precise: bool }
+    ScrollToLine { line: u64 }
+    ScrollCols { delta: i64 }
+    ScrollToCol { col: u64 }
+    // Bookmarks & Five-Pen Token Highlighters (Notepad++ signature features)
+    ToggleBookmark { line: u64 }
+    ToggleBookmarkAtCursor
+    NextBookmark
+    PrevBookmark
+    ClearBookmarks
+    MarkPenAtCursor { pen: u64 }
+    ClearPen { pen: u64 }
+    ClearAllPens
+    // Find & Replace
+    OpenFind { with_replace: bool }
+    CloseFind
+    SetFindQuery { text: str }
+    SetReplaceText { text: str }
+    ToggleFindCase
+    ToggleFindWholeWord
+    ToggleFindRegex
+    FindNext
+    FindPrev
+    ReplaceCurrent
+    ReplaceAll
+    ApplyPagedSearch { hits: Vec<bloodpad.buffer.SearchHit>, truncated: bool, error: str }
+    // Modals, Go To Line & Categorized Settings
+    OpenGoToLine
+    SetGoToInput { text: str }
+    SubmitGoToLine
+    OpenLanguagePicker
+    SelectGrammar { idx: u64 }
+    OpenScopeInspector
+    OpenSettings
+    OpenAbout
+    ToggleDevTools
+    CloseDevTools
+    DevForceRepaint
+    DevResetStats
+    OpenCommandPalette
+    SetPaletteQuery { text: str }
+    PaletteMoveSelection { delta: i64 }
+    PaletteExecuteSelected
+    PaletteExecuteIndex { idx: u64 }
+    SelectSettingsCategory { cat: SettingsCategory }
+    CancelModal
+    ConfirmModal
+    CloseModal
+    // Settings & View / Theme / Preferences
+    CycleTheme
+    SetTheme { id: bloodpad.theme.ThemeId }
+    ZoomIn
+    ZoomOut
+    ZoomReset
+    ToggleWordWrap
+    ToggleWhitespace
+    ToggleMinimap
+    ToggleOvertype
+    ToggleShowLineNumbers
+    ToggleHighlightCurrentLine
+    ToggleMatchBrackets
+    ToggleShowStatusBar
+    ToggleIndentGuides
+    SetRulerCol { col: u64 }
+    SetFontFamily { family: str }
+    SetFontInput { text: str }
+    ApplyFontInput
+    SetFontSearch { text: str }
+    SetFontMonoOnly { mono_only: bool }
+    ToggleFontCombo
+    ScrollSettingsPanelTo { ratio: f32 }
+    ScrollFontListTo { ratio: f32 }
+    SetFontWeight { weight: u8 }
+    ToggleFontLigatures
+    SetLineHeightPct { pct: u64 }
+    SetCursorStyle { style: CursorStyle }
+    SetTabSize { size: u64 }
+    ToggleInsertSpaces
+    ToggleAutoIndent
+    ToggleAutoCloseBrackets
+    SetScrollSpeedPct { pct: u64 }
+    ToggleScrollPastEnd
+    ToggleTrimTrailingOnSave
+    ToggleEnsureFinalNewline
+    SetKeymapProfile { profile: KeymapProfile }
+    ToggleSmartHome
+    ToggleSubwordNavigation
+    ToggleMacosEmacsCtrl
+    SetDefaultEol { eol: bloodpad.buffer.EolMode }
+    SetPagedThresholdMb { mb: u64 }
+    SetMaxCachedPages { pages: u64 }
+    SetMaxTokenizeBytes { bytes: u64 }
+    SetMaxSearchHits { hits: u64 }
+    ToggleAutoDetectGrammar
+    ResetDefaultSettings
+    CycleEol
+    SetEol { eol: bloodpad.buffer.EolMode }
+    SetViewportRows { rows: u64 }
+    SetViewportCols { cols: u64 }
+    SetViewportSize { w: f32, h: f32 }
+}

@@ -1,0 +1,5 @@
+.blood/
+*.o
+*.d
+bloodpad
+bloodpad-release
