@@ -2618,11 +2618,17 @@ test "Menu context enablement (Home 0-tab, untitled, file-backed, Read-Only, fol
     assert !bloodpad.gui.is_menu_tag_enabled(home_st, 531u32) // Line Operations submenu disabled
     assert !bloodpad.gui.is_menu_tag_enabled(home_st, 535u32) // Code Folding submenu disabled
 
-    // 2. Untitled tab with NO selection & empty undo stack: selection/undo/bookmark/macro items disabled!
+    // 2. Untitled tab with NO selection & empty undo stack: selection/undo/bookmark/macro/boundary items disabled!
     let st = bloodpad.state.state_with_tab("menu_test.blood", "", bloodpad.buffer.TextBuffer.from_str("  zebra  \n  alpha  \nfn foo() {\n  return 1\n}\n"))
     assert bloodpad.gui.is_menu_tag_enabled(st, 13u32) // Save enabled
     assert bloodpad.gui.is_menu_tag_enabled(st, 34u32) // Paste enabled
-    assert bloodpad.gui.is_menu_tag_enabled(st, 152u32) // Fold All enabled
+    assert bloodpad.gui.is_menu_tag_enabled(st, 50u32) // Select All enabled (non-empty)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 37u32) // Move Line Up disabled at line 0
+    assert bloodpad.gui.is_menu_tag_enabled(st, 38u32) // Move Line Down enabled at line 0
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 163u32) // Split Sync V disabled when Split View closed
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 164u32) // Split Sync H disabled when Split View closed
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 153u32) // Unfold All disabled when nothing is folded
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 19u32) // Close Other Tabs disabled with 1 tab
     assert !bloodpad.gui.is_menu_tag_enabled(st, 30u32) // Undo disabled (empty stack)
     assert !bloodpad.gui.is_menu_tag_enabled(st, 31u32) // Redo disabled (empty stack)
     assert !bloodpad.gui.is_menu_tag_enabled(st, 32u32) // Cut disabled (no selection)
@@ -2638,6 +2644,14 @@ test "Menu context enablement (Home 0-tab, untitled, file-backed, Read-Only, fol
     assert !bloodpad.gui.is_menu_tag_enabled(st, 17u32) // Reveal disabled (untitled)
     assert !bloodpad.gui.is_menu_tag_enabled(st, 158u32) // Tail -f disabled (untitled)
     assert !bloodpad.gui.is_menu_tag_enabled(st, 169u32) // Trash disabled (untitled)
+
+    // Empty 0-byte tab disables Select All and Line Operations; Command Palette on Home hides doc-only Edit commands
+    let empty_st = bloodpad.state.state_with_tab("empty.txt", "", bloodpad.buffer.TextBuffer.empty())
+    assert !bloodpad.gui.is_menu_tag_enabled(empty_st, 50u32) // Select All disabled on 0-byte file
+    assert !bloodpad.gui.is_menu_tag_enabled(empty_st, 43u32) // Sort Lines disabled on 1-line empty file
+    assert !bloodpad.gui.is_menu_tag_enabled(empty_st, 531u32) // Line Operations submenu disabled
+    let home_pal = bloodpad.state.filter_palette_commands(home_st, "Transform to UPPERCASE")
+    assert home_pal.is_empty()
 
     // 2b. Selecting text enables Cut, Copy, and Convert Case immediately!
     st.tabs[0].anchor = 2u64

@@ -407,6 +407,7 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
         if (empty_it) ((void (*)(id, SEL, signed char))objc_msgSend)(empty_it, sel_registerName("setEnabled:"), 0);
     }
     bp_attach_submenu(file_menu, "Open Recent", recent_menu);
+    bp_add_item(file_menu, "Reopen Closed Tab", "t", BP_MOD_COMMAND | BP_MOD_SHIFT, 12u);
     bp_add_sep(file_menu);
     bp_add_item(file_menu, "Save", "s", BP_MOD_COMMAND, 13u);
     bp_add_item(file_menu, "Save As\xe2\x80\xa6", "s", BP_MOD_COMMAND | BP_MOD_SHIFT, 14u);
@@ -418,6 +419,8 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     bp_add_item(file_menu, "Reveal in Finder", "", 0UL, 17u);
     bp_add_sep(file_menu);
     bp_add_item(file_menu, "Close", "w", BP_MOD_COMMAND, 18u);
+    bp_add_item(file_menu, "Close Other Tabs", "", 0UL, 19u);
+    bp_add_item(file_menu, "Close All Tabs", "", 0UL, 20u);
     bp_add_sep(file_menu);
     bp_add_item(file_menu, "Discard Session & Start Fresh", "", 0UL, 22u);
     bp_add_item(file_menu, "Open 50 MiB Paged Demo", "", 0UL, 21u);
@@ -442,7 +445,6 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     bp_add_item(edit_menu, "Indent", "", 0UL, 40u);
     bp_add_item(edit_menu, "Outdent", "", 0UL, 41u);
     bp_add_item(edit_menu, "Trim Trailing Whitespace", "", 0UL, 42u);
-    bp_add_item(edit_menu, "Sort Lines Ascending", "", 0UL, 43u);
     id case_menu = bp_make_menu("Convert Case");
     bp_add_item(case_menu, "UPPERCASE", "", 0UL, 130u);
     bp_add_item(case_menu, "lowercase", "", 0UL, 131u);
@@ -491,11 +493,6 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     bp_add_item(sel_menu, "Clear Extra Carets", "", 0UL, 160u);
     bp_add_sep(sel_menu);
     bp_add_item(sel_menu, "Jump to Matching Bracket", "m", BP_MOD_COMMAND | BP_MOD_SHIFT, 53u);
-    bp_add_sep(sel_menu);
-    bp_add_item(sel_menu, "Toggle Bookmark", "", 0UL, 54u);
-    bp_add_item(sel_menu, "Next Bookmark", "", 0UL, 55u);
-    bp_add_item(sel_menu, "Previous Bookmark", "", 0UL, 56u);
-    bp_add_item(sel_menu, "Clear All Bookmarks", "", 0UL, 57u);
     bp_add_sep(sel_menu);
     bp_add_item(sel_menu, "Mark Token \xe2\x80\x94 Pen 1 (Amber)", "1", BP_MOD_COMMAND, 60u);
     bp_add_item(sel_menu, "Mark Token \xe2\x80\x94 Pen 2 (Coral)", "2", BP_MOD_COMMAND, 61u);
