@@ -431,6 +431,27 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     bp_add_item(edit_menu, "Outdent", "", 0UL, 41u);
     bp_add_item(edit_menu, "Trim Trailing Whitespace", "", 0UL, 42u);
     bp_add_item(edit_menu, "Sort Lines Ascending", "", 0UL, 43u);
+    id case_menu = bp_make_menu("Convert Case");
+    bp_add_item(case_menu, "UPPERCASE", "", 0UL, 130u);
+    bp_add_item(case_menu, "lowercase", "", 0UL, 131u);
+    bp_add_item(case_menu, "Title Case", "", 0UL, 132u);
+    bp_add_item(case_menu, "Invert Case", "", 0UL, 133u);
+    bp_attach_submenu(edit_menu, "Convert Case", case_menu);
+    id line_ops_menu = bp_make_menu("Line Operations");
+    bp_add_item(line_ops_menu, "Remove Duplicate Lines", "", 0UL, 134u);
+    bp_add_item(line_ops_menu, "Remove Consecutive Duplicate Lines", "", 0UL, 135u);
+    bp_add_sep(line_ops_menu);
+    bp_add_item(line_ops_menu, "Remove Empty Lines", "", 0UL, 136u);
+    bp_add_item(line_ops_menu, "Remove Whitespace-Only Lines", "", 0UL, 137u);
+    bp_add_sep(line_ops_menu);
+    bp_add_item(line_ops_menu, "Sort Lines Ascending", "", 0UL, 43u);
+    bp_add_item(line_ops_menu, "Sort Lines Descending", "", 0UL, 138u);
+    bp_add_item(line_ops_menu, "Sort Lines Numerically (Asc)", "", 0UL, 139u);
+    bp_add_item(line_ops_menu, "Sort Lines Numerically (Desc)", "", 0UL, 140u);
+    bp_add_sep(line_ops_menu);
+    bp_add_item(line_ops_menu, "Join Lines", "", 0UL, 141u);
+    bp_add_item(line_ops_menu, "Reverse Line Order", "", 0UL, 142u);
+    bp_attach_submenu(edit_menu, "Line Operations", line_ops_menu);
     bp_add_sep(edit_menu);
     bp_add_item(edit_menu, "Convert EOL to LF (Unix)", "", 0UL, 44u);
     bp_add_item(edit_menu, "Convert EOL to CRLF (Windows)", "", 0UL, 45u);
@@ -469,6 +490,20 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     bp_add_item(search_menu, "Match Case (Aa)", "", 0UL, 75u);
     bp_add_item(search_menu, "Whole Word (\\b)", "", 0UL, 76u);
     bp_add_item(search_menu, "Regular Expression (.*)", "", 0UL, 77u);
+    bp_add_sep(search_menu);
+    id bm_menu = bp_make_menu("Bookmarks");
+    bp_add_item(bm_menu, "Toggle Bookmark", "", 0UL, 54u);
+    bp_add_item(bm_menu, "Next Bookmark", "", 0UL, 55u);
+    bp_add_item(bm_menu, "Previous Bookmark", "", 0UL, 56u);
+    bp_add_sep(bm_menu);
+    bp_add_item(bm_menu, "Copy Bookmarked Lines", "", 0UL, 143u);
+    bp_add_item(bm_menu, "Cut Bookmarked Lines", "", 0UL, 144u);
+    bp_add_item(bm_menu, "Remove Bookmarked Lines", "", 0UL, 145u);
+    bp_add_item(bm_menu, "Remove Unmarked Lines", "", 0UL, 146u);
+    bp_add_item(bm_menu, "Invert Bookmarks", "", 0UL, 147u);
+    bp_add_sep(bm_menu);
+    bp_add_item(bm_menu, "Clear All Bookmarks", "", 0UL, 57u);
+    bp_attach_submenu(search_menu, "Bookmarks", bm_menu);
     bp_attach_submenu(main_bar, "Search", search_menu);
 
     // 6. View

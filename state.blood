@@ -1649,6 +1649,22 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             refresh_active_highlights(mut s)
             s.status_toast = "Sorted ${rows.len()} lines ascending"
         }
+        .TransformCase { op } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let toast = bloodpad.ops.apply_case_op(mut s.tabs[idx], op)
+            refresh_active_highlights(mut s)
+            if !s.find_query.is_empty() { recompute_search(mut s) }
+            s.status_toast = move toast
+        }
+        .TransformLines { op } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let toast = bloodpad.ops.apply_line_op(mut s.tabs[idx], op)
+            refresh_active_highlights(mut s)
+            if !s.find_query.is_empty() { recompute_search(mut s) }
+            s.status_toast = move toast
+        }
         .Undo => {
             if s.active_tab >= s.tabs.len() { return }
             let idx = s.active_tab
@@ -2236,6 +2252,50 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             if s.active_tab >= s.tabs.len() { return }
             s.tabs[s.active_tab].bookmarks.clear()
             s.status_toast = "Cleared all bookmarks in current tab"
+        }
+        .CopyBookmarkedLines => {
+            if s.active_tab >= s.tabs.len() { return }
+            match bloodpad.ops.copy_bookmarked_lines(s.tabs[s.active_tab]) {
+                .Ok((text, count)) => {
+                    s.pending_io = .ClipboardCopy { text: move text }
+                    s.status_toast = "Copied $count bookmarked line(s)"
+                }
+                .Err(err) => { s.status_toast = move err }
+            }
+        }
+        .CutBookmarkedLines => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            match bloodpad.ops.cut_bookmarked_lines(mut s.tabs[idx]) {
+                .Ok((text, count)) => {
+                    refresh_active_highlights(mut s)
+                    if !s.find_query.is_empty() { recompute_search(mut s) }
+                    s.pending_io = .ClipboardCut { text: move text }
+                    s.status_toast = "Cut $count bookmarked line(s)"
+                }
+                .Err(err) => { s.status_toast = move err }
+            }
+        }
+        .RemoveBookmarkedLines => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let toast = bloodpad.ops.remove_bookmarked_lines(mut s.tabs[idx])
+            refresh_active_highlights(mut s)
+            if !s.find_query.is_empty() { recompute_search(mut s) }
+            s.status_toast = move toast
+        }
+        .RemoveUnmarkedLines => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let toast = bloodpad.ops.remove_unmarked_lines(mut s.tabs[idx])
+            refresh_active_highlights(mut s)
+            if !s.find_query.is_empty() { recompute_search(mut s) }
+            s.status_toast = move toast
+        }
+        .InvertBookmarks => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            s.status_toast = bloodpad.ops.invert_bookmarks(mut s.tabs[idx])
         }
         .MarkPenAtCursor { pen } => {
             if pen >= 5u64 || s.active_tab >= s.tabs.len() { return }
@@ -3034,6 +3094,11 @@ pub fn filter_palette_commands(
     push_pal(mut all, "Search", "Next Bookmark", "", false, .NextBookmark)
     push_pal(mut all, "Search", "Previous Bookmark", "", false, .PrevBookmark)
     push_pal(mut all, "Search", "Clear All Bookmarks", "", false, .ClearBookmarks)
+    push_pal(mut all, "Search", "Copy Bookmarked Lines", "", false, .CopyBookmarkedLines)
+    push_pal(mut all, "Search", "Cut Bookmarked Lines", "", false, .CutBookmarkedLines)
+    push_pal(mut all, "Search", "Remove Bookmarked Lines", "", false, .RemoveBookmarkedLines)
+    push_pal(mut all, "Search", "Remove Unmarked Lines", "", false, .RemoveUnmarkedLines)
+    push_pal(mut all, "Search", "Invert Bookmarks", "", false, .InvertBookmarks)
     push_pal(mut all, "Search", "Mark Word — Highlighter Pen 1", "${mk}1", false, .MarkPenAtCursor { pen: 0u64 })
     push_pal(mut all, "Search", "Mark Word — Highlighter Pen 2", "${mk}2", false, .MarkPenAtCursor { pen: 1u64 })
     push_pal(mut all, "Search", "Mark Word — Highlighter Pen 3", "${mk}3", false, .MarkPenAtCursor { pen: 2u64 })
@@ -3051,6 +3116,19 @@ pub fn filter_palette_commands(
     push_pal(mut all, "Edit", "Outdent Line", "${sh_k}Tab", false, .OutdentLine)
     push_pal(mut all, "Edit", "Trim Trailing Whitespace", "", false, .TrimTrailingWhitespace)
     push_pal(mut all, "Edit", "Sort Lines Ascending", "", false, .SortLinesAsc)
+    push_pal(mut all, "Edit", "Sort Lines Descending", "", false, .TransformLines { op: .SortDesc })
+    push_pal(mut all, "Edit", "Sort Lines Numerically (Ascending)", "", false, .TransformLines { op: .SortNumericAsc })
+    push_pal(mut all, "Edit", "Sort Lines Numerically (Descending)", "", false, .TransformLines { op: .SortNumericDesc })
+    push_pal(mut all, "Edit", "Remove Duplicate Lines", "", false, .TransformLines { op: .RemoveDuplicates })
+    push_pal(mut all, "Edit", "Remove Consecutive Duplicate Lines", "", false, .TransformLines { op: .RemoveConsecutiveDuplicates })
+    push_pal(mut all, "Edit", "Remove Empty Lines", "", false, .TransformLines { op: .RemoveEmptyLines })
+    push_pal(mut all, "Edit", "Remove Whitespace-Only Lines", "", false, .TransformLines { op: .RemoveWhitespaceOnlyLines })
+    push_pal(mut all, "Edit", "Join Lines", "", false, .TransformLines { op: .JoinLines })
+    push_pal(mut all, "Edit", "Reverse Line Order", "", false, .TransformLines { op: .ReverseLines })
+    push_pal(mut all, "Edit", "Transform to UPPERCASE", "", false, .TransformCase { op: .Upper })
+    push_pal(mut all, "Edit", "Transform to lowercase", "", false, .TransformCase { op: .Lower })
+    push_pal(mut all, "Edit", "Transform to Title Case", "", false, .TransformCase { op: .Title })
+    push_pal(mut all, "Edit", "Invert Case", "", false, .TransformCase { op: .Invert })
     push_pal(mut all, "Edit", "Cut", "${mk}X", false, .RequestCut)
     push_pal(mut all, "Edit", "Copy", "${mk}C", false, .RequestCopy)
     push_pal(mut all, "Edit", "Paste", "${mk}V", false, .RequestPaste)

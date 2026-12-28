@@ -377,6 +377,8 @@ pub enum Msg {
     DeleteLine
     TrimTrailingWhitespace
     SortLinesAsc
+    TransformCase { op: bloodpad.ops.CaseOp }
+    TransformLines { op: bloodpad.ops.LineOp }
     Undo
     Redo
     // Clipboard
@@ -420,6 +422,11 @@ pub enum Msg {
     NextBookmark
     PrevBookmark
     ClearBookmarks
+    CopyBookmarkedLines
+    CutBookmarkedLines
+    RemoveBookmarkedLines
+    RemoveUnmarkedLines
+    InvertBookmarks
     MarkPenAtCursor { pen: u64 }
     ClearPen { pen: u64 }
     ClearAllPens

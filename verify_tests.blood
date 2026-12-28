@@ -1644,3 +1644,101 @@ test "session restore persists file-backed tabs, dirty untitled scratchpads, car
         assert fresh.pending_io is .DiscardSession
     }
 }
+
+test "extended case, line, and bookmark batch transforms are UTF-8 safe and fully undoable" {
+    // 1. Pure UTF-8-safe case transforms (ASCII letters change, non-ASCII UTF-8 bytes stay intact)
+    assert bloodpad.ops.transform_case_str("hello café world", .Upper) == "HELLO CAFé WORLD"
+    assert bloodpad.ops.transform_case_str("HELLO CAFÉ World", .Lower) == "hello cafÉ world"
+    assert bloodpad.ops.transform_case_str("hello_world don't STOP", .Title) == "Hello_World Don't Stop"
+    assert bloodpad.ops.transform_case_str("AbC-123-éX", .Invert) == "aBc-123-éx"
+
+    // 2. Editor reducer case transform on selection + undo/redo
+    let st = bloodpad.state.state_with_tab("case.txt", "", bloodpad.buffer.TextBuffer.from_str("hello café world\n"))
+    st.tabs[0].anchor = 0u64
+    st.tabs[0].cursor = 5u64
+    bloodpad.state.reduce(mut st, .TransformCase { op: .Upper })
+    assert buf_to_str(st.tabs[0].buf) == "HELLO café world\n"
+    bloodpad.state.reduce(mut st, .Undo)
+    assert buf_to_str(st.tabs[0].buf) == "hello café world\n"
+    bloodpad.state.reduce(mut st, .Redo)
+    assert buf_to_str(st.tabs[0].buf) == "HELLO café world\n"
+
+    // 3. Word-under-cursor fallback when no selection
+    st.tabs[0].anchor = 13u64
+    st.tabs[0].cursor = 13u64
+    bloodpad.state.reduce(mut st, .TransformCase { op: .Title })
+    assert buf_to_str(st.tabs[0].buf) == "HELLO café World\n"
+
+    // 4. All line transforms + undo restoration
+    let dup_src = "beta\nalpha\nbeta\nbeta\ngamma\nalpha"
+    let st2 = bloodpad.state.state_with_tab("lines.txt", "", bloodpad.buffer.TextBuffer.from_str(dup_src))
+    bloodpad.state.reduce(mut st2, .TransformLines { op: .RemoveDuplicates })
+    assert buf_to_str(st2.tabs[0].buf) == "beta\nalpha\ngamma"
+    bloodpad.state.reduce(mut st2, .Undo)
+    assert buf_to_str(st2.tabs[0].buf) == dup_src
+
+    bloodpad.state.reduce(mut st2, .TransformLines { op: .RemoveConsecutiveDuplicates })
+    assert buf_to_str(st2.tabs[0].buf) == "beta\nalpha\nbeta\ngamma\nalpha"
+    bloodpad.state.reduce(mut st2, .Undo)
+    assert buf_to_str(st2.tabs[0].buf) == dup_src
+
+    let empty_src = "one\n\n   \t  \ntwo\n\nthree"
+    let st3 = bloodpad.state.state_with_tab("empty.txt", "", bloodpad.buffer.TextBuffer.from_str(empty_src))
+    bloodpad.state.reduce(mut st3, .TransformLines { op: .RemoveEmptyLines })
+    assert buf_to_str(st3.tabs[0].buf) == "one\n   \t  \ntwo\nthree"
+    bloodpad.state.reduce(mut st3, .Undo)
+    assert buf_to_str(st3.tabs[0].buf) == empty_src
+    bloodpad.state.reduce(mut st3, .TransformLines { op: .RemoveWhitespaceOnlyLines })
+    assert buf_to_str(st3.tabs[0].buf) == "one\ntwo\nthree"
+    bloodpad.state.reduce(mut st3, .Undo)
+    assert buf_to_str(st3.tabs[0].buf) == empty_src
+
+    let num_src = "10 items\n2 items\n-5 delta\nfoo\n100 max"
+    let st4 = bloodpad.state.state_with_tab("num.txt", "", bloodpad.buffer.TextBuffer.from_str(num_src))
+    bloodpad.state.reduce(mut st4, .TransformLines { op: .SortNumericAsc })
+    assert buf_to_str(st4.tabs[0].buf) == "-5 delta\n2 items\n10 items\n100 max\nfoo"
+    bloodpad.state.reduce(mut st4, .Undo)
+    bloodpad.state.reduce(mut st4, .TransformLines { op: .SortNumericDesc })
+    assert buf_to_str(st4.tabs[0].buf) == "foo\n100 max\n10 items\n2 items\n-5 delta"
+    bloodpad.state.reduce(mut st4, .Undo)
+    bloodpad.state.reduce(mut st4, .TransformLines { op: .SortDesc })
+    assert buf_to_str(st4.tabs[0].buf) == "foo\n2 items\n100 max\n10 items\n-5 delta"
+    bloodpad.state.reduce(mut st4, .Undo)
+    bloodpad.state.reduce(mut st4, .TransformLines { op: .ReverseLines })
+    assert buf_to_str(st4.tabs[0].buf) == "100 max\nfoo\n-5 delta\n2 items\n10 items"
+    bloodpad.state.reduce(mut st4, .Undo)
+    bloodpad.state.reduce(mut st4, .TransformLines { op: .JoinLines })
+    assert buf_to_str(st4.tabs[0].buf) == "10 items 2 items -5 delta foo 100 max"
+    bloodpad.state.reduce(mut st4, .Undo)
+    assert buf_to_str(st4.tabs[0].buf) == num_src
+
+    // 5. Bookmark batch operations (copy, cut, remove bookmarked, remove unmarked, invert) + undo
+    let bm_src = "ERR 1\nOK 2\nERR 3\nOK 4"
+    let st5 = bloodpad.state.state_with_tab("log.txt", "", bloodpad.buffer.TextBuffer.from_str(bm_src))
+    st5.tabs[0].bookmarks = [0u64, 2u64]
+    bloodpad.state.reduce(mut st5, .CopyBookmarkedLines)
+    assert st5.pending_io == .ClipboardCopy { text: "ERR 1\nERR 3" }
+
+    bloodpad.state.reduce(mut st5, .CutBookmarkedLines)
+    assert st5.pending_io == .ClipboardCut { text: "ERR 1\nERR 3" }
+    assert buf_to_str(st5.tabs[0].buf) == "OK 2\nOK 4"
+    assert st5.tabs[0].bookmarks.is_empty()
+    bloodpad.state.reduce(mut st5, .Undo)
+    assert buf_to_str(st5.tabs[0].buf) == bm_src
+
+    st5.tabs[0].bookmarks = [0u64, 2u64]
+    bloodpad.state.reduce(mut st5, .RemoveUnmarkedLines)
+    assert buf_to_str(st5.tabs[0].buf) == "ERR 1\nERR 3"
+    assert st5.tabs[0].bookmarks.len() == 2u64
+    bloodpad.state.reduce(mut st5, .Undo)
+    assert buf_to_str(st5.tabs[0].buf) == bm_src
+
+    st5.tabs[0].bookmarks = [0u64, 2u64]
+    bloodpad.state.reduce(mut st5, .InvertBookmarks)
+    assert st5.tabs[0].bookmarks.len() == 2u64
+    assert st5.tabs[0].bookmarks[0] == 1u64 && st5.tabs[0].bookmarks[1] == 3u64
+    bloodpad.state.reduce(mut st5, .RemoveBookmarkedLines)
+    assert buf_to_str(st5.tabs[0].buf) == "ERR 1\nERR 3"
+    bloodpad.state.reduce(mut st5, .Undo)
+    assert buf_to_str(st5.tabs[0].buf) == bm_src
+}

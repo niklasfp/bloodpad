@@ -1,0 +1,830 @@
+namespace bloodpad.ops
+
+/// Maximum span (4 MiB) permitted for in-memory case transformations.
+priv const MAX_CASE_OP_BYTES: u64 = 4_194_304u64
+
+/// Maximum line count permitted for bookmark inversion to keep UI updates instant.
+priv const MAX_INVERT_BOOKMARK_LINES: u64 = 100_000u64
+
+/// Case transformation modes for selection, word-under-cursor, or current line.
+@derive(Copy, Eq, Show)
+pub enum CaseOp {
+    Upper
+    Lower
+    Title
+    Invert
+}
+
+/// Batch line transformation operations over a selection or full document.
+@derive(Copy, Eq, Show)
+pub enum LineOp {
+    RemoveDuplicates
+    RemoveConsecutiveDuplicates
+    RemoveEmptyLines
+    RemoveWhitespaceOnlyLines
+    SortDesc
+    SortNumericAsc
+    SortNumericDesc
+    JoinLines
+    ReverseLines
+}
+
+@derive(Copy)
+priv struct NumKey {
+    idx: u64
+    has_num: bool
+    num: f64
+}
+
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    is_ascii_upper(b) || is_ascii_lower(b)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '_'
+}
+
+priv fn ascii_to_upper(b: u8) -> u8 {
+    if is_ascii_lower(b) { b - 32u8 } else { b }
+}
+
+priv fn ascii_to_lower(b: u8) -> u8 {
+    if is_ascii_upper(b) { b + 32u8 } else { b }
+}
+
+priv fn ascii_invert_case(b: u8) -> u8 {
+    if is_ascii_lower(b) {
+        b - 32u8
+    } else if is_ascii_upper(b) {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn case_op_label(op: CaseOp) -> str {
+    match op {
+        .Upper => "UPPERCASE"
+        .Lower => "lowercase"
+        .Title => "Title Case"
+        .Invert => "inverted case"
+    }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn trim_end_ws(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    let v: view str = s[0u64..end]
+    v.to_owned()
+}
+
+/// Strips a single trailing EOL (`\r\n`, `\n`, or `\r`) and reports whether one was present.
+priv fn strip_trailing_eol(text: str) -> (str, bool) {
+    let n = text.len()
+    if n >= 2u64 && text.byte(n - 2u64) == '\r' && text.byte(n - 1u64) == '\n' {
+        let v: view str = text[0u64..(n - 2u64)]
+        (v.to_owned(), true)
+    } else if n >= 1u64 && (text.byte(n - 1u64) == '\n' || text.byte(n - 1u64) == '\r') {
+        let v: view str = text[0u64..(n - 1u64)]
+        (v.to_owned(), true)
+    } else {
+        (text.clone(), false)
+    }
+}
+
+/// Splits a string (with any single final EOL already stripped) into exact lines without `\r`/`\n`.
+priv fn split_lines_exact(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = body.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = body.byte(i)
+        if b == '\n' {
+            let v: view str = body[start..i]
+            out.push(v.to_owned())
+            i += 1u64
+            start = i
+        } else if b == '\r' {
+            let v: view str = body[start..i]
+            out.push(v.to_owned())
+            if i + 1u64 < n && body.byte(i + 1u64) == '\n' {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    let tail: view str = body[start..n]
+    out.push(tail.to_owned())
+    move out
+}
+
+priv fn bytes_to_str_safe(b: std.bytes.Bytes) -> str {
+    let res: Option<str> = try {
+        .Some(b.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    res ?? ""
+}
+
+/// Joins lines with `eol_s`, optionally preserving a trailing `eol_s` when non-empty.
+priv fn join_lines_with_eol(lines: [str], eol_s: str, trailing_nl: bool) -> str {
+    if lines.len() == 0u64 { return "" }
+    let est: u64 = 0u64
+    for i in 0u64..lines.len() {
+        est += lines[i].len() + eol_s.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(est)
+    for i in 0u64..lines.len() {
+        if i > 0u64 {
+            out.push_str(eol_s)
+        }
+        out.push_str(lines[i])
+    }
+    if trailing_nl {
+        out.push_str(eol_s)
+    }
+    bytes_to_str_safe(out)
+}
+
+/// Parses a leading trimmed signed decimal prefix (`[+-]?(\d+(\.\d+)?|\.\d+)`) via `std.num.parse_f64`.
+priv fn parse_leading_number(line: str) -> Option<f64> {
+    let t = line.trim()
+    let n = t.len()
+    if n == 0u64 { return .None }
+    let pos: u64 = 0u64
+    let neg = false
+    if t.byte(pos) == '-' {
+        neg = true
+        pos += 1u64
+    } else if t.byte(pos) == '+' {
+        pos += 1u64
+    }
+    let int_start = pos
+    while pos < n && is_ascii_digit(t.byte(pos)) {
+        pos += 1u64
+    }
+    let has_int = pos > int_start
+    let has_frac = false
+    if pos < n && t.byte(pos) == '.' && pos + 1u64 < n && is_ascii_digit(t.byte(pos + 1u64)) {
+        pos += 1u64
+        while pos < n && is_ascii_digit(t.byte(pos)) {
+            pos += 1u64
+        }
+        has_frac = true
+    }
+    if !has_int && !has_frac { return .None }
+
+    let num_buf = std.bytes.Bytes.with_capacity(pos + 2u64)
+    if neg {
+        num_buf.push_byte('-')
+    }
+    if !has_int {
+        num_buf.push_byte('0')
+    }
+    for k in int_start..pos {
+        num_buf.push_byte(t.byte(k))
+    }
+    let num_str = try { num_buf.to_str()? } catch { std.Malformed { .. } => return .None }
+    let parsed: Option<f64> = try {
+        .Some(std.num.parse_f64(num_str)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match parsed {
+        .Some(v) => if v != v { .None } else { .Some(v) }
+        .None => .None
+    }
+}
+
+priv fn clamp_tab_scroll(mut tab: bloodpad.model.TabDoc) {
+    let max_ln = if tab.buf.total_lines > 0u64 { tab.buf.total_lines - 1u64 } else { 0u64 }
+    if tab.scroll_line > max_ln {
+        tab.scroll_line = max_ln
+    }
+}
+
+priv fn sorted_valid_bookmarks(tab: bloodpad.model.TabDoc) -> Vec<u64> {
+    let valid: Vec<u64> = []
+    for i in 0u64..tab.bookmarks.len() {
+        let ln = tab.bookmarks[i]
+        if ln < tab.buf.total_lines {
+            valid.push(ln)
+        }
+    }
+    if valid.len() <= 1u64 { return move valid }
+    valid.sort()
+    let dedup: Vec<u64> = Vec.with_capacity(valid.len())
+    for i in 0u64..valid.len() {
+        if i == 0u64 || valid[i] != valid[i - 1u64] {
+            dedup.push(valid[i])
+        }
+    }
+    move dedup
+}
+
+// =============================================================================
+// 1. Case Transformations (UTF-8 safe ASCII letter casing)
+// =============================================================================
+
+/// Transforms ASCII letter casing of `input` while preserving all multi-byte UTF-8 sequences untouched.
+pub fn transform_case_str(input: str, op: CaseOp) -> str {
+    let n = input.len()
+    if n == 0u64 { return "" }
+    let out = std.bytes.Bytes.with_capacity(n)
+    match op {
+        .Upper => {
+            for i in 0u64..n {
+                out.push_byte(ascii_to_upper(input.byte(i)))
+            }
+        }
+        .Lower => {
+            for i in 0u64..n {
+                out.push_byte(ascii_to_lower(input.byte(i)))
+            }
+        }
+        .Invert => {
+            for i in 0u64..n {
+                out.push_byte(ascii_invert_case(input.byte(i)))
+            }
+        }
+        .Title => {
+            let in_word = false
+            for i in 0u64..n {
+                let b = input.byte(i)
+                if is_ascii_alpha(b) {
+                    if !in_word {
+                        out.push_byte(ascii_to_upper(b))
+                        in_word = true
+                    } else {
+                        out.push_byte(ascii_to_lower(b))
+                    }
+                } else if is_ascii_digit(b) || b >= 0x80u8 {
+                    out.push_byte(b)
+                    in_word = true
+                } else if b == '\'' && in_word && i + 1u64 < n && is_ascii_alpha(input.byte(i + 1u64)) {
+                    out.push_byte(b)
+                } else {
+                    out.push_byte(b)
+                    in_word = false
+                }
+            }
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => input.clone() }
+}
+
+/// Applies a case transformation to the active selection, or to the word under cursor,
+/// or to the current line when the cursor is not on a word, as a single undo step.
+pub fn apply_case_op(mut tab: bloodpad.model.TabDoc, op: CaseOp) -> str {
+    if tab.buf.is_paged() {
+        return "Case transform unavailable on paged (>4 MiB) files"
+    }
+
+    let lo: u64 = 0u64
+    let hi: u64 = 0u64
+    let scope_label = "selection"
+    let keep_selection = false
+
+    if tab.cursor != tab.anchor {
+        if tab.anchor <= tab.cursor {
+            lo = tab.anchor
+            hi = tab.cursor
+        } else {
+            lo = tab.cursor
+            hi = tab.anchor
+        }
+        scope_label = "selection"
+        keep_selection = true
+    } else {
+        let (ln, col) = tab.buf.offset_to_line_col(tab.cursor)
+        let (line_start, line_end) = tab.buf.line_byte_bounds(ln)
+        if line_end <= line_start {
+            return "Nothing to transform"
+        }
+        if line_end - line_start > MAX_CASE_OP_BYTES {
+            return "Line too large (>4 MiB) for case transform"
+        }
+        let raw_line = tab.buf.read_range_cached(line_start, line_end - line_start)
+        let line_str = bloodpad.buffer.bytes_to_utf8_lossy(raw_line.view_of())
+        let line_len = line_str.len()
+        let on_right = col < line_len && is_word_byte(line_str.byte(col))
+        let on_left = col > 0u64 && col <= line_len && is_word_byte(line_str.byte(col - 1u64))
+        if on_right || on_left {
+            let p = if on_right { col } else { col - 1u64 }
+            let w_lo = p
+            while w_lo > 0u64 && is_word_byte(line_str.byte(w_lo - 1u64)) {
+                w_lo -= 1u64
+            }
+            let w_hi = p
+            while w_hi < line_len && is_word_byte(line_str.byte(w_hi)) {
+                w_hi += 1u64
+            }
+            lo = line_start + w_lo
+            hi = line_start + w_hi
+            scope_label = "word"
+        } else {
+            lo = line_start
+            hi = line_end
+            scope_label = "line"
+        }
+    }
+
+    if hi <= lo {
+        return "Nothing to transform"
+    }
+    if hi - lo > MAX_CASE_OP_BYTES {
+        return "Selection too large (>4 MiB) for case transform"
+    }
+
+    let raw = tab.buf.read_range_cached(lo, hi - lo)
+    let orig = bloodpad.buffer.bytes_to_utf8_lossy(raw.view_of())
+    let replaced = transform_case_str(orig, op)
+    let label = case_op_label(op)
+    if replaced == orig {
+        return "No case changes in $scope_label"
+    }
+
+    let old_cursor = tab.cursor
+    let new_end = lo + replaced.len()
+    let new_cursor = if keep_selection {
+        new_end
+    } else if old_cursor <= new_end {
+        old_cursor
+    } else {
+        new_end
+    }
+    tab.buf.replace_range(lo, hi, replaced, old_cursor, new_cursor)
+    if keep_selection {
+        tab.anchor = lo
+        tab.cursor = new_end
+    } else {
+        tab.cursor = new_cursor
+        tab.anchor = new_cursor
+    }
+    let (_, c) = tab.buf.offset_to_line_col(tab.cursor)
+    tab.preferred_col = c
+    tab.hl_valid = false
+    "Converted $scope_label to $label"
+}
+
+// =============================================================================
+// 2. Extended Line Operations
+// =============================================================================
+
+/// Pure line transformation over a slice of lines (without trailing `\r`/`\n`).
+pub fn transform_lines(lines: [str], op: LineOp) -> Vec<str> {
+    match op {
+        .RemoveDuplicates => {
+            let out: Vec<str> = []
+            let seen: Set<str> = Set.new()
+            for i in 0u64..lines.len() {
+                if !seen.contains(lines[i]) {
+                    let _ = seen.insert(lines[i].clone())
+                    out.push(lines[i].clone())
+                }
+            }
+            move out
+        }
+        .RemoveConsecutiveDuplicates => {
+            let out: Vec<str> = []
+            for i in 0u64..lines.len() {
+                if i == 0u64 || lines[i] != lines[i - 1u64] {
+                    out.push(lines[i].clone())
+                }
+            }
+            move out
+        }
+        .RemoveEmptyLines => {
+            let out: Vec<str> = []
+            for i in 0u64..lines.len() {
+                if lines[i].len() > 0u64 {
+                    out.push(lines[i].clone())
+                }
+            }
+            move out
+        }
+        .RemoveWhitespaceOnlyLines => {
+            let out: Vec<str> = []
+            for i in 0u64..lines.len() {
+                if !lines[i].trim().is_empty() {
+                    out.push(lines[i].clone())
+                }
+            }
+            move out
+        }
+        .SortDesc => {
+            let out: Vec<str> = Vec.with_capacity(lines.len())
+            for i in 0u64..lines.len() {
+                out.push(lines[i].clone())
+            }
+            out.sort_by { a, b => std.text.cmp(b, a) }
+            move out
+        }
+        .SortNumericAsc => {
+            let keys: Vec<NumKey> = Vec.with_capacity(lines.len())
+            for i in 0u64..lines.len() {
+                match parse_leading_number(lines[i]) {
+                    .Some(v) => keys.push(NumKey { idx: i, has_num: true, num: v })
+                    .None => keys.push(NumKey { idx: i, has_num: false, num: 0.0 })
+                }
+            }
+            keys.sort_by { a, b =>
+                if a.has_num && b.has_num {
+                    if a.num < b.num {
+                        .Less
+                    } else if a.num > b.num {
+                        .Greater
+                    } else {
+                        let c = std.text.cmp(lines[a.idx], lines[b.idx])
+                        if c is .Equal { cmp_u64(a.idx, b.idx) } else { c }
+                    }
+                } else if a.has_num && !b.has_num {
+                    .Less
+                } else if !a.has_num && b.has_num {
+                    .Greater
+                } else {
+                    let c = std.text.cmp(lines[a.idx], lines[b.idx])
+                    if c is .Equal { cmp_u64(a.idx, b.idx) } else { c }
+                }
+            }
+            let out: Vec<str> = Vec.with_capacity(keys.len())
+            for i in 0u64..keys.len() {
+                out.push(lines[keys[i].idx].clone())
+            }
+            move out
+        }
+        .SortNumericDesc => {
+            let keys: Vec<NumKey> = Vec.with_capacity(lines.len())
+            for i in 0u64..lines.len() {
+                match parse_leading_number(lines[i]) {
+                    .Some(v) => keys.push(NumKey { idx: i, has_num: true, num: v })
+                    .None => keys.push(NumKey { idx: i, has_num: false, num: 0.0 })
+                }
+            }
+            keys.sort_by { a, b =>
+                if a.has_num && b.has_num {
+                    if a.num > b.num {
+                        .Less
+                    } else if a.num < b.num {
+                        .Greater
+                    } else {
+                        let c = std.text.cmp(lines[b.idx], lines[a.idx])
+                        if c is .Equal { cmp_u64(a.idx, b.idx) } else { c }
+                    }
+                } else if a.has_num && !b.has_num {
+                    .Greater
+                } else if !a.has_num && b.has_num {
+                    .Less
+                } else {
+                    let c = std.text.cmp(lines[b.idx], lines[a.idx])
+                    if c is .Equal { cmp_u64(a.idx, b.idx) } else { c }
+                }
+            }
+            let out: Vec<str> = Vec.with_capacity(keys.len())
+            for i in 0u64..keys.len() {
+                out.push(lines[keys[i].idx].clone())
+            }
+            move out
+        }
+        .JoinLines => {
+            if lines.len() == 0u64 {
+                return [""]
+            }
+            let out = std.bytes.Bytes.new()
+            let has_content = false
+            let first = trim_end_ws(lines[0])
+            if !first.is_empty() {
+                out.push_str(first)
+                has_content = true
+            }
+            for i in 1u64..lines.len() {
+                let seg = lines[i].trim()
+                if !seg.is_empty() {
+                    if has_content {
+                        out.push_byte(' ')
+                    }
+                    out.push_str(seg)
+                    has_content = true
+                }
+            }
+            let joined = bytes_to_str_safe(out)
+            [move joined]
+        }
+        .ReverseLines => {
+            let out: Vec<str> = Vec.with_capacity(lines.len())
+            let i = lines.len()
+            while i > 0u64 {
+                i -= 1u64
+                out.push(lines[i].clone())
+            }
+            move out
+        }
+    }
+}
+
+priv fn line_op_noop_toast(op: LineOp) -> str {
+    match op {
+        .RemoveDuplicates => "No duplicate lines found"
+        .RemoveConsecutiveDuplicates => "No consecutive duplicate lines found"
+        .RemoveEmptyLines => "No empty lines found"
+        .RemoveWhitespaceOnlyLines => "No whitespace-only lines found"
+        .SortDesc => "Lines already sorted descending"
+        .SortNumericAsc => "Lines already sorted numerically ascending"
+        .SortNumericDesc => "Lines already sorted numerically descending"
+        .JoinLines => "Nothing to join"
+        .ReverseLines => "Line order unchanged"
+    }
+}
+
+priv fn line_op_done_toast(op: LineOp, orig_count: u64, new_count: u64) -> str {
+    let removed = if orig_count > new_count { orig_count - new_count } else { 0u64 }
+    match op {
+        .RemoveDuplicates => "Removed $removed duplicate line(s)"
+        .RemoveConsecutiveDuplicates => "Removed $removed consecutive duplicate line(s)"
+        .RemoveEmptyLines => "Removed $removed empty line(s)"
+        .RemoveWhitespaceOnlyLines => "Removed $removed whitespace-only line(s)"
+        .SortDesc => "Sorted $new_count line(s) descending"
+        .SortNumericAsc => "Sorted $new_count line(s) numerically ascending"
+        .SortNumericDesc => "Sorted $new_count line(s) numerically descending"
+        .JoinLines => "Joined $orig_count line(s)"
+        .ReverseLines => "Reversed $new_count line(s)"
+    }
+}
+
+/// Applies a line operation to the selected line span (or entire document) as a single undo step,
+/// preserving the buffer's EOL convention and trailing newline.
+pub fn apply_line_op(mut tab: bloodpad.model.TabDoc, op: LineOp) -> str {
+    if tab.buf.is_paged() {
+        return "Line transform unavailable on paged (>4 MiB) files"
+    }
+    if tab.buf.total_bytes == 0u64 {
+        return "Document is empty"
+    }
+
+    let rep_start: u64 = 0u64
+    let rep_end: u64 = tab.buf.total_bytes
+    if tab.cursor != tab.anchor {
+        let (sel_lo, sel_hi) = if tab.anchor <= tab.cursor {
+            (tab.anchor, tab.cursor)
+        } else {
+            (tab.cursor, tab.anchor)
+        }
+        let (start_ln, _) = tab.buf.offset_to_line_col(sel_lo)
+        let (end_ln_raw, end_col) = tab.buf.offset_to_line_col(sel_hi)
+        let end_ln = if sel_hi > sel_lo && end_col == 0u64 && end_ln_raw > start_ln {
+            end_ln_raw - 1u64
+        } else {
+            end_ln_raw
+        }
+        rep_start = tab.buf.line_start_offset(start_ln)
+        rep_end = if end_ln + 1u64 < tab.buf.total_lines {
+            tab.buf.line_start_offset(end_ln + 1u64)
+        } else {
+            tab.buf.total_bytes
+        }
+    }
+
+    if rep_end <= rep_start {
+        return "Nothing to transform"
+    }
+
+    let raw_bytes = tab.buf.read_range_cached(rep_start, rep_end - rep_start)
+    let raw_span = bloodpad.buffer.bytes_to_utf8_lossy(raw_bytes.view_of())
+    let (body, has_trailing_nl) = strip_trailing_eol(raw_span)
+    let orig_lines = split_lines_exact(body)
+    let orig_count = orig_lines.len()
+    let next_lines = transform_lines(orig_lines.view_of(), op)
+    let new_count = next_lines.len()
+    let eol_s = tab.buf.eol.bytes()
+    let new_text = join_lines_with_eol(next_lines.view_of(), eol_s, has_trailing_nl)
+
+    if new_text == raw_span {
+        return line_op_noop_toast(op)
+    }
+
+    let old_cursor = tab.cursor
+    tab.buf.replace_range(rep_start, rep_end, new_text, old_cursor, rep_start)
+    tab.cursor = rep_start
+    tab.anchor = rep_start
+    let (_, col) = tab.buf.offset_to_line_col(rep_start)
+    tab.preferred_col = col
+    clamp_tab_scroll(mut tab)
+    tab.hl_valid = false
+    line_op_done_toast(op, orig_count, new_count)
+}
+
+// =============================================================================
+// 3. Bookmark Batch Operations
+// =============================================================================
+
+/// Copies all bookmarked lines in ascending line order (works on both in-memory and paged files).
+pub fn copy_bookmarked_lines(tab: bloodpad.model.TabDoc) -> Result<(str, u64), str> {
+    let valid = sorted_valid_bookmarks(tab)
+    if valid.len() == 0u64 {
+        return .Err("No bookmarked lines")
+    }
+    let eol_s = tab.buf.eol.bytes()
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..valid.len() {
+        if i > 0u64 {
+            out.push_str(eol_s)
+        }
+        out.push_str(tab.buf.line_text(valid[i]))
+    }
+    let joined = bytes_to_str_safe(out)
+    .Ok((move joined, valid.len()))
+}
+
+priv fn remove_bookmarked_lines_inner(mut tab: bloodpad.model.TabDoc) -> Result<(str, u64), str> {
+    let valid = sorted_valid_bookmarks(tab)
+    if valid.len() == 0u64 {
+        return .Err("No bookmarked lines")
+    }
+
+    let total_bytes = tab.buf.total_bytes
+    let raw_bytes = tab.buf.read_range_cached(0u64, total_bytes)
+    let raw_text = bloodpad.buffer.bytes_to_utf8_lossy(raw_bytes.view_of())
+    let (body, has_trailing_nl) = strip_trailing_eol(raw_text)
+    let lines = split_lines_exact(body)
+    let eol_s = tab.buf.eol.bytes()
+
+    let copied_lines: Vec<str> = Vec.with_capacity(valid.len())
+    let bm_set: Set<u64> = Set.new()
+    for i in 0u64..valid.len() {
+        let ln = valid[i]
+        let _ = bm_set.insert(ln)
+        if ln < lines.len() {
+            copied_lines.push(lines[ln].clone())
+        } else {
+            copied_lines.push("")
+        }
+    }
+    let copied_text = join_lines_with_eol(copied_lines.view_of(), eol_s, false)
+
+    let kept_lines: Vec<str> = []
+    for i in 0u64..lines.len() {
+        if !bm_set.contains(i) {
+            kept_lines.push(lines[i].clone())
+        }
+    }
+    let keep_trailing_nl = has_trailing_nl && !bm_set.contains(lines.len())
+    let new_text = join_lines_with_eol(kept_lines.view_of(), eol_s, keep_trailing_nl)
+
+    let old_cursor = tab.cursor
+    let raw_new_cur = if old_cursor <= new_text.len() { old_cursor } else { new_text.len() }
+    let new_cursor = new_text.floor_char_boundary(raw_new_cur)
+    if new_text != raw_text {
+        tab.buf.replace_range(0u64, total_bytes, new_text, old_cursor, new_cursor)
+    }
+
+    tab.bookmarks.clear()
+    tab.cursor = new_cursor
+    tab.anchor = new_cursor
+    let (_, col) = tab.buf.offset_to_line_col(new_cursor)
+    tab.preferred_col = col
+    clamp_tab_scroll(mut tab)
+    tab.hl_valid = false
+    .Ok((move copied_text, valid.len()))
+}
+
+/// Copies all bookmarked lines and removes them from the buffer in a single undo step.
+pub fn cut_bookmarked_lines(mut tab: bloodpad.model.TabDoc) -> Result<(str, u64), str> {
+    if tab.buf.is_paged() {
+        return .Err("Cut bookmarked lines unavailable on paged (>4 MiB) files")
+    }
+    remove_bookmarked_lines_inner(mut tab)
+}
+
+/// Removes all bookmarked lines from the buffer in a single undo step.
+pub fn remove_bookmarked_lines(mut tab: bloodpad.model.TabDoc) -> str {
+    if tab.buf.is_paged() {
+        return "Remove bookmarked lines unavailable on paged (>4 MiB) files"
+    }
+    match remove_bookmarked_lines_inner(mut tab) {
+        .Ok((_, count)) => "Removed $count bookmarked line(s)"
+        .Err(msg) => msg.clone()
+    }
+}
+
+/// Keeps only bookmarked lines (removing all unmarked lines) in a single undo step
+/// and remaps `tab.bookmarks` to `0..kept_count`.
+pub fn remove_unmarked_lines(mut tab: bloodpad.model.TabDoc) -> str {
+    if tab.buf.is_paged() {
+        return "Remove unmarked lines unavailable on paged (>4 MiB) files"
+    }
+    let valid = sorted_valid_bookmarks(tab)
+    if valid.len() == 0u64 {
+        return "No bookmarked lines"
+    }
+
+    let total_bytes = tab.buf.total_bytes
+    let raw_bytes = tab.buf.read_range_cached(0u64, total_bytes)
+    let raw_text = bloodpad.buffer.bytes_to_utf8_lossy(raw_bytes.view_of())
+    let (body, has_trailing_nl) = strip_trailing_eol(raw_text)
+    let lines = split_lines_exact(body)
+
+    let bm_set: Set<u64> = Set.new()
+    for i in 0u64..valid.len() {
+        let _ = bm_set.insert(valid[i])
+    }
+
+    let kept_lines: Vec<str> = []
+    let removed_count: u64 = 0u64
+    for i in 0u64..lines.len() {
+        if bm_set.contains(i) {
+            kept_lines.push(lines[i].clone())
+        } else {
+            removed_count += 1u64
+        }
+    }
+    let trailing_eof_bookmarked = has_trailing_nl && bm_set.contains(lines.len())
+    if trailing_eof_bookmarked {
+        kept_lines.push("")
+    }
+
+    let kept_count = kept_lines.len()
+    let eol_s = tab.buf.eol.bytes()
+    let keep_trailing_nl = has_trailing_nl && !trailing_eof_bookmarked
+    let new_text = join_lines_with_eol(kept_lines.view_of(), eol_s, keep_trailing_nl)
+
+    let old_cursor = tab.cursor
+    let raw_new_cur = if old_cursor <= new_text.len() { old_cursor } else { new_text.len() }
+    let new_cursor = new_text.floor_char_boundary(raw_new_cur)
+    if new_text != raw_text {
+        tab.buf.replace_range(0u64, total_bytes, new_text, old_cursor, new_cursor)
+    }
+
+    let next_bm: Vec<u64> = Vec.with_capacity(kept_count)
+    for k in 0u64..kept_count {
+        next_bm.push(k)
+    }
+    tab.bookmarks = move next_bm
+    tab.cursor = new_cursor
+    tab.anchor = new_cursor
+    let (_, col) = tab.buf.offset_to_line_col(new_cursor)
+    tab.preferred_col = col
+    clamp_tab_scroll(mut tab)
+    tab.hl_valid = false
+
+    if removed_count == 0u64 {
+        "All lines are bookmarked"
+    } else {
+        "Removed $removed_count unmarked line(s) (kept $kept_count)"
+    }
+}
+
+/// Replaces `tab.bookmarks` with every line `0..tab.buf.total_lines` not previously bookmarked,
+/// sorted ascending, guarding huge files (> 100,000 lines).
+pub fn invert_bookmarks(mut tab: bloodpad.model.TabDoc) -> str {
+    if tab.buf.total_lines > MAX_INVERT_BOOKMARK_LINES {
+        return "Invert bookmarks unavailable on files over 100,000 lines"
+    }
+    let old_set: Set<u64> = Set.new()
+    for i in 0u64..tab.bookmarks.len() {
+        let _ = old_set.insert(tab.bookmarks[i])
+    }
+    let next_bm: Vec<u64> = []
+    for ln in 0u64..tab.buf.total_lines {
+        if !old_set.contains(ln) {
+            next_bm.push(ln)
+        }
+    }
+    let count = next_bm.len()
+    tab.bookmarks = move next_bm
+    "Inverted bookmarks ($count line(s) marked)"
+}
