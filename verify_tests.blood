@@ -2268,3 +2268,97 @@ test "Tier 2A: Split View sync scroll, Multi-Cursor (Cmd+D / Alt+Click / Column 
     bloodpad.state.reduce(mut st3, .CloseSplitView)
     assert !st3.split_open
 }
+
+test "Tier 2B: Encoding detection/conversion, Extended Search (\\n/\\t/\\xNN), Document Summary, Read-Only lock, Rename & Trash" {
+    provide { std.sys.Host } {
+        // 1. Encoding detection & lossless roundtrip (UTF-8 BOM, UTF-16 LE, UTF-16 BE, Windows-1252, ISO-8859-1)
+        let sample = "Hello € café — BloodPad\nLine 2"
+        let utf8_raw = std.bytes.of_str(sample)
+        assert bloodpad.encoding.detect_encoding(utf8_raw.view_of()) is .Utf8
+
+        let bom_bytes = bloodpad.encoding.encode_from_utf8(utf8_raw.view_of(), .Utf8Bom)
+        assert bloodpad.encoding.detect_encoding(bom_bytes.view_of()) is .Utf8Bom
+        let bom_dec = bloodpad.encoding.decode_to_utf8(bom_bytes.view_of(), .Utf8Bom)
+        assert bloodpad.buffer.bytes_to_utf8_lossy(bom_dec.view_of()) == sample
+
+        let u16le = bloodpad.encoding.encode_from_utf8(utf8_raw.view_of(), .Utf16Le)
+        assert bloodpad.encoding.detect_encoding(u16le.view_of()) is .Utf16Le
+        let u16le_buf = bloodpad.buffer.TextBuffer.from_bytes(move u16le)
+        assert u16le_buf.encoding is .Utf16Le
+        assert buf_to_str(u16le_buf) == sample
+
+        let u16be = bloodpad.encoding.encode_from_utf8(utf8_raw.view_of(), .Utf16Be)
+        assert bloodpad.encoding.detect_encoding(u16be.view_of()) is .Utf16Be
+        let u16be_buf = bloodpad.buffer.TextBuffer.from_bytes(move u16be)
+        assert u16be_buf.encoding is .Utf16Be
+        assert buf_to_str(u16be_buf) == sample
+
+        let cp1252 = bloodpad.encoding.encode_from_utf8(utf8_raw.view_of(), .Windows1252)
+        assert bloodpad.encoding.detect_encoding(cp1252.view_of()) is .Windows1252
+        let cp1252_buf = bloodpad.buffer.TextBuffer.from_bytes(move cp1252)
+        assert cp1252_buf.encoding is .Windows1252
+        assert buf_to_str(cp1252_buf) == sample
+
+        // Save UTF-16 LE file atomically and reload -> preserves encoding!
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_enc") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let u16_path = std.path.join(tmp.path(), "wide.txt")
+        u16le_buf.save_atomic(u16_path)?
+        let reopened = bloodpad.buffer.TextBuffer.open_file(u16_path)?
+        assert reopened.encoding is .Utf16Le
+        assert buf_to_str(reopened) == sample
+
+        // 2. Extended Search Mode (\n, \t, \x41) find & replace
+        assert bloodpad.encoding.unescape_extended("a\\nb\\tc\\x41\\\\") == "a\nb\tcA\\"
+        let ext_src = "alpha\nbeta\tgamma\nalpha\nbeta"
+        let st = bloodpad.state.state_with_tab("ext.txt", "", bloodpad.buffer.TextBuffer.from_str(ext_src))
+        bloodpad.state.reduce(mut st, .OpenFind { with_replace: true })
+        bloodpad.state.reduce(mut st, .ToggleFindExtended)
+        assert st.find_opts.use_extended
+        bloodpad.state.reduce(mut st, .SetFindQuery { text: "alpha\\nbeta" })
+        assert st.tabs[0].find_hits.len() == 2u64
+        bloodpad.state.reduce(mut st, .SetReplaceText { text: "X\\tY" })
+        bloodpad.state.reduce(mut st, .ReplaceAll)
+        assert buf_to_str(st.tabs[0].buf) == "X\tY\tgamma\nX\tY"
+
+        // 3. Document Summary + Read-Only lock + Rename modal + live UI render
+        let sm = bloodpad.multicursor.compute_doc_summary(st.tabs[0].buf, 0u64, 3u64)
+        assert sm.lines == 2u64
+        assert sm.words >= 4u64
+        assert sm.sel_bytes == 3u64
+
+        bloodpad.state.reduce(mut st, .ToggleReadOnly)
+        assert st.tabs[0].read_only
+        let before_ro = buf_to_str(st.tabs[0].buf)
+        bloodpad.state.reduce(mut st, .InsertText { text: "BLOCKED" })
+        assert buf_to_str(st.tabs[0].buf) == before_ro
+        bloodpad.state.reduce(mut st, .ToggleReadOnly)
+        assert !st.tabs[0].read_only
+
+        bloodpad.state.reduce(mut st, .OpenRenameFile { idx: 0u64 })
+        assert st.modal is .RenameFile
+        bloodpad.state.reduce(mut st, .SetRenameInput { text: "renamed.blood" })
+        bloodpad.state.reduce(mut st, .ConfirmModal)
+        assert st.modal is .None
+        assert st.tabs[0].title == "renamed.blood"
+
+        bloodpad.state.reduce(mut st, .OpenDocumentSummary)
+        let sh = ui.FakeShell {}
+        let sc = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1280.0, 800.0)
+        bloodpad.state.reduce(mut st, .SetViewportSize { w: 1280.0, h: 800.0 })
+        let _ = sc.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+        assert sc.rect_of(ui.key("root").child("modal_backdrop").child("summary_card")).is_some()
+
+        bloodpad.state.reduce(mut st, .OpenEncodingPicker)
+        sc.invalidate()
+        let _ = sc.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+        assert sc.rect_of(ui.key("root").child("modal_backdrop").child("enc_card")).is_some()
+    }
+}

@@ -243,6 +243,12 @@ priv fn map_macos_menu_cmd(cmd: u32, s: bloodpad.model.EditorState) -> Option<bl
         162u32 => .Some(.CloneTabToSplit { idx: active_tab })
         163u32 => .Some(.ToggleSplitSyncV)
         164u32 => .Some(.ToggleSplitSyncH)
+        165u32 => .Some(.OpenEncodingPicker)
+        166u32 => .Some(.ToggleReadOnly)
+        167u32 => .Some(.OpenDocumentSummary)
+        168u32 => .Some(.OpenRenameFile { idx: active_tab })
+        169u32 => .Some(.RequestTrashTab { idx: active_tab })
+        170u32 => .Some(.ToggleFindExtended)
         c if c >= 200u32 && c <= 455u32 => .Some(.SelectGrammar { idx: (c - 200u32).to_u64() })
         c if c >= 500u32 && c <= 511u32 => {
             let ri = (c - 500u32).to_u64()
@@ -299,6 +305,9 @@ priv fn sync_macos_menu_checks(s: bloodpad.model.EditorState) needs { MacMenuSys
     MacMenuSys.set_check(161u32, if s.split_open { 1u32 } else { 0u32 })
     MacMenuSys.set_check(163u32, if s.split_sync_v { 1u32 } else { 0u32 })
     MacMenuSys.set_check(164u32, if s.split_sync_h { 1u32 } else { 0u32 })
+    let ro_chk = s.active_tab < s.tabs.len() && s.tabs[s.active_tab].read_only
+    MacMenuSys.set_check(166u32, if ro_chk { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(170u32, if s.find_opts.use_extended { 1u32 } else { 0u32 })
     MacMenuSys.set_check(80u32, if s.word_wrap { 1u32 } else { 0u32 })
     MacMenuSys.set_check(81u32, if s.show_whitespace { 1u32 } else { 0u32 })
     MacMenuSys.set_check(82u32, if s.show_minimap { 1u32 } else { 0u32 })
@@ -890,6 +899,9 @@ priv fn draw_menu_overlay(
                     draw_menu_item(mut v, p, "mf_saveas", "Save As…", "${smk}S", false, .RequestSaveAs)
                     draw_menu_item(mut v, p, "mf_saveall", "Save All", "", false, .RequestSaveAll)
                     draw_menu_item(mut v, p, "mf_reload", "Reload from Disk", "", false, .RequestReload)
+                    draw_menu_item(mut v, p, "mf_rename", "Rename File…", "", false, .OpenRenameFile { idx: s.active_tab })
+                    draw_menu_item(mut v, p, "mf_trash", "Move to Trash", "", false, .RequestTrashTab { idx: s.active_tab })
+                    draw_menu_item(mut v, p, "mf_summary", "Document Summary…", "", false, .OpenDocumentSummary)
                     draw_menu_item(mut v, p, "mf_reveal", os_reveal_label(), "", false, .RequestRevealInFinder)
                     draw_menu_divider(mut v, p, "mf_d2")
                     draw_menu_item(mut v, p, "mf_discard_sess", "Discard Session & Start Fresh", "", false, .RequestDiscardSession)
@@ -936,6 +948,9 @@ priv fn draw_menu_overlay(
                     let cur_eol: bloodpad.buffer.EolMode = if s.active_tab < s.tabs.len() { s.tabs[s.active_tab].buf.eol } else { .Lf }
                     draw_menu_item(mut v, p, "me_lf", "Convert EOL to LF (Unix)", "", cur_eol is .Lf, .SetEol { eol: .Lf })
                     draw_menu_item(mut v, p, "me_crlf", "Convert EOL to CRLF (Win)", "", cur_eol is .CrLf, .SetEol { eol: .CrLf })
+                    let ro_menu = s.active_tab < s.tabs.len() && s.tabs[s.active_tab].read_only
+                    draw_menu_item(mut v, p, "me_ro", "Read-Only Lock", "", ro_menu, .ToggleReadOnly)
+                    draw_menu_item(mut v, p, "me_enc", "Encoding…", "", false, .OpenEncodingPicker)
                 }
                 .Selection => {
                     draw_menu_item(mut v, p, "ms_all", "Select All", "${mk}A", false, .SelectAll)
@@ -982,6 +997,7 @@ priv fn draw_menu_overlay(
                     draw_menu_divider(mut v, p, "mr_d2")
                     draw_menu_item(mut v, p, "mr_case", "Match Case (Aa)", "", s.find_opts.case_sensitive, .ToggleFindCase)
                     draw_menu_item(mut v, p, "mr_word", "Whole Word (\\b)", "", s.find_opts.whole_word, .ToggleFindWholeWord)
+                    draw_menu_item(mut v, p, "mr_ext", "Extended (\\n \\r \\t \\xNN)", "", s.find_opts.use_extended, .ToggleFindExtended)
                     draw_menu_item(mut v, p, "mr_re", "Regular Expression (.*)", "", s.find_opts.use_regex, .ToggleFindRegex)
                 }
                 .View => {
@@ -1107,6 +1123,7 @@ priv fn draw_find_bar(
                 v.on_key(.Escape, ui.Mods {}, .CloseFind)
                 draw_text_pill(mut v, p, "f_case", "Aa", s.find_opts.case_sensitive, .ToggleFindCase)
                 draw_text_pill(mut v, p, "f_word", "\\b", s.find_opts.whole_word, .ToggleFindWholeWord)
+                draw_text_pill(mut v, p, "f_ext", "\\n", s.find_opts.use_extended, .ToggleFindExtended)
                 draw_text_pill(mut v, p, "f_re", ".*", s.find_opts.use_regex, .ToggleFindRegex)
                 draw_tb_sep(mut v, p, "f_ssep")
                 draw_text_pill(mut v, p, "f_sc_tab", "Tab", s.find_scope is .ActiveTab, .SetFindScope { scope: .ActiveTab })
@@ -2798,7 +2815,25 @@ priv fn draw_status_bar(
                 v.on_click(.CycleEol)
                 v.text("sb_eol_t", tab.buf.eol.label(), txt_st)
             }
-            v.text("sb_enc", if tab.buf.has_bom { "UTF-8 BOM" } else { "UTF-8" }, muted_st)
+            v.row("sb_enc", ui.Box { w: .Hug, h: .Hug, style: item_st }) { mut v =>
+                v.on_click(.OpenEncodingPicker)
+                v.text("sb_enc_t", tab.buf.encoding.label(), txt_st)
+            }
+            let ro_st = v.style(ui.Style {
+                bg: .Some(if tab.read_only { p.dirty_dot.with_alpha(0.18) } else { ui.Color.clear() })
+                hover_bg: .Some(p.tab_hover_bg)
+                border_w: if tab.read_only { 1.0 } else { 0.0 }
+                border: .Some(if tab.read_only { p.dirty_dot.with_alpha(0.55) } else { ui.Color.clear() })
+                radius: 4.0
+                pad: ui.Insets.xy(5.0, 2.0)
+            })
+            v.row("sb_ro", ui.Box { w: .Hug, h: .Hug, style: ro_st }) { mut v =>
+                v.on_click(.ToggleReadOnly)
+                v.text("sb_ro_t", if tab.read_only { "RO" } else { "RW" }, v.style(ui.Style {
+                    font: font_semibold(10.5)
+                    color: .Some(if tab.read_only { p.dirty_dot } else { p.muted })
+                }))
+            }
             v.row("sb_ins", ui.Box { w: .Hug, h: .Hug, style: item_st }) { mut v =>
                 v.on_click(.ToggleOvertype)
                 v.text("sb_ins_t", if s.overtype { "OVR" } else { "INS" }, txt_st)
@@ -3811,6 +3846,128 @@ priv fn draw_modal(
             .Settings => {
                 draw_settings_modal(mut v, p, s, card_st, title_st, sub_st)
             }
+            .EncodingPicker => {
+                if s.active_tab < s.tabs.len() {
+                    let tab = s.tabs[s.active_tab]
+                    let cur_enc = tab.buf.encoding
+                    let all_encs = bloodpad.encoding.TextEncoding.all()
+                    let can_reload = !tab.path.is_empty()
+                    v.col("enc_card", ui.Box { w: .Fixed { pt: 460.0 }, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+                        v.on_click(.Noop)
+                        v.row("enc_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                            v.col("enc_ht", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                                v.text("enc_title", "Character Encoding", title_st)
+                                v.text("enc_sub", "Current: ${cur_enc.label()} · Convert updates save format; Reload re-decodes file from disk.", sub_st)
+                            }
+                            draw_tb_btn(mut v, p, "enc_x", "xmark", "", false, .CancelModal)
+                        }
+                        v.rect("enc_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+                        v.col("enc_list", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                            for ei in 0u64..all_encs.len() {
+                                let enc = all_encs[ei]
+                                let is_cur = enc == cur_enc
+                                let r_st = v.style(ui.Style {
+                                    bg: .Some(if is_cur { p.accent_soft } else { p.toolbar_bg.with_alpha(0.55) })
+                                    border_w: 1.0
+                                    border: .Some(if is_cur { p.accent.with_alpha(0.5) } else { p.hairline })
+                                    radius: 6.0
+                                    pad: ui.Insets.xy(10.0, 6.0)
+                                })
+                                v.row("enc_r_$ei", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: r_st }) { mut v =>
+                                    v.text("enc_n_$ei", enc.label(), v.style(ui.Style { font: font_semibold(12.5), color: .Some(if is_cur { p.accent } else { p.ink }) }))
+                                    v.row("enc_a_$ei", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                        draw_text_pill(mut v, p, "enc_cv_$ei", if is_cur { "Active" } else { "Convert" }, is_cur, .ConvertEncoding { enc })
+                                        if can_reload {
+                                            draw_text_pill(mut v, p, "enc_rl_$ei", "Reload", false, .RequestReloadWithEncoding { enc })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        v.row("enc_foot", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+                            draw_tb_btn(mut v, p, "enc_close", "xmark", "Close", false, .CancelModal)
+                        }
+                    }
+                }
+            }
+            .DocumentSummary => {
+                if s.active_tab < s.tabs.len() {
+                    let tab = s.tabs[s.active_tab]
+                    let (slo, shi) = bloodpad.state.selection_range(tab)
+                    let sm = bloodpad.multicursor.compute_doc_summary(tab.buf, slo, shi)
+                    let box_st = v.style(ui.Style { bg: .Some(p.toolbar_bg), border_w: 1.0, border: .Some(p.hairline), radius: 6.0, pad: ui.Insets.all(10.0) })
+                    let m_st = v.style(ui.Style { font: font_mono(11.5), color: .Some(p.ink) })
+                    let m_mut = v.style(ui.Style { font: font_mono(11.0), color: .Some(p.muted) })
+                    let path_disp = if tab.path.is_empty() { "(unsaved buffer)" } else { ui.tokens.fit(tab.path, 48, .Left) }
+                    let g_name = if tab.grammar_idx < s.grammars.len() { s.grammars[tab.grammar_idx].name.clone() } else { "Plain Text" }
+                    v.col("summary_card", ui.Box { w: .Fixed { pt: 460.0 }, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+                        v.on_click(.Noop)
+                        v.row("sum_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                            v.col("sum_ht", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                                v.text("sum_title", "Document Summary", title_st)
+                                v.text("sum_sub", "${tab.title} · $path_disp", sub_st)
+                            }
+                            draw_tb_btn(mut v, p, "sum_x", "xmark", "", false, .CloseModal)
+                        }
+                        v.rect("sum_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+                        v.col("sum_doc", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: box_st }) { mut v =>
+                            v.text("sum_d_h", "DOCUMENT METRICS", v.style(ui.Style { font: font_semibold(10.0), color: .Some(p.accent) }))
+                            v.text("sum_d1", "Bytes       : ${bloodpad.state.format_u64_commas(sm.bytes)} (${bloodpad.state.format_byte_size(sm.bytes)})", m_st)
+                            v.text("sum_d2", "Characters  : ${if sm.is_paged { "(skipped in PAGED 64K)" } else { bloodpad.state.format_u64_commas(sm.chars) }}", m_st)
+                            v.text("sum_d3", "Words       : ${if sm.is_paged { "(skipped in PAGED 64K)" } else { bloodpad.state.format_u64_commas(sm.words) }}", m_st)
+                            v.text("sum_d4", "Lines       : ${bloodpad.state.format_u64_commas(sm.lines)} (${bloodpad.state.format_u64_commas(sm.non_empty_lines)} non-empty)", m_st)
+                            v.text("sum_d5", "Encoding    : ${tab.buf.encoding.label()}   ·   EOL: ${tab.buf.eol.label()}   ·   Syntax: $g_name", m_st)
+                            v.text("sum_d6", "Mode        : ${if tab.read_only { "Read-Only" } else { "Editable" }} · ${if sm.is_paged { "PAGED 64K (${sm.cached_pages} cached pg)" } else { "In-Memory" }} · ${sm.pieces} piece(s)", m_mut)
+                        }
+                        v.col("sum_sel", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: box_st }) { mut v =>
+                            v.text("sum_s_h", "ACTIVE SELECTION", v.style(ui.Style { font: font_semibold(10.0), color: .Some(p.accent) }))
+                            if sm.sel_bytes > 0u64 {
+                                v.text("sum_s1", "Selected    : ${bloodpad.state.format_u64_commas(sm.sel_bytes)} B · ${bloodpad.state.format_u64_commas(sm.sel_chars)} chars · ${bloodpad.state.format_u64_commas(sm.sel_words)} words · ${sm.sel_lines} line(s)", m_st)
+                            } else {
+                                v.text("sum_s1", "No active selection (select text to inspect selection counts).", m_mut)
+                            }
+                        }
+                        v.row("sum_foot", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+                            v.row("sum_ok", ui.Box { w: .Hug, h: .Hug, align: .Center, style: acc_btn_st }) { mut v =>
+                                v.on_click(.CloseModal)
+                                v.text("sum_ok_t", "OK", acc_btn_txt)
+                            }
+                        }
+                    }
+                }
+            }
+            .RenameFile => {
+                let field_st = v.style(ui.Style {
+                    bg: .Some(p.input_bg)
+                    border_w: 1.0
+                    border: .Some(p.accent.with_alpha(0.75))
+                    radius: 6.0
+                    pad: ui.Insets.xy(10.0, 6.0)
+                    font: font_mono(13.0)
+                    color: .Some(p.ink)
+                })
+                let spec = ui.FieldSpec {
+                    w: .Fill
+                    h: .Fixed { pt: 34.0 }
+                    font: .Some(font_mono(13.0))
+                    style: field_st
+                }
+                v.col("rename_card", ui.Box { w: .Fixed { pt: 400.0 }, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+                    v.on_click(.Noop)
+                    v.text("rn_title", "Rename File", title_st)
+                    v.text("rn_sub", "Enter the new filename (renames on disk if file-backed).", sub_st)
+                    v.field("rename_input", "New filename", s.rename_input, spec) { move txt => .SetRenameInput { text: move txt } }
+                    v.on_key(.Enter, ui.Mods {}, .ConfirmModal)
+                    v.on_key(.Escape, ui.Mods {}, .CancelModal)
+                    v.row("rn_btns", ui.Box { w: .Fill, h: .Hug, justify: .End, gap: 8.0 }) { mut v =>
+                        draw_tb_btn(mut v, p, "rn_cancel", "xmark", "Cancel", false, .CancelModal)
+                        v.row("rn_ok", ui.Box { w: .Hug, h: .Hug, align: .Center, style: acc_btn_st }) { mut v =>
+                            v.on_click(.ConfirmModal)
+                            v.text("rn_ok_t", "Rename", acc_btn_txt)
+                        }
+                    }
+                }
+            }
             .About => {
                 let badge_st = v.style(ui.Style {
                     bg: .Some(p.accent_soft)
@@ -4162,6 +4319,12 @@ priv fn draw_context_menu_overlay(
                     draw_menu_item(mut v, p, "ct_sclone", "Clone to Right Split View", "", false, .CloneTabToSplit { idx: tab_idx })
                     draw_menu_item(mut v, p, "ct_smove", "Open in Right Split View", "", false, .MoveTabToSplit { idx: tab_idx })
                     draw_menu_divider(mut v, p, "ct_d2")
+                    let tab_ro = tab_idx < s.tabs.len() && s.tabs[tab_idx].read_only
+                    draw_menu_item(mut v, p, "ct_ro", "Read-Only Lock", "", tab_ro, .ToggleReadOnlyTab { idx: tab_idx })
+                    draw_menu_item(mut v, p, "ct_ren", "Rename File…", "", false, .OpenRenameFile { idx: tab_idx })
+                    draw_menu_item(mut v, p, "ct_trash", "Move to Trash", "", false, .RequestTrashTab { idx: tab_idx })
+                    draw_menu_item(mut v, p, "ct_sum", "Document Summary…", "", false, .OpenDocumentSummary)
+                    draw_menu_divider(mut v, p, "ct_d3")
                     draw_menu_item(mut v, p, "ct_copy", "Copy Path", "", false, .RequestCopyTabPath { idx: tab_idx })
                     draw_menu_item(mut v, p, "ct_rev", os_reveal_label(), "", false, .RequestRevealTab { idx: tab_idx })
                     draw_menu_item(mut v, p, "ct_rel", "Reload from Disk", "", false, .RequestReloadTab { idx: tab_idx })
@@ -4847,6 +5010,86 @@ priv fn process_pending_io(mut s: bloodpad.model.EditorState, mut sh: ui.Window)
                 .Err(err) => bloodpad.state.reduce(mut s, .SetToast { text: err })
             }
         }
+        .ReloadWithEncoding { enc } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let tp = s.tabs[s.active_tab].path.clone()
+            if tp.is_empty() { return }
+            let res: Result<bloodpad.buffer.TextBuffer, str> = try {
+                let buf = bloodpad.buffer.TextBuffer.open_file_with_encoding(tp, enc)?
+                Result.Ok(move buf)
+            } catch {
+                std.sys.IoError { .. } => Result.Err("Reload with ${enc.label()} failed")
+            }
+            match move res {
+                .Ok(buf) => {
+                    bloodpad.state.reduce(mut s, .ReloadLoaded { buf: move buf })
+                    s.tabs[s.active_tab].disk_stamp = bloodpad.watch.stat_file(tp)
+                    bloodpad.state.reduce(mut s, .SetToast { text: "Reloaded as ${enc.label()}" })
+                }
+                .Err(err) => bloodpad.state.reduce(mut s, .SetToast { text: err })
+            }
+        }
+        .RenameTabFile { idx, new_name } => {
+            if idx >= s.tabs.len() { return }
+            let old_path = s.tabs[idx].path.clone()
+            if old_path.is_empty() { return }
+            let parent_opt: Option<str> = try { .Some(std.path.parent(old_path)?) } catch { NotFound => .None }
+            let new_path = match parent_opt {
+                .Some(dir) => if dir.is_empty() { new_name.clone() } else { std.path.join(dir, new_name) }
+                .None => new_name.clone()
+            }
+            let ok = try {
+                std.sys.Fs.rename(old_path, new_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if ok {
+                s.tabs[idx].disk_stamp = bloodpad.watch.stat_file(new_path)
+                bloodpad.state.reduce(mut s, .FileRenamed { idx, path: new_path, title: new_name })
+            } else {
+                bloodpad.state.reduce(mut s, .SetToast { text: "Rename failed: $new_name" })
+            }
+        }
+        .TrashTabFile { idx } => {
+            if idx >= s.tabs.len() { return }
+            let target = s.tabs[idx].path.clone()
+            let base = s.tabs[idx].title.clone()
+            if target.is_empty() { return }
+            let moved = if std.os.macos() {
+                match std.sys.Env.var("HOME") {
+                    .Some(home) => {
+                        let trash_dir = std.path.join(home, ".Trash")
+                        let dest = std.path.join(trash_dir, base)
+                        try {
+                            std.sys.Fs.rename(target, dest)?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                    }
+                    .None => false
+                }
+            } else {
+                false
+            }
+            let removed = if moved {
+                true
+            } else {
+                try {
+                    std.sys.Fs.remove(target)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+            }
+            if removed {
+                bloodpad.state.reduce(mut s, .CloseTab { idx })
+                bloodpad.state.reduce(mut s, .SetToast { text: if moved { "Moved $base to Trash" } else { "Deleted $base" } })
+            } else {
+                bloodpad.state.reduce(mut s, .SetToast { text: "Could not move $base to Trash" })
+            }
+        }
     }
 }
 
@@ -5014,7 +5257,12 @@ priv fn apply_live_msg(
                 sink.focus(palette_input_id)
                 pending_focus = .Some(palette_input_id)
             }
-            .Settings | .LanguagePicker | .ScopeInspector | .About => {
+            .RenameFile => {
+                let rn_id = modal_id.child("rename_card").child("rename_input")
+                sink.focus(rn_id)
+                pending_focus = .Some(rn_id)
+            }
+            .Settings | .LanguagePicker | .ScopeInspector | .About | .EncodingPicker | .DocumentSummary => {
                 sink.focus(modal_id)
                 pending_focus = .Some(modal_id)
             }
@@ -5644,7 +5892,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
 // =============================================================================
 
 pub fn list_scenes() -> str {
-    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\ncode-folding\nsplit-view\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\nsettings-modal\nsettings-typography\nfile-menu\nnarrow-1024\n"
+    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\ncode-folding\nsplit-view\nsummary-modal\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\nsettings-modal\nsettings-typography\nfile-menu\nnarrow-1024\n"
 }
 
 /// Captures one settled Retina 2x offscreen GPU screenshot (with `.Tick` animation settle).
@@ -5730,6 +5978,11 @@ pub fn render_single_scene(
         bloodpad.state.reduce(mut state, .ClickPosition { line: 11u64, col: 9u64, extend: false })
         bloodpad.state.reduce(mut state, .SelectNextOccurrence)
         bloodpad.state.reduce(mut state, .SelectNextOccurrence)
+    } else if scene_name == "summary-modal" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        bloodpad.state.reduce(mut state, .ClickPosition { line: 10u64, col: 0u64, extend: false })
+        bloodpad.state.reduce(mut state, .ClickPosition { line: 16u64, col: 1u64, extend: true })
+        bloodpad.state.reduce(mut state, .OpenDocumentSummary)
     } else if scene_name == "blood-crimson" {
         bloodpad.state.reduce(mut state, .SetTheme { id: .BloodCrimson })
         bloodpad.state.reduce(mut state, .ClickPosition { line: 24u64, col: 10u64, extend: false })

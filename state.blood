@@ -1040,6 +1040,17 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
     if !keep_ctx {
         s.ctx_menu = .None
     }
+    let is_edit_msg = msg is .InsertText || msg is .InsertNewline || msg is .InsertTab || msg is .OutdentLine ||
+        msg is .Backspace || msg is .DeleteForward || msg is .DeleteWordLeft || msg is .DeleteWordRight ||
+        msg is .DeleteToLineStart || msg is .DeleteToLineEnd || msg is .DuplicateLine || msg is .MoveLineUp ||
+        msg is .MoveLineDown || msg is .ToggleLineComment || msg is .DeleteLine || msg is .TrimTrailingWhitespace ||
+        msg is .SortLinesAsc || msg is .TransformCase || msg is .TransformLines || msg is .CutBookmarkedLines ||
+        msg is .RemoveBookmarkedLines || msg is .RemoveUnmarkedLines || msg is .RequestCut || msg is .PasteReceived ||
+        msg is .ReplaceCurrent || msg is .ReplaceAll || msg is .Undo || msg is .Redo
+    if is_edit_msg && s.active_tab < s.tabs.len() && s.tabs[s.active_tab].read_only {
+        s.status_toast = "Tab is Read-Only — unlock to edit"
+        return
+    }
 
     match move msg {
         .Noop => {}
@@ -2990,7 +3001,14 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
         }
         .ToggleFindRegex => {
             s.find_opts.use_regex = !s.find_opts.use_regex
+            if s.find_opts.use_regex { s.find_opts.use_extended = false }
             recompute_search(mut s)
+        }
+        .ToggleFindExtended => {
+            s.find_opts.use_extended = !s.find_opts.use_extended
+            if s.find_opts.use_extended { s.find_opts.use_regex = false }
+            recompute_search(mut s)
+            s.status_toast = if s.find_opts.use_extended { "Search Mode: Extended (\\n \\r \\t \\xNN)" } else { "Search Mode: Plain" }
         }
         .FindNext => {
             if s.active_tab >= s.tabs.len() { return }
@@ -3020,8 +3038,13 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             if n == 0u64 { return }
             let ai = if s.tabs[idx].find_active_idx < n { s.tabs[idx].find_active_idx } else { 0u64 }
             let hit = s.tabs[idx].find_hits[ai]
-            let after = hit.start + s.replace_text.len()
-            s.tabs[idx].buf.replace_range(hit.start, hit.end, s.replace_text, s.tabs[idx].cursor, after)
+            let rep_str = if s.find_opts.use_extended {
+                bloodpad.encoding.unescape_extended(s.replace_text)
+            } else {
+                s.replace_text.clone()
+            }
+            let after = hit.start + rep_str.len()
+            s.tabs[idx].buf.replace_range(hit.start, hit.end, rep_str, s.tabs[idx].cursor, after)
             s.tabs[idx].cursor = after
             s.tabs[idx].anchor = after
             recompute_search(mut s)
@@ -3037,14 +3060,19 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             let idx = s.active_tab
             let n = s.tabs[idx].find_hits.len()
             if n == 0u64 { return }
+            let rep_str = if s.find_opts.use_extended {
+                bloodpad.encoding.unescape_extended(s.replace_text)
+            } else {
+                s.replace_text.clone()
+            }
             // Replace back-to-front so earlier offsets stay valid.
             let hits = s.tabs[idx].find_hits.clone()
             let i = hits.len()
             while i > 0u64 {
                 i -= 1u64
                 let h = hits[i]
-                let after = h.start + s.replace_text.len()
-                s.tabs[idx].buf.replace_range(h.start, h.end, s.replace_text, h.end, after)
+                let after = h.start + rep_str.len()
+                s.tabs[idx].buf.replace_range(h.start, h.end, rep_str, h.end, after)
             }
             recompute_search(mut s)
             refresh_active_highlights(mut s)
@@ -3280,7 +3308,10 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
                 .CommandPalette => {
                     reduce(mut s, .PaletteExecuteSelected)
                 }
-                .LanguagePicker | .ScopeInspector | .About | .None => {
+                .RenameFile => {
+                    reduce(mut s, .SubmitRenameFile)
+                }
+                .LanguagePicker | .ScopeInspector | .About | .EncodingPicker | .DocumentSummary | .None => {
                     s.modal = .None
                 }
             }
@@ -3617,6 +3648,98 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             s.col_select_active = false
             s.status_toast = "Cleared extra carets"
             refresh_active_highlights(mut s)
+        }
+        // ---- Tier 2: Encoding, Document Summary, Read-Only & Tab Power Actions ----
+        .OpenEncodingPicker => {
+            s.modal = .EncodingPicker
+        }
+        .ConvertEncoding { enc } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            if s.tabs[idx].buf.is_paged() {
+                s.status_toast = "Encoding conversion unavailable on paged (>4 MiB) files"
+                s.modal = .None
+                return
+            }
+            s.tabs[idx].buf.encoding = enc
+            s.tabs[idx].buf.has_bom = enc is .Utf8Bom
+            s.tabs[idx].buf.dirty = true
+            s.modal = .None
+            s.status_toast = "Converted encoding to ${enc.label()} (save to write)"
+        }
+        .RequestReloadWithEncoding { enc } => {
+            s.modal = .None
+            if s.active_tab >= s.tabs.len() { return }
+            if s.tabs[s.active_tab].path.is_empty() {
+                s.status_toast = "Save or open a file on disk to reload with ${enc.label()}"
+                return
+            }
+            s.pending_io = .ReloadWithEncoding { enc }
+        }
+        .OpenDocumentSummary => {
+            s.modal = .DocumentSummary
+        }
+        .ToggleReadOnly => {
+            if s.active_tab >= s.tabs.len() { return }
+            reduce(mut s, .ToggleReadOnlyTab { idx: s.active_tab })
+        }
+        .ToggleReadOnlyTab { idx } => {
+            if idx >= s.tabs.len() { return }
+            s.tabs[idx].read_only = !s.tabs[idx].read_only
+            s.status_toast = if s.tabs[idx].read_only {
+                "Locked ${s.tabs[idx].title} (Read-Only)"
+            } else {
+                "Unlocked ${s.tabs[idx].title} (Editable)"
+            }
+        }
+        .OpenRenameFile { idx } => {
+            if idx >= s.tabs.len() { return }
+            s.rename_tab_idx = idx
+            s.rename_input = s.tabs[idx].title.clone()
+            s.modal = .RenameFile
+        }
+        .SetRenameInput { text } => {
+            s.rename_input = move text
+        }
+        .SubmitRenameFile => {
+            let new_name = s.rename_input.trim()
+            if new_name.is_empty() || s.rename_tab_idx >= s.tabs.len() {
+                s.modal = .None
+                return
+            }
+            let ti = s.rename_tab_idx
+            s.modal = .None
+            if s.tabs[ti].path.is_empty() {
+                s.tabs[ti].title = new_name.clone()
+                if s.settings.auto_detect_grammar {
+                    s.tabs[ti].grammar_idx = bloodpad.textmate.detect_grammar_index(s.grammars.view_of(), new_name)
+                    s.tabs[ti].hl_valid = false
+                    refresh_active_highlights(mut s)
+                }
+                s.status_toast = "Renamed tab to $new_name"
+            } else {
+                s.pending_io = .RenameTabFile { idx: ti, new_name: move new_name }
+            }
+        }
+        .FileRenamed { idx, path, title } => {
+            if idx >= s.tabs.len() { return }
+            s.tabs[idx].path = path.clone()
+            s.tabs[idx].title = title.clone()
+            if s.settings.auto_detect_grammar {
+                s.tabs[idx].grammar_idx = bloodpad.textmate.detect_grammar_index(s.grammars.view_of(), title)
+                s.tabs[idx].hl_valid = false
+                refresh_active_highlights(mut s)
+            }
+            push_recent_file(mut s, path)
+            s.status_toast = "Renamed to $title"
+        }
+        .RequestTrashTab { idx } => {
+            if idx >= s.tabs.len() { return }
+            if s.tabs[idx].path.is_empty() {
+                reduce(mut s, .CloseTab { idx })
+            } else {
+                s.pending_io = .TrashTabFile { idx }
+            }
         }
         .ToggleShowLineNumbers => {
             s.settings.show_line_numbers = !s.settings.show_line_numbers
@@ -4010,6 +4133,12 @@ pub fn filter_palette_commands(
     push_pal(mut all, "File", "Discard Session & Start Fresh", "", false, .RequestDiscardSession)
     push_pal(mut all, "File", "Reopen Closed Tab", "${sh_k}${mk}T", false, .ReopenClosedTab)
     push_pal(mut all, "File", "Copy File Path", "", false, .RequestCopyTabPath { idx: s.active_tab })
+    push_pal(mut all, "File", "Rename File…", "", false, .OpenRenameFile { idx: s.active_tab })
+    push_pal(mut all, "File", "Move File to Trash", "", false, .RequestTrashTab { idx: s.active_tab })
+    push_pal(mut all, "File", "Document Summary…", "", false, .OpenDocumentSummary)
+    push_pal(mut all, "File", "Encoding… (Convert / Reload)", "", false, .OpenEncodingPicker)
+    let ro_on = s.active_tab < s.tabs.len() && s.tabs[s.active_tab].read_only
+    push_pal(mut all, "File", "Toggle Read-Only Lock", "", ro_on, .ToggleReadOnly)
     push_pal(mut all, "File", if std.os.macos() { "Reveal in Finder" } else { "Reveal in File Manager" }, "", false, .RequestRevealTab { idx: s.active_tab })
     if !s.recent_files.is_empty() {
         push_pal(mut all, "File", "Clear Recent Files", "", false, .ClearRecentFiles)
@@ -4021,6 +4150,7 @@ pub fn filter_palette_commands(
     push_pal(mut all, "Search", "Find in All Open Tabs…", "${sh_k}${mk}F", s.find_open && (s.find_scope is .OpenTabs), .OpenFindInTabs)
     push_pal(mut all, "Search", "Find in Files…", "", s.find_open && (s.find_scope is .InFiles), .OpenFindInFiles)
     push_pal(mut all, "Search", "Bookmark All Matching Lines", "", false, .BookmarkAllMatches)
+    push_pal(mut all, "Search", "Toggle Extended Search Mode (\\n \\r \\t \\xNN)", "", s.find_opts.use_extended, .ToggleFindExtended)
     push_pal(mut all, "Search", "Toggle Search Results Drawer", "", s.search_drawer_open, .ToggleSearchDrawer)
     push_pal(mut all, "Search", "Go to Line…", "${mk}G", false, .OpenGoToLine)
     push_pal(mut all, "Search", "Jump to Matching Bracket", "${mk}M", false, .JumpToMatchingBracket)

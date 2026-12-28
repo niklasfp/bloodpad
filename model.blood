@@ -15,6 +15,9 @@ pub enum ModalKind {
     Settings
     About
     CommandPalette
+    EncodingPicker
+    DocumentSummary
+    RenameFile
 }
 
 /// Active dropdown menu in the main menu bar.
@@ -147,6 +150,9 @@ pub enum PendingIo {
     PickSearchFolder
     RunFindInFiles { dir: str, glob: str, query: str, opts: bloodpad.buffer.SearchOptions }
     OpenAndJump { path: str, line: u64, col: u64, match_len: u64 }
+    ReloadWithEncoding { enc: bloodpad.encoding.TextEncoding }
+    RenameTabFile { idx: u64, new_name: str }
+    TrashTabFile { idx: u64 }
 }
 
 /// One pre-tokenized viewport line cached for 60 FPS GPU rendering without re-lexing every frame.
@@ -202,6 +208,7 @@ pub struct TabDoc {
     pub tail_pinned: bool = true
     // Multi-cursor & rectangular column selection extra carets
     pub extra_carets: Vec<bloodpad.multicursor.CaretSpan> = []
+    pub read_only: bool = false
 }
 
 /// One installed system font family discovered from the OS font catalog.
@@ -320,6 +327,9 @@ pub struct EditorState {
     pub col_select_active: bool = false
     pub col_select_anchor_line: u64 = 0u64
     pub col_select_anchor_col: u64 = 0u64
+    // Tier 2: Rename File modal target tab + input text
+    pub rename_tab_idx: u64 = 0u64
+    pub rename_input: str = ""
 }
 
 /// One searchable entry in the cross-platform Command Palette (`Cmd+K` / `Ctrl+K`).
@@ -484,6 +494,7 @@ pub enum Msg {
     ToggleFindCase
     ToggleFindWholeWord
     ToggleFindRegex
+    ToggleFindExtended
     FindNext
     FindPrev
     ReplaceCurrent
@@ -559,6 +570,18 @@ pub enum Msg {
     AddCaretAt { line: u64, col: u64 }
     UpdateColumnSelect { line: u64, col: u64 }
     ClearExtraCarets
+    // Tier 2: Encoding, Document Summary, Read-Only & Tab Power Actions
+    OpenEncodingPicker
+    ConvertEncoding { enc: bloodpad.encoding.TextEncoding }
+    RequestReloadWithEncoding { enc: bloodpad.encoding.TextEncoding }
+    OpenDocumentSummary
+    ToggleReadOnly
+    ToggleReadOnlyTab { idx: u64 }
+    OpenRenameFile { idx: u64 }
+    SetRenameInput { text: str }
+    SubmitRenameFile
+    FileRenamed { idx: u64, path: str, title: str }
+    RequestTrashTab { idx: u64 }
     ToggleShowLineNumbers
     ToggleHighlightCurrentLine
     ToggleHighlightOccurrences

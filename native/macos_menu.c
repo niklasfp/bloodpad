@@ -403,6 +403,9 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     bp_add_item(file_menu, "Save As\xe2\x80\xa6", "s", BP_MOD_COMMAND | BP_MOD_SHIFT, 14u);
     bp_add_item(file_menu, "Save All", "", 0UL, 15u);
     bp_add_item(file_menu, "Reload from Disk", "", 0UL, 16u);
+    bp_add_item(file_menu, "Rename File\xe2\x80\xa6", "", 0UL, 168u);
+    bp_add_item(file_menu, "Move to Trash", "", 0UL, 169u);
+    bp_add_item(file_menu, "Document Summary\xe2\x80\xa6", "", 0UL, 167u);
     bp_add_item(file_menu, "Reveal in Finder", "", 0UL, 17u);
     bp_add_sep(file_menu);
     bp_add_item(file_menu, "Close", "w", BP_MOD_COMMAND, 18u);
@@ -455,6 +458,9 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     bp_add_sep(edit_menu);
     bp_add_item(edit_menu, "Convert EOL to LF (Unix)", "", 0UL, 44u);
     bp_add_item(edit_menu, "Convert EOL to CRLF (Windows)", "", 0UL, 45u);
+    bp_add_sep(edit_menu);
+    bp_add_item(edit_menu, "Toggle Read-Only Lock", "", 0UL, 166u);
+    bp_add_item(edit_menu, "Encoding\xe2\x80\xa6", "", 0UL, 165u);
     bp_attach_submenu(main_bar, "Edit", edit_menu);
 
     // 4. Selection
@@ -495,6 +501,7 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     bp_add_sep(search_menu);
     bp_add_item(search_menu, "Match Case (Aa)", "", 0UL, 75u);
     bp_add_item(search_menu, "Whole Word (\\b)", "", 0UL, 76u);
+    bp_add_item(search_menu, "Extended Mode (\\n \\t \\xNN)", "", 0UL, 170u);
     bp_add_item(search_menu, "Regular Expression (.*)", "", 0UL, 77u);
     bp_add_sep(search_menu);
     id bm_menu = bp_make_menu("Bookmarks");
