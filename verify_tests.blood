@@ -2618,26 +2618,45 @@ test "Menu context enablement (Home 0-tab, untitled, file-backed, Read-Only, fol
     assert !bloodpad.gui.is_menu_tag_enabled(home_st, 531u32) // Line Operations submenu disabled
     assert !bloodpad.gui.is_menu_tag_enabled(home_st, 535u32) // Code Folding submenu disabled
 
-    // 2. Untitled tab: doc actions enabled, file-backed-only actions disabled
+    // 2. Untitled tab with NO selection & empty undo stack: selection/undo/bookmark/macro items disabled!
     let st = bloodpad.state.state_with_tab("menu_test.blood", "", bloodpad.buffer.TextBuffer.from_str("  zebra  \n  alpha  \nfn foo() {\n  return 1\n}\n"))
     assert bloodpad.gui.is_menu_tag_enabled(st, 13u32) // Save enabled
-    assert bloodpad.gui.is_menu_tag_enabled(st, 30u32) // Undo enabled
-    assert bloodpad.gui.is_menu_tag_enabled(st, 130u32) // UPPERCASE enabled
+    assert bloodpad.gui.is_menu_tag_enabled(st, 34u32) // Paste enabled
     assert bloodpad.gui.is_menu_tag_enabled(st, 152u32) // Fold All enabled
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 30u32) // Undo disabled (empty stack)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 31u32) // Redo disabled (empty stack)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 32u32) // Cut disabled (no selection)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 33u32) // Copy disabled (no selection)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 130u32) // UPPERCASE disabled (no selection)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 530u32) // Convert Case submenu disabled (no selection)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 55u32) // Next Bookmark disabled (0 bookmarks)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 65u32) // Clear All Pens disabled (no active pen)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 72u32) // Find Next disabled (empty query)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 160u32) // Clear Extra Carets disabled (1 caret)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 173u32) // Playback Macro disabled (none recorded)
     assert !bloodpad.gui.is_menu_tag_enabled(st, 16u32) // Reload disabled (untitled)
     assert !bloodpad.gui.is_menu_tag_enabled(st, 17u32) // Reveal disabled (untitled)
     assert !bloodpad.gui.is_menu_tag_enabled(st, 158u32) // Tail -f disabled (untitled)
     assert !bloodpad.gui.is_menu_tag_enabled(st, 169u32) // Trash disabled (untitled)
 
-    // 3. Read-Only tab: mutating Edit/Case/Line disabled; Copy/Selection/Find/Read-Only toggle stay enabled
+    // 2b. Selecting text enables Cut, Copy, and Convert Case immediately!
+    st.tabs[0].anchor = 2u64
+    st.tabs[0].cursor = 7u64
+    assert bloodpad.gui.is_menu_tag_enabled(st, 32u32) // Cut enabled
+    assert bloodpad.gui.is_menu_tag_enabled(st, 33u32) // Copy enabled
+    assert bloodpad.gui.is_menu_tag_enabled(st, 130u32) // UPPERCASE enabled
+    assert bloodpad.gui.is_menu_tag_enabled(st, 530u32) // Convert Case submenu enabled
+
+    // 3. Read-Only tab: mutating Edit/Case/Line disabled; Copy (with selection)/Selection/Find/Read-Only toggle stay enabled
     bloodpad.state.reduce(mut st, .ToggleReadOnly)
-    assert !bloodpad.gui.is_menu_tag_enabled(st, 30u32) // Undo disabled
-    assert !bloodpad.gui.is_menu_tag_enabled(st, 130u32) // UPPERCASE disabled
-    assert !bloodpad.gui.is_menu_tag_enabled(st, 530u32) // Convert Case submenu disabled
-    assert bloodpad.gui.is_menu_tag_enabled(st, 33u32) // Copy still enabled
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 32u32) // Cut disabled (RO)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 130u32) // UPPERCASE disabled (RO)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 530u32) // Convert Case submenu disabled (RO)
+    assert bloodpad.gui.is_menu_tag_enabled(st, 33u32) // Copy still enabled (has selection)
     assert bloodpad.gui.is_menu_tag_enabled(st, 50u32) // Select All still enabled
     assert bloodpad.gui.is_menu_tag_enabled(st, 166u32) // Toggle Read-Only still enabled
     bloodpad.state.reduce(mut st, .ToggleReadOnly)
+    st.tabs[0].anchor = st.tabs[0].cursor
 
     // 4. Code Folding disabled in Settings -> all fold tags (151..157, 535) disabled & folds unfolded
     bloodpad.state.reduce(mut st, .FoldAll)

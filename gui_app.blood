@@ -125,8 +125,25 @@ priv fn show_in_window_menu(s: bloodpad.model.EditorState) -> bool {
     !std.os.macos() || s.force_in_window_menu
 }
 
+/// Returns `true` when the active tab has a non-empty primary or multi-cursor selection.
+priv fn active_has_selection(s: bloodpad.model.EditorState) -> bool {
+    if s.tabs.is_empty() || s.active_tab >= s.tabs.len() { return false }
+    let tab = s.tabs[s.active_tab]
+    if tab.cursor != tab.anchor { return true }
+    for ci in 0u64..tab.extra_carets.len() {
+        if tab.extra_carets[ci].cursor != tab.extra_carets[ci].anchor {
+            return true
+        }
+    }
+    false
+}
+
 /// Single source of truth for whether a menu command tag is valid/enabled in the current context:
 /// - Disables all document-dependent actions when no document tab is open (Home page).
+/// - Disables selection-dependent actions (`Cut`, `Copy`, `Convert Case`) when no text is selected.
+/// - Disables `Undo`/`Redo` when respective stacks are empty, bookmark nav/batch ops when no bookmarks exist,
+///   `Clear Extra Carets` when single-caret, `Clear All Pens` when no pen is active, and macro playback/save
+///   when no macro has been recorded yet.
 /// - Disables file-backed actions (`Reload`, `Reveal`, `Trash`, `Tail -f`) on unsaved untitled tabs.
 /// - Disables mutating edit/case/line/macro-play actions on Read-Only tabs.
 /// - Disables code-folding commands when `settings.code_folding == false`.
@@ -134,6 +151,18 @@ pub fn is_menu_tag_enabled(s: bloodpad.model.EditorState, tag: u32) -> bool {
     let has_doc = !s.tabs.is_empty() && s.active_tab < s.tabs.len()
     let has_file = has_doc && !s.tabs[s.active_tab].path.is_empty()
     let can_edit = has_doc && !s.tabs[s.active_tab].read_only
+    let has_sel = active_has_selection(s)
+    let has_undo = can_edit && !s.tabs[s.active_tab].buf.undo_stack.is_empty()
+    let has_redo = can_edit && !s.tabs[s.active_tab].buf.redo_stack.is_empty()
+    let has_bms = has_doc && !s.tabs[s.active_tab].bookmarks.is_empty()
+    let has_extra = has_doc && !s.tabs[s.active_tab].extra_carets.is_empty()
+    let has_pen = for pi in 0u64..s.pens.len() {
+        if !s.pens[pi].is_empty() { break true }
+    } else {
+        false
+    }
+    let has_query = has_doc && !s.find_query.is_empty()
+    let has_macro = !s.macro_last_lua.is_empty() && !s.macro_recording
     let can_fold = has_doc && s.settings.code_folding
     let has_ws = !s.workspace.root_path.is_empty()
     match tag {
@@ -143,18 +172,35 @@ pub fn is_menu_tag_enabled(s: bloodpad.model.EditorState, tag: u32) -> bool {
         t if t >= 500u32 && t <= 519u32 => true
         // Context-conditional global actions
         12u32 => !s.closed_tabs.is_empty()
+        19u32 => s.tabs.len() > 1u64
         181u32 => has_ws
         // File-backed document required
         16u32 | 17u32 | 158u32 | 169u32 => has_file
-        // Mutating document edits (require open editable tab)
-        30u32 | 31u32 | 32u32 | 34u32 | 35u32 | 36u32 | 37u32 | 38u32 | 39u32 | 40u32 | 41u32 | 42u32 | 43u32 | 44u32 | 45u32 | 144u32 | 145u32 | 146u32 | 173u32 | 174u32 | 177u32 | 530u32 | 531u32 => can_edit
-        t if t >= 130u32 && t <= 142u32 => can_edit
+        // Undo / Redo require non-empty stacks
+        30u32 => has_undo
+        31u32 => has_redo
+        // Selection-dependent Edit commands (`Cut`, `Copy`, `Convert Case` items & submenu)
+        32u32 => can_edit && has_sel
+        33u32 => has_doc && has_sel
+        t if (t >= 130u32 && t <= 133u32) || t == 530u32 => can_edit && has_sel
+        // Extra carets / bookmarks / pens / active search query / recorded macro
+        160u32 => has_extra
+        55u32 | 56u32 | 57u32 | 143u32 => has_bms
+        144u32 | 145u32 | 146u32 => can_edit && has_bms
+        65u32 => has_doc && has_pen
+        72u32 | 73u32 | 149u32 => has_query
+        173u32 | 174u32 => can_edit && has_macro
+        175u32 => has_doc && has_macro
+        // Other mutating document edits (require open editable tab)
+        34u32 | 35u32 | 36u32 | 37u32 | 38u32 | 39u32 | 40u32 | 41u32 | 42u32 | 43u32 | 44u32 | 45u32 | 177u32 | 531u32 => can_edit
+        t if t >= 134u32 && t <= 142u32 => can_edit
         // Code folding (requires open doc AND settings.code_folding enabled)
         t if (t >= 151u32 && t <= 157u32) || t == 535u32 => can_fold
         // Open document required (read or doc-level action)
-        13u32 | 14u32 | 15u32 | 18u32 | 19u32 | 20u32 | 33u32 | 89u32 | 143u32 | 147u32 | 149u32 | 159u32 | 160u32 | 161u32 | 162u32 | 163u32 | 164u32 | 165u32 | 166u32 | 167u32 | 168u32 | 170u32 | 172u32 | 175u32 | 176u32 | 178u32 | 179u32 | 532u32 | 533u32 | 534u32 => has_doc
-        t if t >= 50u32 && t <= 65u32 => has_doc
-        t if t >= 70u32 && t <= 78u32 => has_doc
+        13u32 | 14u32 | 15u32 | 18u32 | 20u32 | 89u32 | 147u32 | 159u32 | 161u32 | 162u32 | 163u32 | 164u32 | 165u32 | 166u32 | 167u32 | 168u32 | 170u32 | 172u32 | 176u32 | 178u32 | 179u32 | 532u32 | 533u32 | 534u32 => has_doc
+        50u32 | 51u32 | 52u32 | 53u32 | 54u32 => has_doc
+        t if t >= 60u32 && t <= 64u32 => has_doc
+        70u32 | 71u32 | 74u32 | 75u32 | 76u32 | 77u32 | 78u32 => has_doc
         t if t >= 200u32 && t <= 455u32 => has_doc
         _ => false
     }
@@ -957,6 +1003,18 @@ priv fn draw_menu_overlay(
     let has_doc = !s.tabs.is_empty() && s.active_tab < s.tabs.len()
     let has_file = has_doc && !s.tabs[s.active_tab].path.is_empty()
     let can_edit = has_doc && !s.tabs[s.active_tab].read_only
+    let has_sel = active_has_selection(s)
+    let has_undo = can_edit && !s.tabs[s.active_tab].buf.undo_stack.is_empty()
+    let has_redo = can_edit && !s.tabs[s.active_tab].buf.redo_stack.is_empty()
+    let has_bms = has_doc && !s.tabs[s.active_tab].bookmarks.is_empty()
+    let has_extra = has_doc && !s.tabs[s.active_tab].extra_carets.is_empty()
+    let has_pen = for pi in 0u64..s.pens.len() {
+        if !s.pens[pi].is_empty() { break true }
+    } else {
+        false
+    }
+    let has_query = has_doc && !s.find_query.is_empty()
+    let has_macro = !s.macro_last_lua.is_empty() && !s.macro_recording
     let can_fold = has_doc && s.settings.code_folding
     v.col("menu_overlay", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .Start, style: layer_st }) { mut v =>
         v.on_click(.CloseMenu)
@@ -999,11 +1057,11 @@ priv fn draw_menu_overlay(
                     draw_menu_item(mut v, p, "mf_about", "About BloodPad", "", false, .OpenAbout)
                 }
                 .Edit => {
-                    draw_menu_item_when(mut v, p, "me_undo", "Undo", "${mk}Z", false, can_edit, .Undo)
-                    draw_menu_item_when(mut v, p, "me_redo", "Redo", "${smk}Z", false, can_edit, .Redo)
+                    draw_menu_item_when(mut v, p, "me_undo", "Undo", "${mk}Z", false, has_undo, .Undo)
+                    draw_menu_item_when(mut v, p, "me_redo", "Redo", "${smk}Z", false, has_redo, .Redo)
                     draw_menu_divider(mut v, p, "me_d1")
-                    draw_menu_item_when(mut v, p, "me_cut", "Cut", "${mk}X", false, can_edit, .RequestCut)
-                    draw_menu_item_when(mut v, p, "me_copy", "Copy", "${mk}C", false, has_doc, .RequestCopy)
+                    draw_menu_item_when(mut v, p, "me_cut", "Cut", "${mk}X", false, can_edit && has_sel, .RequestCut)
+                    draw_menu_item_when(mut v, p, "me_copy", "Copy", "${mk}C", false, has_doc && has_sel, .RequestCopy)
                     draw_menu_item_when(mut v, p, "me_paste", "Paste", "${mk}V", false, can_edit, .RequestPaste)
                     draw_menu_divider(mut v, p, "me_d2")
                     draw_menu_item_when(mut v, p, "me_dup", "Duplicate Line", "${mk}D", false, can_edit, .DuplicateLine)
@@ -1026,10 +1084,10 @@ priv fn draw_menu_overlay(
                     draw_menu_item_when(mut v, p, "me_join", "Join Lines", "", false, can_edit, .TransformLines { op: .JoinLines })
                     draw_menu_item_when(mut v, p, "me_rev", "Reverse Line Order", "", false, can_edit, .TransformLines { op: .ReverseLines })
                     draw_menu_divider(mut v, p, "me_dcase")
-                    draw_menu_item_when(mut v, p, "me_upper", "UPPERCASE", "", false, can_edit, .TransformCase { op: .Upper })
-                    draw_menu_item_when(mut v, p, "me_lower", "lowercase", "", false, can_edit, .TransformCase { op: .Lower })
-                    draw_menu_item_when(mut v, p, "me_title", "Title Case", "", false, can_edit, .TransformCase { op: .Title })
-                    draw_menu_item_when(mut v, p, "me_inv", "Invert Case", "", false, can_edit, .TransformCase { op: .Invert })
+                    draw_menu_item_when(mut v, p, "me_upper", "UPPERCASE", "", false, can_edit && has_sel, .TransformCase { op: .Upper })
+                    draw_menu_item_when(mut v, p, "me_lower", "lowercase", "", false, can_edit && has_sel, .TransformCase { op: .Lower })
+                    draw_menu_item_when(mut v, p, "me_title", "Title Case", "", false, can_edit && has_sel, .TransformCase { op: .Title })
+                    draw_menu_item_when(mut v, p, "me_inv", "Invert Case", "", false, can_edit && has_sel, .TransformCase { op: .Invert })
                     draw_menu_divider(mut v, p, "me_d4")
                     let cur_eol: bloodpad.buffer.EolMode = if has_doc { s.tabs[s.active_tab].buf.eol } else { .Lf }
                     draw_menu_item_when(mut v, p, "me_lf", "Convert EOL to LF (Unix)", "", has_doc && (cur_eol is .Lf), can_edit, .SetEol { eol: .Lf })
@@ -1039,9 +1097,9 @@ priv fn draw_menu_overlay(
                     draw_menu_item_when(mut v, p, "me_enc", "Encoding…", "", false, has_doc, .OpenEncodingPicker)
                     draw_menu_divider(mut v, p, "me_dmacro")
                     draw_menu_item_when(mut v, p, "me_mrec", if s.macro_recording { "Stop Recording Macro (Lua)" } else { "Start Recording Macro (Lua)" }, "${smk}R", s.macro_recording, has_doc, .ToggleMacroRecording)
-                    draw_menu_item_when(mut v, p, "me_mplay", "Playback Last Macro", "${smk}P", false, can_edit, .PlayLastMacro)
-                    draw_menu_item_when(mut v, p, "me_mmul", "Run Macro Multiple Times…", "", false, can_edit, .OpenRunMacroModal)
-                    draw_menu_item_when(mut v, p, "me_msave", "Save Last Macro as Lua…", "", false, has_doc, .OpenSaveMacroModal)
+                    draw_menu_item_when(mut v, p, "me_mplay", "Playback Last Macro", "${smk}P", false, can_edit && has_macro, .PlayLastMacro)
+                    draw_menu_item_when(mut v, p, "me_mmul", "Run Macro Multiple Times…", "", false, can_edit && has_macro, .OpenRunMacroModal)
+                    draw_menu_item_when(mut v, p, "me_msave", "Save Last Macro as Lua…", "", false, has_doc && has_macro, .OpenSaveMacroModal)
                     draw_menu_item_when(mut v, p, "me_mopen", "Open Last Macro in Tab", "", false, has_doc, .OpenLastMacroInTab)
                     draw_menu_item_when(mut v, p, "me_mrun", "Run Current Buffer as Lua", "", false, can_edit, .RunCurrentBufferAsLua)
                 }
@@ -1050,7 +1108,7 @@ priv fn draw_menu_overlay(
                     draw_menu_item_when(mut v, p, "ms_line", "Select Current Line", "${mk}L", false, has_doc, .SelectLine)
                     draw_menu_item_when(mut v, p, "ms_word", "Expand Selection to Word", "", false, has_doc, .ExpandSelectionToWord)
                     draw_menu_item_when(mut v, p, "ms_next_occ", "Select Next Occurrence", "${mk}D", false, has_doc, .SelectNextOccurrence)
-                    draw_menu_item_when(mut v, p, "ms_clr_mc", "Clear Extra Carets", "Esc", false, has_doc, .ClearExtraCarets)
+                    draw_menu_item_when(mut v, p, "ms_clr_mc", "Clear Extra Carets", "Esc", false, has_extra, .ClearExtraCarets)
                     draw_menu_divider(mut v, p, "ms_d1")
                     draw_menu_item_when(mut v, p, "ms_lhome", "Select to Line Start", "${smk}←", false, has_doc, .MoveLineHome { extend: true })
                     draw_menu_item_when(mut v, p, "ms_lend", "Select to Line End", "${smk}→", false, has_doc, .MoveLineEnd { extend: true })
@@ -1060,13 +1118,13 @@ priv fn draw_menu_overlay(
                     draw_menu_item_when(mut v, p, "ms_br", "Jump to Matching Bracket", "${mk}M", false, has_doc, .JumpToMatchingBracket)
                     draw_menu_divider(mut v, p, "ms_d3")
                     draw_menu_item_when(mut v, p, "ms_bm", "Toggle Bookmark", "${mk}F2", false, has_doc, .ToggleBookmarkAtCursor)
-                    draw_menu_item_when(mut v, p, "ms_bmn", "Next Bookmark", "F2", false, has_doc, .NextBookmark)
-                    draw_menu_item_when(mut v, p, "ms_bmp", "Previous Bookmark", "Shift+F2", false, has_doc, .PrevBookmark)
-                    draw_menu_item_when(mut v, p, "ms_bmc", "Clear All Bookmarks", "", false, has_doc, .ClearBookmarks)
-                    draw_menu_item_when(mut v, p, "ms_bmcp", "Copy Bookmarked Lines", "", false, has_doc, .CopyBookmarkedLines)
-                    draw_menu_item_when(mut v, p, "ms_bmct", "Cut Bookmarked Lines", "", false, can_edit, .CutBookmarkedLines)
-                    draw_menu_item_when(mut v, p, "ms_bmrm", "Remove Bookmarked Lines", "", false, can_edit, .RemoveBookmarkedLines)
-                    draw_menu_item_when(mut v, p, "ms_bmru", "Remove Unmarked Lines", "", false, can_edit, .RemoveUnmarkedLines)
+                    draw_menu_item_when(mut v, p, "ms_bmn", "Next Bookmark", "F2", false, has_bms, .NextBookmark)
+                    draw_menu_item_when(mut v, p, "ms_bmp", "Previous Bookmark", "Shift+F2", false, has_bms, .PrevBookmark)
+                    draw_menu_item_when(mut v, p, "ms_bmc", "Clear All Bookmarks", "", false, has_bms, .ClearBookmarks)
+                    draw_menu_item_when(mut v, p, "ms_bmcp", "Copy Bookmarked Lines", "", false, has_bms, .CopyBookmarkedLines)
+                    draw_menu_item_when(mut v, p, "ms_bmct", "Cut Bookmarked Lines", "", false, can_edit && has_bms, .CutBookmarkedLines)
+                    draw_menu_item_when(mut v, p, "ms_bmrm", "Remove Bookmarked Lines", "", false, can_edit && has_bms, .RemoveBookmarkedLines)
+                    draw_menu_item_when(mut v, p, "ms_bmru", "Remove Unmarked Lines", "", false, can_edit && has_bms, .RemoveUnmarkedLines)
                     draw_menu_item_when(mut v, p, "ms_bminv", "Invert Bookmarks", "", false, has_doc, .InvertBookmarks)
                     draw_menu_divider(mut v, p, "ms_d4")
                     draw_menu_item_when(mut v, p, "ms_p1", "Mark Token — Pen 1 (Amber)", "${mk}1", s.pens.len() > 0u64 && !s.pens[0].is_empty(), has_doc, .MarkPenAtCursor { pen: 0u64 })
@@ -1074,7 +1132,7 @@ priv fn draw_menu_overlay(
                     draw_menu_item_when(mut v, p, "ms_p3", "Mark Token — Pen 3 (Sky)", "${mk}3", s.pens.len() > 2u64 && !s.pens[2].is_empty(), has_doc, .MarkPenAtCursor { pen: 2u64 })
                     draw_menu_item_when(mut v, p, "ms_p4", "Mark Token — Pen 4 (Mint)", "${mk}4", s.pens.len() > 3u64 && !s.pens[3].is_empty(), has_doc, .MarkPenAtCursor { pen: 3u64 })
                     draw_menu_item_when(mut v, p, "ms_p5", "Mark Token — Pen 5 (Violet)", "${mk}5", s.pens.len() > 4u64 && !s.pens[4].is_empty(), has_doc, .MarkPenAtCursor { pen: 4u64 })
-                    draw_menu_item_when(mut v, p, "ms_pc", "Clear All Highlighter Pens", "", false, has_doc, .ClearAllPens)
+                    draw_menu_item_when(mut v, p, "ms_pc", "Clear All Highlighter Pens", "", false, has_doc && has_pen, .ClearAllPens)
                 }
                 .Search => {
                     draw_menu_item_when(mut v, p, "mr_find", "Find…", "${mk}F", s.find_open && !s.replace_open && (s.find_scope is .ActiveTab), has_doc, .OpenFind { with_replace: false })
@@ -1082,9 +1140,9 @@ priv fn draw_menu_overlay(
                     draw_menu_item_when(mut v, p, "mr_tabs", "Find in All Open Tabs…", "${smk}F", s.find_open && (s.find_scope is .OpenTabs), has_doc, .OpenFindInTabs)
                     draw_menu_item(mut v, p, "mr_files", "Find in Files…", "", s.find_open && (s.find_scope is .InFiles), .OpenFindInFiles)
                     draw_menu_item_when(mut v, p, "mr_inc", "Incremental Search", if std.os.macos() { "⌃⌥I" } else { "Ctrl+Alt+I" }, s.inc_search_open, has_doc, .OpenIncrementalSearch)
-                    draw_menu_item_when(mut v, p, "mr_next", "Find Next", "", false, has_doc, .FindNext)
-                    draw_menu_item_when(mut v, p, "mr_prev", "Find Previous", "", false, has_doc, .FindPrev)
-                    draw_menu_item_when(mut v, p, "mr_mark", "Bookmark All Matching Lines", "", false, has_doc, .BookmarkAllMatches)
+                    draw_menu_item_when(mut v, p, "mr_next", "Find Next", "", false, has_query, .FindNext)
+                    draw_menu_item_when(mut v, p, "mr_prev", "Find Previous", "", false, has_query, .FindPrev)
+                    draw_menu_item_when(mut v, p, "mr_mark", "Bookmark All Matching Lines", "", false, has_query, .BookmarkAllMatches)
                     draw_menu_item(mut v, p, "mr_draw", "Search Results Drawer", "", s.search_drawer_open, .ToggleSearchDrawer)
                     draw_menu_divider(mut v, p, "mr_d1")
                     draw_menu_item_when(mut v, p, "mr_goto", "Go to Line…", "${mk}G", false, has_doc, .OpenGoToLine)
@@ -5062,17 +5120,20 @@ priv fn draw_context_menu_overlay(
                     draw_menu_item(mut v, p, "ct_rel", "Reload from Disk", "", false, .RequestReloadTab { idx: tab_idx })
                 }
                 .Editor { .. } => {
-                    draw_menu_item(mut v, p, "ce_cut", "Cut", "${mk}X", false, .RequestCut)
-                    draw_menu_item(mut v, p, "ce_copy", "Copy", "${mk}C", false, .RequestCopy)
-                    draw_menu_item(mut v, p, "ce_paste", "Paste", "${mk}V", false, .RequestPaste)
+                    let c_has_doc = !s.tabs.is_empty() && s.active_tab < s.tabs.len()
+                    let c_can_edit = c_has_doc && !s.tabs[s.active_tab].read_only
+                    let c_has_sel = active_has_selection(s)
+                    draw_menu_item_when(mut v, p, "ce_cut", "Cut", "${mk}X", false, c_can_edit && c_has_sel, .RequestCut)
+                    draw_menu_item_when(mut v, p, "ce_copy", "Copy", "${mk}C", false, c_has_doc && c_has_sel, .RequestCopy)
+                    draw_menu_item_when(mut v, p, "ce_paste", "Paste", "${mk}V", false, c_can_edit, .RequestPaste)
                     draw_menu_divider(mut v, p, "ce_d1")
-                    draw_menu_item(mut v, p, "ce_sall", "Select All", "${mk}A", false, .SelectAll)
-                    draw_menu_item(mut v, p, "ce_sline", "Select Line", "${mk}L", false, .SelectLine)
-                    draw_menu_item(mut v, p, "ce_sword", "Expand Selection to Word", "", false, .ExpandSelectionToWord)
+                    draw_menu_item_when(mut v, p, "ce_sall", "Select All", "${mk}A", false, c_has_doc, .SelectAll)
+                    draw_menu_item_when(mut v, p, "ce_sline", "Select Line", "${mk}L", false, c_has_doc, .SelectLine)
+                    draw_menu_item_when(mut v, p, "ce_sword", "Expand Selection to Word", "", false, c_has_doc, .ExpandSelectionToWord)
                     draw_menu_divider(mut v, p, "ce_d2")
-                    draw_menu_item(mut v, p, "ce_cmt", "Toggle Line Comment", "${mk}/", false, .ToggleLineComment)
-                    draw_menu_item(mut v, p, "ce_dup", "Duplicate Line", "${mk}D", false, .DuplicateLine)
-                    draw_menu_item(mut v, p, "ce_del", "Delete Line", "${smk}K", false, .DeleteLine)
+                    draw_menu_item_when(mut v, p, "ce_cmt", "Toggle Line Comment", "${mk}/", false, c_can_edit, .ToggleLineComment)
+                    draw_menu_item_when(mut v, p, "ce_dup", "Duplicate Line", "${mk}D", false, c_can_edit, .DuplicateLine)
+                    draw_menu_item_when(mut v, p, "ce_del", "Delete Line", "${smk}K", false, c_can_edit, .DeleteLine)
                     draw_menu_divider(mut v, p, "ce_d3")
                     draw_menu_item(mut v, p, "ce_find", "Find…", "${mk}F", false, .OpenFind { with_replace: false })
                     draw_menu_item(mut v, p, "ce_goto", "Go to Line…", "${mk}G", false, .OpenGoToLine)
