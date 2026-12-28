@@ -166,7 +166,11 @@ Measured on **Apple M2 Pro** (`macos:apple-m2-pro:12c:32gb`, 12 cores, 32 GiB RA
 - [x] **Document Summary & Tab Power Actions** (`Summary…` modal, per-tab Read-Only lock, Rename File…, Move to Trash)
 
 ### Tier 3 — Nice-to-Have Extras (Next Up)
-- [ ] **Macro Recording & Playback** (record/replay editing sequences, run N times / until EOF, save named macros)
-- [ ] **Function List / Symbol Outline Sidebar** (grammar-scope / Tree-sitter outline with filter & click-to-jump)
-- [ ] **Folder as Workspace Sidebar** (collapsible project file tree with lazy directory expansion & filter)
+- [ ] **Scriptable Macros & Plugin Foundation (`pkg/lua`)** (record/replay editing macros as readable, editable Lua 5.1 scripts inside Blood's zero-FFI, `caps: []` sandboxed `pkg/lua` VM with `lua.Limits` step/memory caps, run N times / until EOF, save & run `.lua` macros/scripts from `~/.config/bloodpad/macros/` & Command Palette over a reusable `editor.*` host API)
+- [ ] **Function List / Symbol Outline Sidebar** (grammar-scope outline with live filter, file/A–Z sort, active symbol highlight & click-to-jump)
+- [ ] **Folder as Workspace Sidebar** (collapsible project file tree with lazy directory expansion, quick filter & click-to-open)
 - [ ] **Incremental Search Bar** (`⌃⌥I` / `Ctrl+Alt+I` jump-as-you-type bottom strip)
+
+### Future Exploration (Post-Tier 3)
+- **Psychoscript Runtime (`anomalyco/psychoscript`):** Revisit confined, resumable JavaScript scripting/plugins (e.g. for JS-authored extensions or resumable async/agentic workflows) on top of BloodPad's `editor.*` host API once a pure-Blood `pkg/psychoscript` port is available or if an optional Rust FFI plugin host is ever desired.
+- **Tree-sitter AST Engine (`pkg/tree_sitter`):** Revisit hybrid AST highlighting, structural folding, and AST symbol outlines once upstream `pkg/tree_sitter` opens `ExtScanner` as a user-implementable trait (beyond JS) and ships `.bstb` v2 grammar packs.
