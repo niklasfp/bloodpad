@@ -1258,6 +1258,26 @@ priv fn remember_closed_tab(mut s: bloodpad.model.EditorState, tab: bloodpad.mod
     })
 }
 
+/// Picks the smallest unused `"untitled-N.txt"` title starting at `1`.
+priv fn next_untitled_title(tabs: [bloodpad.model.TabDoc]) -> str {
+    let n: u64 = 1u64
+    loop {
+        let cand = "untitled-$n.txt"
+        let used = for i in 0u64..tabs.len() {
+            if tabs[i].title == cand { break true }
+        } else {
+            false
+        }
+        if !used { return cand }
+        n += 1u64
+    }
+}
+
+/// Returns `true` when `tab` is an already-empty, unmodified untitled scratchpad tab.
+priv fn is_empty_clean_untitled(tab: bloodpad.model.TabDoc) -> bool {
+    tab.path.is_empty() && !tab.buf.dirty && tab.buf.total_bytes == 0u64
+}
+
 /// Pure deterministic BloodPad state reducer.
 pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
     // Auto-close any open dropdown menu or context menu on non-menu commands.
@@ -1318,10 +1338,11 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
         .NewTab => {
             let id = s.next_tab_id
             s.next_tab_id += 1u64
+            let title = next_untitled_title(s.tabs.view_of())
             let plain_g = if s.grammars.len() > 0u64 { s.grammars.len() - 1u64 } else { 0u64 }
             let buf = bloodpad.buffer.TextBuffer.empty()
             buf.eol = s.settings.default_eol
-            let tab = make_tab(id, "untitled-$id.txt", "", move buf, plain_g)
+            let tab = make_tab(id, title, "", move buf, plain_g)
             s.tabs.push(move tab)
             s.active_tab = s.tabs.len() - 1u64
             s.status_toast = "New tab created"
@@ -1340,13 +1361,16 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
         .CloseTab { idx } => {
             if idx >= s.tabs.len() { return }
             if s.tabs.len() == 1u64 {
+                if is_empty_clean_untitled(s.tabs[0]) {
+                    return
+                }
                 remember_closed_tab(mut s, s.tabs[0])
                 let id = s.next_tab_id
                 s.next_tab_id += 1u64
                 let plain_g = if s.grammars.len() > 0u64 { s.grammars.len() - 1u64 } else { 0u64 }
                 let buf = bloodpad.buffer.TextBuffer.empty()
                 buf.eol = s.settings.default_eol
-                s.tabs[0] = make_tab(id, "untitled-$id.txt", "", move buf, plain_g)
+                s.tabs[0] = make_tab(id, "untitled-1.txt", "", move buf, plain_g)
                 s.active_tab = 0u64
                 s.status_toast = "Closed tab"
                 refresh_active_highlights(mut s)
@@ -1442,17 +1466,22 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             refresh_active_highlights(mut s)
         }
         .CloseAllTabs => {
+            if s.tabs.len() == 1u64 && is_empty_clean_untitled(s.tabs[0]) {
+                return
+            }
             let old_tabs = std.mem.replace(mut s.tabs, [])
             while old_tabs.len() > 0u64 {
                 let t = old_tabs.pop() catch { NotFound => break }
-                remember_closed_tab(mut s, t)
+                if !is_empty_clean_untitled(t) {
+                    remember_closed_tab(mut s, t)
+                }
             }
             let id = s.next_tab_id
             s.next_tab_id += 1u64
             let plain_g = if s.grammars.len() > 0u64 { s.grammars.len() - 1u64 } else { 0u64 }
             let buf = bloodpad.buffer.TextBuffer.empty()
             buf.eol = s.settings.default_eol
-            s.tabs = [make_tab(id, "untitled-$id.txt", "", move buf, plain_g)]
+            s.tabs = [make_tab(id, "untitled-1.txt", "", move buf, plain_g)]
             s.active_tab = 0u64
             s.status_toast = "Closed all tabs"
             refresh_active_highlights(mut s)

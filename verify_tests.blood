@@ -2555,5 +2555,16 @@ test "Tier 3.3 & 3.4: Folder as Workspace lazy tree, ignore rules, session resto
         bloodpad.state.reduce(mut inc_st, .CloseIncrementalSearch { restore_origin: true })
         assert !inc_st.inc_search_open
         assert inc_st.tabs[0].cursor == 0u64
+
+        // Closing last tab replaces non-empty tab with untitled-1.txt, and repeated closes are a no-op
+        bloodpad.state.reduce(mut inc_st, .CloseTab { idx: 0u64 })
+        assert inc_st.tabs.len() == 1u64
+        assert inc_st.tabs[0].title == "untitled-1.txt"
+        let keep_id = inc_st.tabs[0].id
+        bloodpad.state.reduce(mut inc_st, .CloseTab { idx: 0u64 })
+        bloodpad.state.reduce(mut inc_st, .CloseTab { idx: 0u64 })
+        assert inc_st.tabs.len() == 1u64
+        assert inc_st.tabs[0].title == "untitled-1.txt"
+        assert inc_st.tabs[0].id == keep_id
     }
 }
