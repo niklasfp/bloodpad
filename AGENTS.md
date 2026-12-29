@@ -16,7 +16,7 @@
    - **Autofocus:** Never put `fade_enter: true` on `modal_backdrop`. Trigger focus via the post-step `pending_focus: Option<ui.Id>` → `scene.input_with(mut state, .Focus { id }, draw, on_msg)` handoff in `run_desktop`.
    - **Field Key Precedence:** Bind `v.on_key` directly after `v.field(...)` for `Enter`, `Escape`, `Up`, `Down`.
    - **Resize & Repaint:** Always call `scene.invalidate()` on viewport/row/col/resize changes.
-   - **Visual Audit:** Verify UI changes visually via `blood run --release -- --snap <temp-dir>/<name>.png --scene <name>` and inspect rendered Retina 2× PNGs. Keep scratch PNGs in a temp directory outside the repo; attach PR visual reviews via GitHub PR Artifacts (`gh pr-artifact publish`).
+   - **Visual Audit:** Verify UI changes visually via `blood run --release -- --snap <temp-dir>/<name>.png --scene <name>` and inspect rendered HiDPI (2×) PNGs. Keep scratch PNGs in a temp directory outside the repo; attach PR visual reviews via GitHub PR Artifacts (`gh pr-artifact publish`).
 
 ## Blood Skills & Reference Docs
 
@@ -51,7 +51,7 @@ Single Blood package (`package.blood` at repo root with `src: "src"`, `toolchain
 ## Pull Requests & Git Conventions
 
 - **Always label every PR** with appropriate GitHub labels (e.g., `bug`, `enhancement`, `refactor`, `ui`, `documentation`, `accessibility`, `performance`).
-- **UI PR Screenshots via PR Artifacts Only:** Whenever a PR changes UI (`src/ui/`, themes, GPU FX, DevTools, chrome, modals, menus, or `src/native/macos_menu.c`), capture Retina 2× screenshots to a temp directory outside the repo via `blood run --release -- --snap <temp-dir>/<name>.png --scene <name>`, visually inspect them, and attach them to the PR using **GitHub PR Artifacts** (`gh pr-artifact publish <PR_NUMBER> <temp-dir>/pr-visual-review.md --name "Visual Review" --attach <temp-dir>/<shot>.png`). **Never commit** PR review screenshots to the repository (see [`.agents/skills/bloodpad-pr/SKILL.md`](.agents/skills/bloodpad-pr/SKILL.md)).
+- **UI PR Screenshots via PR Artifacts Only:** Whenever a PR changes UI (`src/ui/`, `src/native/`, themes, GPU FX, DevTools, chrome, modals, or menus), capture offscreen GPU screenshots to a temp directory outside the repo via `blood run --release -- --snap <temp-dir>/<name>.png --scene <name>`, visually inspect them, and attach them to the PR using **GitHub PR Artifacts** (`gh pr-artifact publish <PR_NUMBER> <temp-dir>/pr-visual-review.md --name "Visual Review" --attach <temp-dir>/<shot>.png`). **Never commit** PR review screenshots to the repository (see [`.agents/skills/bloodpad-pr/SKILL.md`](.agents/skills/bloodpad-pr/SKILL.md)).
 - Never commit `.blood/`, `.blood-db/`, compiled binaries, or `.env` files.
 - Commit `package.lock` whenever dependencies change.
 - Pre-alpha notice: Blood is `0.x` pre-alpha with no backward-compatibility guarantees before 1.0, and its cryptography/TLS packages are unaudited.
