@@ -51,11 +51,15 @@ blood run -- --theme boreal-aurora
 # Build optimized release binary (~4.7 MiB)
 blood build --release -o /tmp/bloodpad-release
 
+# Check Blood toolchain updates & pkg.sig API drift (read-only, 100% pure Blood)
+blood run -- --sync-blood
+blood run -- --sync-pr --sync-dry-run
+
 # Verify everything: type-check, lint (0 findings), tests & pkg/verify proofs
 blood check && blood lint && blood test
 ```
 
-See [docs/getting-started.md](docs/getting-started.md) for the complete CLI flag reference (`--install-lang`, `--install-grammar`, `--perf-report`, `--snap`, `--audit`, `--version`).
+See [docs/getting-started.md](docs/getting-started.md) for the complete CLI flag reference (`--install-lang`, `--install-grammar`, `--perf-report`, `--snap`, `--audit`, `--sync-blood`, `--sync-pr`, `--version`).
 
 ## Visual Showcase (Retina 2× Metal GPU)
 
@@ -174,7 +178,7 @@ blood run --release -- --perf-report perf-report.html --perf-label "Milestone Na
 
 ## Formal Verification & Test Coverage
 
-All tests pass with **`0` lint findings** across colocated domain test suites (`src/editor/*_tests.blood`, `src/syntax/syntax_tests.blood`, `src/app/state_tests.blood`, `src/ui/*_tests.blood`, `src/perf/report_tests.blood`):
+All tests pass with **`0` lint findings** across colocated domain test suites (`src/editor/*_tests.blood`, `src/syntax/syntax_tests.blood`, `src/app/state_tests.blood`, `src/ui/*_tests.blood`, `src/perf/report_tests.blood`, `src/sync/sync_tests.blood`):
 
 - Piece Table exact equivalence + `pkg/verify` formal conformance proof over all reachable edits, plus 2 MiB paged large-file roundtrip & streaming atomic save.
 - All 18 built-in syntax grammars (`0` skipped rules) + pluggable `.tmLanguage.json` and XML Plist `.tmLanguage` loader tests.
