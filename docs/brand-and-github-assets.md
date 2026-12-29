@@ -32,13 +32,15 @@ Preview all brand assets, color tokens, and copyable `<picture>` embeds in [`web
 The site under [`website/`](../website/) is **100% pure HTML5 + CSS** (zero JavaScript, zero build step) with automatic OS dark/light mode, a pure-CSS theme toggle, pure-CSS interactive showcase tabs, full web docs (`website/docs.html`), and the brand kit (`website/brand.html`).
 
 - **Local preview:** Open `website/index.html` directly in any browser.
-- **GitHub Pages:** Serve from the repository root (so relative `../assets/...` links resolve cleanly) or publish `website/` alongside `assets/` in a GitHub Pages workflow.
+- **GitHub Pages:** Automated via [`.github/workflows/pages.yml`](../.github/workflows/pages.yml). Pushes to `main` touching `website/**`, `assets/**`, `perf-report.html`, `LICENSE`, or the workflow itself stage `_site/` with root-relative asset paths, absolute Open Graph URLs, and `.nojekyll`, then publish via GitHub Actions. Enable **Settings → Pages → Build and deployment → Source: GitHub Actions** once on the repository.
 
 ## Pre-Public Checklist
 
 - [x] Add MIT [`LICENSE`](../LICENSE)
 - [x] Finalize official Dark/Light/Adaptive logo & icon kit (`assets/brand/`)
 - [x] Generate Dark/Light hero banners and `1280×640` `assets/social-preview.png`
+- [x] Add GitHub Pages deployment workflow ([`.github/workflows/pages.yml`](../.github/workflows/pages.yml))
+- [x] Enable **Settings → Pages → Source: GitHub Actions** (`https://niklasfp.github.io/bloodpad/`)
 - [ ] Upload `assets/social-preview.png` under **Settings → General → Social preview** (can be done while private)
-- [ ] Set repository description, website URL, and topics (e.g., `code-editor`, `blood-lang`, `gpu`, `desktop`, `text-editor`, `lua`, `native`)
+- [ ] Set repository description, website URL (`https://niklasfp.github.io/bloodpad/`), and topics (e.g., `code-editor`, `blood-lang`, `gpu`, `desktop`, `text-editor`, `lua`, `native`)
 - [ ] Enable **Security Advisories** under **Settings → Code security** to match [`SECURITY.md`](../SECURITY.md)
