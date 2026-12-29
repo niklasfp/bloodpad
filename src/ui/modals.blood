@@ -1391,8 +1391,7 @@ priv fn draw_modal(
                     }
                     v.rect("ab_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
                     v.col("ab_meta", ui.Box { w: .Fill, h: .Hug, gap: 5.0, style: info_box_st }) { mut v =>
-                        v.text("ab_ver", "Version   : ${bloodpad.model.APP_VERSION}", mono_st)
-                        v.text("ab_sha", "Commit    : ${bloodpad.model.BUILD_GIT_SHA}", mono_st)
+                        v.text("ab_ver", "Version   : ${bloodpad.model.APP_VERSION}+${bloodpad.model.BUILD_GIT_SHA}", mono_st)
                         v.text("ab_tc", "Toolchain : ${bloodpad.model.BUILD_TOOLCHAIN}", mono_st)
                         v.text("ab_os", "Platform  : $os_str", mono_st)
                         v.text("ab_gr", "Languages : ${s.grammars.len()} active (${s.catalog.len()} in catalog)", mono_st)
