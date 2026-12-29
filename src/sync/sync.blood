@@ -1,0 +1,2022 @@
+/// Pure-Blood toolchain & API sync workflow for BloodPad.
+///
+/// Supports read-only drift inspection (`--sync-blood` / `--sync-check`), Markdown PR body
+/// generation (`--sync-markdown`), branch-safe local sync (`--sync-apply`), full verification +
+/// headless GPU audit (`--sync-verify`), and end-to-end PR creation (`--sync-pr`, never committing
+/// directly to `main`).
+namespace bloodpad.sync
+
+// =============================================================================
+// Public Configuration & Report Models
+// =============================================================================
+
+/// Operating mode for the Blood sync workflow.
+@derive(Copy, Eq, Show)
+pub enum SyncMode {
+    Check
+    Apply
+    Verify
+    PullRequest
+}
+
+/// CLI options for `--sync-*`.
+pub struct SyncOptions {
+    pub mode: SyncMode = SyncMode.Check
+    pub markdown: bool = false
+    pub pr_body_out: str = ""
+    pub target_version: str = ""
+    pub notify: bool = false
+    pub dry_run: bool = false
+    pub allow_main: bool = false
+    pub repo_dir: str = "."
+}
+
+/// Result of `blood update --check`.
+@derive(Copy, Eq, Show)
+pub enum ReleaseStatus {
+    UpToDate
+    UpdateAvailable
+    OfflineOrSkipped
+}
+
+/// Parsed entry from `package.lock`.
+@derive(Eq, Show)
+pub struct LockedDepInfo {
+    pub name: str
+    pub version: str
+    pub git_ref: str
+    pub commit: str
+    pub hash: str
+    pub path: str
+    pub test_only: bool
+}
+
+/// Public API symbol count & delta for one BloodPad dependency namespace in `pkg.sig`.
+@derive(Eq, Show)
+pub struct PackageApiDelta {
+    pub pkg_name: str
+    pub pinned_count: u64
+    pub target_count: u64
+    pub added_symbols: Vec<str>
+    pub removed_symbols: Vec<str>
+}
+
+/// Desktop GPU renderer enum surface (`ui.Glass`, `ui.SurfaceMode`, etc.).
+@derive(Eq, Show)
+pub struct EnumSurface {
+    pub api_name: str
+    pub variants: Vec<str>
+    pub unused_in_bloodpad: Vec<str>
+}
+
+/// Summary of `bloodpad --sync-verify` execution.
+@derive(Eq, Show)
+pub struct VerifySummary {
+    pub ok: bool
+    pub check_ok: bool
+    pub lint_ok: bool
+    pub test_ok: bool
+    pub build_ok: bool
+    pub audit_ok: bool
+    pub audit_dir: str
+    pub audit_pngs: Vec<str>
+    pub failed_step: str
+    pub failure_detail: str
+}
+
+/// Full structured Drift & Update Report produced by read-only inspection.
+pub struct SyncReport {
+    pub repo_dir: str
+    pub current_branch: str
+    pub working_tree_clean: bool
+    pub pinned_toolchain: str
+    pub model_toolchain: str
+    pub active_blood_line: str
+    pub active_blood_version: str
+    pub default_blood_line: str
+    pub default_blood_version: str
+    pub target_version: str
+    pub installed_toolchains: Vec<str>
+    pub lock_tags: Vec<str>
+    pub locked_deps: Vec<LockedDepInfo>
+    pub direct_deps: Vec<str>
+    pub release_status: ReleaseStatus
+    pub release_message: str
+    pub pinned_sig_path: str
+    pub target_sig_path: str
+    pub ui_kit_dir: str
+    pub ui_kit_modules: Vec<str>
+    pub ui_kit_used: Vec<str>
+    pub ui_style_fields: Vec<str>
+    pub ui_style_unused: Vec<str>
+    pub enum_surfaces: Vec<EnumSurface>
+    pub api_deltas: Vec<PackageApiDelta>
+    pub guide_packages_total: u64
+    pub guide_packages_used: Vec<str>
+    pub guide_packages_excluded_non_gpu: Vec<str>
+    pub guide_packages_available: Vec<str>
+    pub migration_upgrade_md: str
+    pub migration_api_diff: str
+    pub migration_rewrite_script: str
+}
+
+/// Captured subprocess result (never panics on non-zero exit).
+priv struct CmdResult {
+    ok: bool
+    exit_code: u8
+    stdout: str
+    stderr: str
+    spawn_error: str
+}
+
+// =============================================================================
+// Pure Parsing, Diffing & Rewriting Helpers (Unit-Tested)
+// =============================================================================
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_pkg_name_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-'
+}
+
+/// Extracts the first `X.Y.Z` semver token from a version string (e.g. `blood 0.0.26 (#26b18274)`).
+pub fn extract_semver_token(text: str) -> str {
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        if is_digit(text.byte(i)) {
+            let start = i
+            let dots: u64 = 0u64
+            let j = i
+            let valid = true
+            let seg_digits: u64 = 0u64
+            while j < n {
+                let c = text.byte(j)
+                if is_digit(c) {
+                    seg_digits += 1u64
+                    j += 1u64
+                } else if c == '.' {
+                    if seg_digits == 0u64 {
+                        valid = false
+                        break
+                    }
+                    dots += 1u64
+                    seg_digits = 0u64
+                    j += 1u64
+                } else {
+                    break
+                }
+            }
+            if valid && dots == 2u64 && seg_digits > 0u64 {
+                let v: view str = text[start..j]
+                return v.to_owned()
+            }
+            i = if j > start { j } else { start + 1u64 }
+        } else {
+            i += 1u64
+        }
+    }
+    ""
+}
+
+/// Compares two `X.Y.Z` semver strings numerically (`-1`, `0`, `1`).
+pub fn compare_semver(a: str, b: str) -> i64 {
+    let pa = a.split(".")
+    let pb = b.split(".")
+    let max_n = if pa.len() > pb.len() { pa.len() } else { pb.len() }
+    for idx in 0u64..max_n {
+        let va: u64 = if idx < pa.len() {
+            try { std.num.parse_u64(pa[idx])? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+        } else {
+            0u64
+        }
+        let vb: u64 = if idx < pb.len() {
+            try { std.num.parse_u64(pb[idx])? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+        } else {
+            0u64
+        }
+        if va < vb { return -1 }
+        if va > vb { return 1 }
+    }
+    0
+}
+
+/// Extracts the first double-quoted string value after `key` on a single line.
+priv fn extract_quoted_after_key(line: str, key: str) -> Option<str> {
+    let pos_opt: Option<u64> = try { .Some(line.find(key)?) } catch { NotFound { .. } => .None }
+    let .Some(pos) = pos_opt else { return .None }
+    let q1_opt: Option<u64> = try { .Some(line.find_from("\"", pos + key.len())?) } catch { NotFound { .. } => .None }
+    let .Some(q1) = q1_opt else { return .None }
+    let q2_opt: Option<u64> = try { .Some(line.find_from("\"", q1 + 1u64)?) } catch { NotFound { .. } => .None }
+    let .Some(q2) = q2_opt else { return .None }
+    let v: view str = line[(q1 + 1u64)..q2]
+    .Some(v.to_owned())
+}
+
+/// Parses `toolchain: "0.0.25"` from `package.blood`.
+pub fn parse_manifest_toolchain(manifest_src: str) -> str {
+    let lines = manifest_src.lines()
+    for i in 0u64..lines.len() {
+        let t = lines[i].trim()
+        if t.starts_with("toolchain:") {
+            if extract_quoted_after_key(t, "toolchain:") is .Some(ver) {
+                return ver
+            }
+        }
+    }
+    ""
+}
+
+/// Parses direct dependency names (`Dep { name: "..." }`) from `package.blood`.
+pub fn parse_manifest_deps(manifest_src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = manifest_src.lines()
+    let in_dep = false
+    for i in 0u64..lines.len() {
+        let t = lines[i].trim()
+        if t.starts_with("//") { continue }
+        if t.contains("Dep {") {
+            in_dep = true
+        }
+        if in_dep && t.contains("name:") {
+            if extract_quoted_after_key(t, "name:") is .Some(name) {
+                if !name.is_empty() && !out.contains(name) {
+                    out.push(move name)
+                }
+            }
+        }
+        if in_dep && t.contains("}") {
+            in_dep = false
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Parses `BUILD_TOOLCHAIN: str = "blood 0.0.25"` from `src/app/model.blood`.
+pub fn parse_model_toolchain(model_src: str) -> str {
+    let lines = model_src.lines()
+    for i in 0u64..lines.len() {
+        let t = lines[i].trim()
+        if t.contains("BUILD_TOOLCHAIN") {
+            if extract_quoted_after_key(t, "BUILD_TOOLCHAIN") is .Some(val) {
+                return val
+            }
+        }
+    }
+    ""
+}
+
+/// Replaces `toolchain: "<OLD>"` with `toolchain: "<NEW>"` inside `package.blood`.
+pub fn rewrite_manifest_toolchain(manifest_src: str, new_ver: str) -> str {
+    let lines = manifest_src.lines()
+    let buf = std.bytes.Bytes.with_capacity(manifest_src.len() + 16u64)
+    let replaced = false
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        let t = line.trim()
+        if !replaced && t.starts_with("toolchain:") {
+            if extract_quoted_after_key(line, "toolchain:") is .Some(old_ver) {
+                buf.push_str(line.replace("\"${old_ver}\"", "\"${new_ver}\""))
+                replaced = true
+            } else {
+                buf.push_str(line)
+            }
+        } else {
+            buf.push_str(line)
+        }
+        if i + 1u64 < lines.len() || manifest_src.ends_with("\n") {
+            buf.push_byte('\n')
+        }
+    }
+    try { buf.to_str()? } catch { std.Malformed { .. } => manifest_src.clone() }
+}
+
+/// Replaces `BUILD_TOOLCHAIN` string value inside `src/app/model.blood`.
+pub fn rewrite_model_toolchain(model_src: str, new_ver: str) -> str {
+    let lines = model_src.lines()
+    let buf = std.bytes.Bytes.with_capacity(model_src.len() + 16u64)
+    let replaced = false
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        if !replaced && line.contains("BUILD_TOOLCHAIN") {
+            if extract_quoted_after_key(line, "BUILD_TOOLCHAIN") is .Some(old_val) {
+                buf.push_str(line.replace("\"${old_val}\"", "\"blood ${new_ver}\""))
+                replaced = true
+            } else {
+                buf.push_str(line)
+            }
+        } else {
+            buf.push_str(line)
+        }
+        if i + 1u64 < lines.len() || model_src.ends_with("\n") {
+            buf.push_byte('\n')
+        }
+    }
+    try { buf.to_str()? } catch { std.Malformed { .. } => model_src.clone() }
+}
+
+/// Parses all `LockedDep { ... }` blocks from `package.lock`.
+pub fn parse_lock_deps(lock_src: str) -> Vec<LockedDepInfo> {
+    let out: Vec<LockedDepInfo> = []
+    let lines = lock_src.lines()
+    let in_dep = false
+    let cur_name = ""
+    let cur_ver = ""
+    let cur_ref = ""
+    let cur_commit = ""
+    let cur_hash = ""
+    let cur_path = ""
+    let cur_test_only = false
+
+    for i in 0u64..lines.len() {
+        let t = lines[i].trim()
+        if t.starts_with("LockedDep") && t.contains("{") {
+            in_dep = true
+            cur_name = ""
+            cur_ver = ""
+            cur_ref = ""
+            cur_commit = ""
+            cur_hash = ""
+            cur_path = ""
+            cur_test_only = false
+            continue
+        }
+        if !in_dep { continue }
+        if t == "}" {
+            if !cur_name.is_empty() {
+                out.push(LockedDepInfo {
+                    name: cur_name.clone()
+                    version: cur_ver.clone()
+                    git_ref: cur_ref.clone()
+                    commit: cur_commit.clone()
+                    hash: cur_hash.clone()
+                    path: cur_path.clone()
+                    test_only: cur_test_only
+                })
+            }
+            in_dep = false
+            continue
+        }
+        if t.starts_with("name:") {
+            if extract_quoted_after_key(t, "name:") is .Some(v) { cur_name = move v }
+        } else if t.starts_with("version:") {
+            if extract_quoted_after_key(t, "version:") is .Some(v) { cur_ver = move v }
+        } else if t.starts_with("ref:") {
+            if extract_quoted_after_key(t, "ref:") is .Some(v) { cur_ref = move v }
+        } else if t.starts_with("commit:") {
+            if extract_quoted_after_key(t, "commit:") is .Some(v) { cur_commit = move v }
+        } else if t.starts_with("hash:") {
+            if extract_quoted_after_key(t, "hash:") is .Some(v) {
+                cur_hash = if v.starts_with("blake3:") {
+                    let sv: view str = v[7u64..v.len()]
+                    sv.to_owned()
+                } else {
+                    move v
+                }
+            }
+        } else if t.starts_with("path:") {
+            if extract_quoted_after_key(t, "path:") is .Some(v) { cur_path = move v }
+        } else if t.starts_with("test_only:") {
+            cur_test_only = t.contains("true")
+        }
+    }
+    out
+}
+
+/// Extracts unique sorted tag versions (without leading `v`) from `refs/tags/vX.Y.Z`.
+pub fn extract_lock_tags(deps: [LockedDepInfo]) -> Vec<str> {
+    let tags: Vec<str> = []
+    let prefix = "refs/tags/v"
+    for i in 0u64..deps.len() {
+        let r = deps[i].git_ref
+        if r.starts_with(prefix) {
+            let v: view str = r[prefix.len()..r.len()]
+            let ver = v.to_owned()
+            if !ver.is_empty() && !tags.contains(ver) {
+                tags.push(move ver)
+            }
+        }
+    }
+    tags.sort()
+    tags
+}
+
+/// Extracts top-level struct field names from a single-line `struct Name { ... }` in `pkg.sig`.
+pub fn extract_sig_struct_fields(sig_text: str, struct_name: str) -> Vec<str> {
+    let target = "struct ${struct_name} {"
+    let out: Vec<str> = []
+    let lines = sig_text.lines()
+    for li in 0u64..lines.len() {
+        let line = lines[li]
+        if !line.starts_with(target) { continue }
+        let body_start = target.len()
+        let body_end = line.len()
+        while body_end > body_start && (line.byte(body_end - 1u64) == ' ' || line.byte(body_end - 1u64) == '\r') {
+            body_end -= 1u64
+        }
+        if body_end > body_start && line.byte(body_end - 1u64) == '}' {
+            body_end -= 1u64
+        }
+        let depth: i64 = 0
+        let seg_start = body_start
+        for i in body_start..=body_end {
+            let at_end = i == body_end
+            let c: u8 = if at_end { ',' } else { line.byte(i) }
+            if !at_end {
+                if c == '{' || c == '<' || c == '(' || c == '[' {
+                    depth += 1
+                    continue
+                } else if c == '}' || c == '>' || c == ')' || c == ']' {
+                    depth -= 1
+                    continue
+                }
+            }
+            if (at_end || c == ',') && depth == 0 {
+                let seg_v: view str = line[seg_start..i]
+                let seg = seg_v.to_owned().trim()
+                let colon_opt: Option<u64> = try { .Some(seg.find(":")?) } catch { NotFound { .. } => .None }
+                if colon_opt is .Some(cp) {
+                    if cp > 0u64 {
+                        let name_v: view str = seg[0u64..cp]
+                        let fname = name_v.to_owned().trim()
+                        if !fname.is_empty() && !out.contains(fname) {
+                            out.push(move fname)
+                        }
+                    }
+                }
+                seg_start = i + 1u64
+            }
+        }
+        break
+    }
+    out
+}
+
+/// Extracts top-level enum variant names from `enum Name { ... }` in `pkg.sig`
+/// (handles both unit variants `A, B, C` and struct-payload variants `Foo { ... } Bar { ... }`).
+pub fn extract_sig_enum_variants(sig_text: str, enum_name: str) -> Vec<str> {
+    let target = "enum ${enum_name} {"
+    let out: Vec<str> = []
+    let lines = sig_text.lines()
+    for li in 0u64..lines.len() {
+        let line = lines[li]
+        if !line.starts_with(target) { continue }
+        let body_start = target.len()
+        let body_end = line.len()
+        while body_end > body_start && (line.byte(body_end - 1u64) == ' ' || line.byte(body_end - 1u64) == '\r') {
+            body_end -= 1u64
+        }
+        if body_end > body_start && line.byte(body_end - 1u64) == '}' {
+            body_end -= 1u64
+        }
+        let clean = std.bytes.Bytes.with_capacity(body_end - body_start + 4u64)
+        let depth: i64 = 0
+        for i in body_start..body_end {
+            let c = line.byte(i)
+            if c == '{' || c == '<' || c == '(' || c == '[' {
+                depth += 1
+            } else if c == '}' || c == '>' || c == ')' || c == ']' {
+                depth -= 1
+            } else if depth == 0 {
+                if c == ',' { clean.push_byte(' ') } else { clean.push_byte(c) }
+            }
+        }
+        let clean_opt: Option<str> = try { .Some(clean.to_str()?) } catch { std.Malformed { .. } => .None }
+        let clean_s = clean_opt ?? ""
+        let parts = clean_s.split(" ")
+        for pi in 0u64..parts.len() {
+            let tok = parts[pi].trim()
+            if tok.is_empty() { continue }
+            if is_ident_start(tok.byte(0u64)) {
+                let all_ok = for k in 1u64..tok.len() {
+                    if !is_ident_char(tok.byte(k)) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if all_ok && !out.contains(tok) {
+                    out.push(move tok)
+                }
+            }
+        }
+        break
+    }
+    out
+}
+
+/// Extracts public symbol headers (`struct/enum/fn/trait <pkg>.<sym>`) from `pkg.sig`
+/// for a given package prefix (e.g. `"ui"`, `"ui.desktop"`, `"regex"`, `"lua"`, `"verify"`).
+pub fn extract_sig_symbols_for_pkg(sig_text: str, pkg_prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    let lines = sig_text.lines()
+    let p_dot = "${pkg_prefix}."
+    let prefixes = [
+        "struct ${p_dot}",
+        "enum ${p_dot}",
+        "fn ${p_dot}",
+        "trait ${p_dot}",
+    ]
+    for li in 0u64..lines.len() {
+        let line = lines[li]
+        for ki in 0u64..prefixes.len() {
+            if line.starts_with(prefixes[ki]) {
+                // Extract `<kind> <qualified_name>` up to first `{`, `(`, `<`, ` `, or `:`.
+                let sp_opt: Option<u64> = try { .Some(line.find(" ")?) } catch { NotFound { .. } => .None }
+                let .Some(sp) = sp_opt else { break }
+                let end = sp + 1u64
+                while end < line.len() {
+                    let c = line.byte(end)
+                    if c == ' ' || c == '{' || c == '(' || c == '<' || c == ':' || c == '\r' {
+                        break
+                    }
+                    end += 1u64
+                }
+                let sym_v: view str = line[0u64..end]
+                let sym = sym_v.to_owned()
+                if !seen.contains(sym) {
+                    seen.insert(sym.clone())
+                    out.push(move sym)
+                }
+                break
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Computes `PackageApiDelta` comparing pinned vs target `pkg.sig` symbols for one package.
+pub fn diff_pkg_symbols(pkg_name: str, pinned_syms: [str], target_syms: [str]) -> PackageApiDelta {
+    let pinned_set = Set.new<str>()
+    for i in 0u64..pinned_syms.len() {
+        pinned_set.insert(pinned_syms[i].clone())
+    }
+    let target_set = Set.new<str>()
+    for i in 0u64..target_syms.len() {
+        target_set.insert(target_syms[i].clone())
+    }
+    let added: Vec<str> = []
+    for i in 0u64..target_syms.len() {
+        if !pinned_set.contains(target_syms[i]) {
+            added.push(target_syms[i].clone())
+        }
+    }
+    let removed: Vec<str> = []
+    for i in 0u64..pinned_syms.len() {
+        if !target_set.contains(pinned_syms[i]) {
+            removed.push(pinned_syms[i].clone())
+        }
+    }
+    added.sort()
+    removed.sort()
+    PackageApiDelta {
+        pkg_name: pkg_name.clone()
+        pinned_count: pinned_syms.len()
+        target_count: target_syms.len()
+        added_symbols: move added
+        removed_symbols: move removed
+    }
+}
+
+/// Extracts all first-party package names listed in `blood guide packages`.
+pub fn extract_guide_packages(guide_text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = guide_text.lines()
+    let in_env = false
+    for li in 0u64..lines.len() {
+        let line = lines[li]
+        if line.starts_with("## ") {
+            in_env = line.starts_with("## Environment variables")
+            continue
+        }
+        if in_env || !line.starts_with("- `") { continue }
+        let colon_opt: Option<u64> = try { .Some(line.find(":")?) } catch { NotFound { .. } => .None }
+        let prefix = match colon_opt {
+            .Some(cp) => {
+                let pv: view str = line[0u64..cp]
+                pv.to_owned()
+            }
+            .None => line.clone()
+        }
+        // Scan backtick-quoted package names in `prefix`.
+        let pos: u64 = 0u64
+        while pos < prefix.len() {
+            let b1_opt: Option<u64> = try { .Some(prefix.find_from("`", pos)?) } catch { NotFound { .. } => .None }
+            let .Some(b1) = b1_opt else { break }
+            let b2_opt: Option<u64> = try { .Some(prefix.find_from("`", b1 + 1u64)?) } catch { NotFound { .. } => .None }
+            let .Some(b2) = b2_opt else { break }
+            let tok_v: view str = prefix[(b1 + 1u64)..b2]
+            let tok = tok_v.to_owned()
+            if !tok.is_empty() && tok.byte(0u64) >= 'a' && tok.byte(0u64) <= 'z' {
+                let valid = for k in 0u64..tok.len() {
+                    if !is_pkg_name_char(tok.byte(k)) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if valid && !out.contains(tok) {
+                    out.push(move tok)
+                }
+            }
+            pos = b2 + 1u64
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Checks whether a source corpus references `<field>:` as a struct field assignment.
+pub fn source_uses_style_field(corpus: str, field_name: str) -> bool {
+    let needle = "${field_name}:"
+    let pos: u64 = 0u64
+    while pos < corpus.len() {
+        let hit_opt: Option<u64> = try { .Some(corpus.find_from(needle, pos)?) } catch { NotFound { .. } => .None }
+        let .Some(hit) = hit_opt else { return false }
+        let left_ok = if hit == 0u64 { true } else { !is_ident_char(corpus.byte(hit - 1u64)) }
+        if left_ok { return true }
+        pos = hit + 1u64
+    }
+    false
+}
+
+/// Checks whether a source corpus references an enum variant (`<Short>.<Var>` or `.<Var>`).
+pub fn source_uses_enum_variant(corpus: str, enum_short: str, variant: str) -> bool {
+    let qualified = "${enum_short}.${variant}"
+    if contains_ident_token(corpus, qualified) { return true }
+    let dot_var = ".${variant}"
+    let pos: u64 = 0u64
+    while pos < corpus.len() {
+        let hit_opt: Option<u64> = try { .Some(corpus.find_from(dot_var, pos)?) } catch { NotFound { .. } => .None }
+        let .Some(hit) = hit_opt else { return false }
+        let left_ok = if hit == 0u64 { true } else { !is_ident_char(corpus.byte(hit - 1u64)) }
+        let after = hit + dot_var.len()
+        let right_ok = if after >= corpus.len() { true } else { !is_ident_char(corpus.byte(after)) }
+        if left_ok && right_ok { return true }
+        pos = hit + 1u64
+    }
+    false
+}
+
+priv fn contains_ident_token(corpus: str, needle: str) -> bool {
+    let pos: u64 = 0u64
+    while pos < corpus.len() {
+        let hit_opt: Option<u64> = try { .Some(corpus.find_from(needle, pos)?) } catch { NotFound { .. } => .None }
+        let .Some(hit) = hit_opt else { return false }
+        let left_ok = if hit == 0u64 { true } else { !is_ident_char(corpus.byte(hit - 1u64)) }
+        let after = hit + needle.len()
+        let right_ok = if after >= corpus.len() { true } else { !is_ident_char(corpus.byte(after)) }
+        if left_ok && right_ok { return true }
+        pos = hit + 1u64
+    }
+    false
+}
+
+/// Converts `snake_case` (e.g. `rolling_number`) to `PascalCase` (`RollingNumber`).
+priv fn snake_to_pascal(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let cap_next = true
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c == '_' || c == '-' {
+            cap_next = true
+        } else if cap_next && c >= 'a' && c <= 'z' {
+            out.push_byte(c - 32u8)
+            cap_next = false
+        } else {
+            out.push_byte(c)
+            cap_next = false
+        }
+    }
+    bytes_to_str(out)
+}
+
+/// Checks whether a UI source corpus references a `ui.kit` module (e.g. `ui.kit.tooltip` or `ui.kit.TooltipState`).
+pub fn source_uses_kit_module(corpus: str, mod_name: str) -> bool {
+    let pascal = snake_to_pascal(mod_name)
+    corpus.contains("ui.kit.${mod_name}") || corpus.contains("ui.kit.${pascal}")
+}
+
+/// Checks whether a package belongs to the terminal/TUI family excluded by BloodPad's
+/// Desktop-GPU-only policy (`AGENTS.md`).
+pub fn is_non_gpu_excluded_pkg(pkg_name: str) -> bool {
+    pkg_name == "tui" || pkg_name == "terminal" || pkg_name == "ui.terminal" || pkg_name == "vt" || pkg_name == "pty"
+}
+
+/// Sanitizes a Blood version into the canonical PR branch name `chore/sync-blood-v<VER>`.
+pub fn branch_name_for_version(ver: str) -> str {
+    let clean = std.bytes.Bytes.with_capacity(ver.len() + 24u64)
+    clean.push_str("chore/sync-blood-v")
+    for i in 0u64..ver.len() {
+        let c = ver.byte(i)
+        if is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-' {
+            clean.push_byte(c)
+        }
+    }
+    try { clean.to_str()? } catch { std.Malformed { .. } => "chore/sync-blood-v${ver}" }
+}
+
+/// Returns true when the Drift Report shows an update available or version mismatch.
+pub fn report_has_drift(r: SyncReport) -> bool {
+    if r.release_status is .UpdateAvailable { return true }
+    if !r.target_version.is_empty() && !r.pinned_toolchain.is_empty() && r.target_version != r.pinned_toolchain {
+        return true
+    }
+    for i in 0u64..r.lock_tags.len() {
+        if !r.pinned_toolchain.is_empty() && r.lock_tags[i] != r.pinned_toolchain {
+            return true
+        }
+    }
+    for i in 0u64..r.api_deltas.len() {
+        if !r.api_deltas[i].added_symbols.is_empty() || !r.api_deltas[i].removed_symbols.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+/// Extracts a GitHub PR number from `gh pr create` stdout (e.g. `https://github.com/org/repo/pull/42`).
+pub fn extract_pr_number_from_url(output: str) -> Option<str> {
+    let lines = output.lines()
+    for li in 0u64..lines.len() {
+        let line = lines[li].trim()
+        let hit_opt: Option<u64> = try { .Some(line.find("/pull/")?) } catch { NotFound { .. } => .None }
+        if hit_opt is .Some(hit) {
+            let start = hit + 6u64
+            let end = start
+            while end < line.len() && is_digit(line.byte(end)) {
+                end += 1u64
+            }
+            if end > start {
+                let nv: view str = line[start..end]
+                return .Some(nv.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+// =============================================================================
+// Subprocess & Filesystem Probing Helpers
+// =============================================================================
+
+priv fn build_env_override(unset_key: str, set_key: str, set_val: str) -> Vec<str> needs { std.sys.Env } {
+    let pairs = std.sys.Env.vars()
+    let out: Vec<str> = []
+    let did_set = false
+    for i in 0u64..pairs.len() {
+        let (k, v) = pairs[i]
+        if !unset_key.is_empty() && k == unset_key { continue }
+        if !set_key.is_empty() && k == set_key {
+            out.push("${set_key}=${set_val}")
+            did_set = true
+            continue
+        }
+        out.push("${k}=${v}")
+    }
+    if !set_key.is_empty() && !did_set {
+        out.push("${set_key}=${set_val}")
+    }
+    out
+}
+
+priv fn run_cmd(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    env_opt: Option<Vec<str>>,
+    timeout_ns: u64,
+) -> CmdResult needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone()
+        args: args.clone()
+        cwd: cwd.clone()
+        env: env_opt.clone()
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: timeout_ns
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        CmdResult {
+            ok: true
+            exit_code: 0u8
+            stdout: out.stdout
+            stderr: out.stderr
+            spawn_error: ""
+        }
+    } catch {
+        std.sys.Nonzero { output, .. } => {
+            let code: u8 = match output.status {
+                .Code { code } => code
+                .Signal { number } => number
+                .Unknown => 1u8
+            }
+            CmdResult {
+                ok: false
+                exit_code: code
+                stdout: output.stdout
+                stderr: output.stderr
+                spawn_error: ""
+            }
+        }
+        std.sys.IoError { .. } => CmdResult {
+            ok: false
+            exit_code: 127u8
+            stdout: ""
+            stderr: ""
+            spawn_error: "failed to spawn `${program}`"
+        }
+    }
+}
+
+priv fn blood_program() -> str {
+    if std.os.windows() { "blood.exe" } else { "blood" }
+}
+
+priv fn home_dir() -> str needs { std.sys.Env } {
+    if std.os.windows() {
+        std.sys.Env.var("USERPROFILE") ?? ""
+    } else {
+        std.sys.Env.var("HOME") ?? ""
+    }
+}
+
+priv fn read_file_or_empty(path: str) -> str needs { std.sys.Fs } {
+    let opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    opt ?? ""
+}
+
+priv fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    let opt: Option<str> = try {
+        .Some(b.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    opt ?? ""
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn blood_home_dir() -> str needs { std.sys.Env } {
+    if std.os.windows() {
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(la) {
+            if !la.is_empty() { return std.path.join(la, "Blood") }
+        }
+    }
+    let h = home_dir()
+    if h.is_empty() { "" } else { std.path.join(h, ".blood") }
+}
+
+priv fn list_installed_toolchains() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    let bh = blood_home_dir()
+    if bh.is_empty() { return out }
+    let tc_dir = std.path.join(bh, "toolchains")
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(tc_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(entries) = entries_opt else { return out }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if entries[i].kind is .Dir && name.starts_with("v") && name.len() > 1u64 {
+            let sv: view str = name[1u64..name.len()]
+            let ver = sv.to_owned()
+            if !extract_semver_token(ver).is_empty() {
+                out.push(move ver)
+            }
+        }
+    }
+    out.sort_by { a, b =>
+        let cmp = compare_semver(a, b)
+        if cmp < 0 { Ordering.Less } else if cmp > 0 { Ordering.Greater } else { Ordering.Equal }
+    }
+    out
+}
+
+priv fn find_pkg_sig_for_version(ver: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let bh = blood_home_dir()
+    if bh.is_empty() { return "" }
+    if !ver.is_empty() {
+        let p = std.path.join(
+            std.path.join(std.path.join(std.path.join(bh, "toolchains"), "v${ver}"), "share"),
+            std.path.join("skill", "pkg.sig"),
+        )
+        if file_exists(p) { return p }
+    }
+    let def_p = std.path.join(
+        std.path.join(std.path.join(bh, "default"), "share"),
+        std.path.join("skill", "pkg.sig"),
+    )
+    if file_exists(def_p) { return def_p }
+    ""
+}
+
+priv fn find_migration_file(ver: str, file_name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if ver.is_empty() { return "" }
+    let bh = blood_home_dir()
+    if bh.is_empty() { return "" }
+    let p = std.path.join(
+        std.path.join(std.path.join(std.path.join(bh, "toolchains"), "v${ver}"), "share"),
+        std.path.join("migrations", file_name),
+    )
+    if file_exists(p) { p } else { "" }
+}
+
+priv fn pkg_cache_root() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BLOOD_PKG_CACHE") is .Some(c) {
+        if !c.is_empty() && file_exists(c) { return c }
+    }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+        if !xdg.is_empty() {
+            let p = std.path.join(std.path.join(std.path.join(xdg, "blood"), "v1"), "pkgs")
+            if file_exists(p) { return p }
+        }
+    }
+    let h = home_dir()
+    if !h.is_empty() {
+        let p1 = std.path.join(std.path.join(std.path.join(std.path.join(h, ".cache"), "blood"), "v1"), "pkgs")
+        if file_exists(p1) { return p1 }
+        let p2 = std.path.join(
+            std.path.join(std.path.join(std.path.join(std.path.join(h, "Library"), "Caches"), "blood"), "v1"),
+            "pkgs",
+        )
+        if file_exists(p2) { return p2 }
+    }
+    ""
+}
+
+priv fn find_ui_kit_dir(locked_deps: [LockedDepInfo]) -> str needs { std.sys.Env, std.sys.Fs } {
+    let cache = pkg_cache_root()
+    if cache.is_empty() { return "" }
+    // Prefer exact locked blake3 hash for `ui`.
+    for i in 0u64..locked_deps.len() {
+        if locked_deps[i].name == "ui" && !locked_deps[i].hash.is_empty() {
+            let kit = std.path.join(std.path.join(cache, locked_deps[i].hash), "kit")
+            if file_exists(kit) { return kit }
+        }
+    }
+    // Fallback: scan cached package directories for `name: "ui"`.
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(cache)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(entries) = entries_opt else { return "" }
+    for i in 0u64..entries.len() {
+        if !(entries[i].kind is .Dir) { continue }
+        let dir = std.path.join(cache, entries[i].name)
+        let kit = std.path.join(dir, "kit")
+        if !file_exists(kit) { continue }
+        let mf = read_file_or_empty(std.path.join(dir, "package.blood"))
+        if mf.contains("name: \"ui\"") {
+            return kit
+        }
+    }
+    ""
+}
+
+priv fn list_kit_modules(kit_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if kit_dir.is_empty() { return out }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(kit_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(entries) = entries_opt else { return out }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if !(entries[i].kind is .File) { continue }
+        if !name.ends_with(".blood") { continue }
+        let base_v: view str = name[0u64..(name.len() - 6u64)]
+        let base = base_v.to_owned()
+        if base.ends_with("_tests") || base.ends_with("_spec") || base == "tests" {
+            continue
+        }
+        if !out.contains(base) {
+            out.push(move base)
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn load_ui_sources_corpus(repo_dir: str) -> str needs { std.sys.Fs } {
+    let ui_dir = std.path.join(std.path.join(repo_dir, "src"), "ui")
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(ui_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(entries) = entries_opt else { return "" }
+    let buf = std.bytes.Bytes.with_capacity(65_536u64)
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if !(entries[i].kind is .File) || !name.ends_with(".blood") { continue }
+        if name.ends_with("_tests.blood") { continue }
+        let txt = read_file_or_empty(std.path.join(ui_dir, name))
+        buf.push_str(txt)
+        buf.push_byte('\n')
+    }
+    bytes_to_str(buf)
+}
+
+priv fn detect_git_branch(repo_dir: str) -> str needs { std.sys.Process } {
+    let r = run_cmd("git", ["rev-parse", "--abbrev-ref", "HEAD"], repo_dir, .None, 3_000_000_000u64)
+    if r.ok { r.stdout.trim() } else { "" }
+}
+
+priv fn detect_git_clean(repo_dir: str) -> bool needs { std.sys.Process } {
+    let r = run_cmd("git", ["status", "--porcelain"], repo_dir, .None, 3_000_000_000u64)
+    r.ok && r.stdout.trim().is_empty()
+}
+
+priv fn first_non_empty_line(s: str) -> str {
+    let lines = s.lines()
+    for i in 0u64..lines.len() {
+        let t = lines[i].trim()
+        if !t.is_empty() { return t }
+    }
+    ""
+}
+
+priv fn collapse_whitespace_lines(s: str) -> str {
+    let lines = s.lines()
+    let parts: Vec<str> = []
+    for i in 0u64..lines.len() {
+        let t = lines[i].trim()
+        if !t.is_empty() { parts.push(move t) }
+    }
+    std.text.join(parts, " ")
+}
+
+// =============================================================================
+// Core Read-Only Inspection Engine (`collect_sync_report`)
+// =============================================================================
+
+/// Collects a full, strictly read-only Blood toolchain & API drift report.
+pub fn collect_sync_report(opts: SyncOptions) -> SyncReport needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let repo_dir = if opts.repo_dir.is_empty() { "." } else { opts.repo_dir.clone() }
+    let manifest_src = read_file_or_empty(std.path.join(repo_dir, "package.blood"))
+    let lock_src = read_file_or_empty(std.path.join(repo_dir, "package.lock"))
+    let model_src = read_file_or_empty(std.path.join(std.path.join(std.path.join(repo_dir, "src"), "app"), "model.blood"))
+
+    let pinned_tc = parse_manifest_toolchain(manifest_src)
+    let model_tc = parse_model_toolchain(model_src)
+    let direct_deps = parse_manifest_deps(manifest_src)
+    let locked_deps = parse_lock_deps(lock_src)
+    let lock_tags = extract_lock_tags(locked_deps.view_of())
+    let installed_tcs = list_installed_toolchains()
+
+    let current_branch = detect_git_branch(repo_dir)
+    let working_clean = detect_git_clean(repo_dir)
+
+    // Probe active blood (`--version` with current env) and default blood (`BLOOD_TOOLCHAIN` unset).
+    let bprog = blood_program()
+    let active_res = run_cmd(bprog, ["--version"], repo_dir, .None, 5_000_000_000u64)
+    let active_line = first_non_empty_line(if !active_res.stdout.is_empty() { active_res.stdout } else { active_res.stderr })
+    let active_ver = extract_semver_token(active_line)
+
+    let clean_env = build_env_override("BLOOD_TOOLCHAIN", "", "")
+    let default_res = run_cmd(bprog, ["--version"], repo_dir, .Some(clean_env.clone()), 5_000_000_000u64)
+    let default_line = first_non_empty_line(if !default_res.stdout.is_empty() { default_res.stdout } else { default_res.stderr })
+    let default_ver = extract_semver_token(default_line)
+
+    // Probe `blood update --check` (read-only; never auto-updates).
+    let upd_res = run_cmd(bprog, ["update", "--check"], repo_dir, .Some(clean_env.clone()), 12_000_000_000u64)
+    let combined_upd = collapse_whitespace_lines("${upd_res.stdout}\n${upd_res.stderr}")
+    let release_status = if !upd_res.spawn_error.is_empty() {
+        ReleaseStatus.OfflineOrSkipped
+    } else if upd_res.ok {
+        ReleaseStatus.UpToDate
+    } else if upd_res.exit_code == 1u8 {
+        ReleaseStatus.UpdateAvailable
+    } else {
+        ReleaseStatus.OfflineOrSkipped
+    }
+    let release_msg = if !upd_res.spawn_error.is_empty() {
+        upd_res.spawn_error
+    } else if combined_upd.is_empty() {
+        "(no output)"
+    } else {
+        combined_upd
+    }
+
+    // Choose target version to inspect: explicit --sync-target > default installed > active > pinned.
+    let target_ver = if !opts.target_version.is_empty() {
+        opts.target_version.clone()
+    } else if !default_ver.is_empty() {
+        default_ver.clone()
+    } else if !active_ver.is_empty() {
+        active_ver.clone()
+    } else {
+        pinned_tc.clone()
+    }
+
+    // Locate pkg.sig files (pinned vs target) and analyze API surface.
+    let pinned_sig_path = find_pkg_sig_for_version(pinned_tc)
+    let target_sig_path = find_pkg_sig_for_version(target_ver)
+    let pinned_sig_txt = if !pinned_sig_path.is_empty() { read_file_or_empty(pinned_sig_path) } else { "" }
+    let target_sig_txt = if target_sig_path == pinned_sig_path {
+        pinned_sig_txt.clone()
+    } else if !target_sig_path.is_empty() {
+        read_file_or_empty(target_sig_path)
+    } else {
+        ""
+    }
+    let inspect_sig_txt = if !target_sig_txt.is_empty() { target_sig_txt } else { pinned_sig_txt }
+
+    // Inspect BloodPad's UI source corpus for desktop GPU API surface usage.
+    let ui_corpus = load_ui_sources_corpus(repo_dir)
+    let ui_style_fields = extract_sig_struct_fields(inspect_sig_txt, "ui.Style")
+    let ui_style_unused: Vec<str> = []
+    for i in 0u64..ui_style_fields.len() {
+        if !source_uses_style_field(ui_corpus, ui_style_fields[i]) {
+            ui_style_unused.push(ui_style_fields[i].clone())
+        }
+    }
+
+    let enum_surfaces: Vec<EnumSurface> = []
+    let tracked_enums = [
+        ("ui.Glass", "Glass"),
+        ("ui.SurfaceMode", "SurfaceMode"),
+    ]
+    for ei in 0u64..tracked_enums.len() {
+        let (full_name, short_name) = tracked_enums[ei]
+        let vars = extract_sig_enum_variants(inspect_sig_txt, full_name)
+        let unused: Vec<str> = []
+        for vi in 0u64..vars.len() {
+            if !source_uses_enum_variant(ui_corpus, short_name, vars[vi]) {
+                unused.push(vars[vi].clone())
+            }
+        }
+        enum_surfaces.push(EnumSurface {
+            api_name: full_name.clone()
+            variants: move vars
+            unused_in_bloodpad: move unused
+        })
+    }
+
+    // Inspect ui.kit/* modules from Blood's package cache.
+    let ui_kit_dir = find_ui_kit_dir(locked_deps.view_of())
+    let ui_kit_modules = list_kit_modules(ui_kit_dir)
+    let ui_kit_used: Vec<str> = []
+    for i in 0u64..ui_kit_modules.len() {
+        let mod_name = ui_kit_modules[i]
+        if source_uses_kit_module(ui_corpus, mod_name) {
+            ui_kit_used.push(mod_name.clone())
+        }
+    }
+
+    // Compute per-dependency pkg.sig symbol deltas across BloodPad's dependencies.
+    let tracked_pkgs = ["ui", "ui.desktop", "ui.tokens", "regex", "lua", "verify"]
+    let api_deltas: Vec<PackageApiDelta> = []
+    for pi in 0u64..tracked_pkgs.len() {
+        let pname = tracked_pkgs[pi]
+        let p_syms = extract_sig_symbols_for_pkg(pinned_sig_txt, pname)
+        let t_syms = if !target_sig_txt.is_empty() {
+            extract_sig_symbols_for_pkg(target_sig_txt, pname)
+        } else {
+            p_syms.clone()
+        }
+        api_deltas.push(diff_pkg_symbols(pname, p_syms.view_of(), t_syms.view_of()))
+    }
+
+    // Query `blood guide packages` using target toolchain if available (falling back to pinned/default).
+    let guide_env = if !target_ver.is_empty() {
+        build_env_override("", "BLOOD_TOOLCHAIN", target_ver)
+    } else {
+        clean_env.clone()
+    }
+    let guide_res = run_cmd(bprog, ["guide", "packages"], repo_dir, .Some(move guide_env), 6_000_000_000u64)
+    let guide_text = if guide_res.ok {
+        guide_res.stdout
+    } else {
+        let fb = run_cmd(bprog, ["guide", "packages"], repo_dir, .None, 6_000_000_000u64)
+        fb.stdout
+    }
+    let all_guide_pkgs = extract_guide_packages(guide_text)
+
+    // Partition catalog into Used / Excluded (non-GPU TUI/terminal) / Available.
+    let used_set = Set.new<str>()
+    for i in 0u64..direct_deps.len() {
+        used_set.insert(direct_deps[i].clone())
+    }
+    for i in 0u64..locked_deps.len() {
+        used_set.insert(locked_deps[i].name.clone())
+    }
+    let guide_used: Vec<str> = []
+    let guide_excluded: Vec<str> = []
+    let guide_avail: Vec<str> = []
+    for i in 0u64..all_guide_pkgs.len() {
+        let p = all_guide_pkgs[i]
+        if used_set.contains(p) {
+            guide_used.push(p.clone())
+        } else if is_non_gpu_excluded_pkg(p) {
+            guide_excluded.push(p.clone())
+        } else {
+            guide_avail.push(p.clone())
+        }
+    }
+
+    // Check migration documentation for the target version.
+    let mig_upgrade = find_migration_file(target_ver, "UPGRADE.md")
+    let mig_diff = find_migration_file(target_ver, "api-diff.txt")
+    let mig_rewrite = find_migration_file(target_ver, "to-${target_ver}.blood")
+
+    SyncReport {
+        repo_dir: move repo_dir
+        current_branch: move current_branch
+        working_tree_clean: working_clean
+        pinned_toolchain: move pinned_tc
+        model_toolchain: move model_tc
+        active_blood_line: move active_line
+        active_blood_version: move active_ver
+        default_blood_line: move default_line
+        default_blood_version: move default_ver
+        target_version: move target_ver
+        installed_toolchains: move installed_tcs
+        lock_tags: move lock_tags
+        locked_deps: move locked_deps
+        direct_deps: move direct_deps
+        release_status: release_status
+        release_message: move release_msg
+        pinned_sig_path: move pinned_sig_path
+        target_sig_path: move target_sig_path
+        ui_kit_dir: move ui_kit_dir
+        ui_kit_modules: move ui_kit_modules
+        ui_kit_used: move ui_kit_used
+        ui_style_fields: move ui_style_fields
+        ui_style_unused: move ui_style_unused
+        enum_surfaces: move enum_surfaces
+        api_deltas: move api_deltas
+        guide_packages_total: all_guide_pkgs.len()
+        guide_packages_used: move guide_used
+        guide_packages_excluded_non_gpu: move guide_excluded
+        guide_packages_available: move guide_avail
+        migration_upgrade_md: move mig_upgrade
+        migration_api_diff: move mig_diff
+        migration_rewrite_script: move mig_rewrite
+    }
+}
+
+// =============================================================================
+// Report Formatters (Terminal Text & GitHub PR Markdown)
+// =============================================================================
+
+priv fn join_or_none(items: [str]) -> str {
+    if items.is_empty() {
+        "<none>"
+    } else {
+        let copy: Vec<str> = []
+        for i in 0u64..items.len() {
+            copy.push(items[i].clone())
+        }
+        std.text.join(copy, ", ")
+    }
+}
+
+priv fn join_capped(items: [str], cap: u64) -> str {
+    if items.is_empty() { return "<none>" }
+    let shown: Vec<str> = []
+    let limit = if items.len() > cap { cap } else { items.len() }
+    for i in 0u64..limit {
+        shown.push(items[i].clone())
+    }
+    let s = std.text.join(shown, ", ")
+    if items.len() > cap {
+        "${s}, ... (+${items.len() - cap} more)"
+    } else {
+        s
+    }
+}
+
+/// Formats the structured terminal Drift & Update Report.
+pub fn format_report_text(r: SyncReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("BloodPad — Blood Toolchain & API Drift Report (Desktop GPU Only)\n")
+    out.push_str("Repo:   ${r.repo_dir}\n")
+    let clean_s = if r.working_tree_clean { "clean" } else { "dirty" }
+    out.push_str("Branch: ${if r.current_branch.is_empty() { "<unknown>" } else { r.current_branch }} (${clean_s})\n")
+
+    // 1. Toolchain & Release Status
+    out.push_str("\n== 1. Toolchain & Release Status ==\n")
+    out.push_str("  package.blood pin : ${if r.pinned_toolchain.is_empty() { "<unset>" } else { r.pinned_toolchain }}\n")
+    out.push_str("  model.blood const : ${if r.model_toolchain.is_empty() { "<unset>" } else { r.model_toolchain }}\n")
+    out.push_str("  package.lock tags : ${join_or_none(r.lock_tags.view_of())}\n")
+    out.push_str("  Active blood CLI  : ${if r.active_blood_line.is_empty() { "<not found>" } else { r.active_blood_line }}\n")
+    out.push_str("  Default toolchain : ${if r.default_blood_line.is_empty() { "<not found>" } else { r.default_blood_line }}\n")
+    out.push_str("  Installed local   : ${join_or_none(r.installed_toolchains.view_of())}\n")
+    out.push_str("  Inspecting target : ${if r.target_version.is_empty() { "<unknown>" } else { r.target_version }}\n")
+
+    if !r.pinned_toolchain.is_empty() && !r.target_version.is_empty() && r.pinned_toolchain != r.target_version {
+        let dir_label = if compare_semver(r.pinned_toolchain, r.target_version) < 0 { "upgrade" } else { "pin mismatch" }
+        out.push_str("  DRIFT (${dir_label}): package.blood pins v${r.pinned_toolchain}, target/default toolchain is v${r.target_version}\n")
+    } else {
+        out.push_str("  OK: package.blood pin matches target toolchain (${r.pinned_toolchain})\n")
+    }
+
+    let lock_drift = false
+    for i in 0u64..r.lock_tags.len() {
+        if !r.pinned_toolchain.is_empty() && r.lock_tags[i] != r.pinned_toolchain {
+            lock_drift = true
+        }
+    }
+    if lock_drift {
+        out.push_str("  DRIFT: package.lock tags (${join_or_none(r.lock_tags.view_of())}) differ from package.blood pin (${r.pinned_toolchain})\n")
+    }
+
+    match r.release_status {
+        .UpToDate => out.push_str("  Release check     : Up to date (${r.release_message})\n")
+        .UpdateAvailable => out.push_str("  Release check     : UPDATE AVAILABLE (${r.release_message})\n")
+        .OfflineOrSkipped => out.push_str("  Release check     : skipped/offline (${r.release_message})\n")
+    }
+
+    // 2. BloodPad Dependency API Drift (pkg.sig + ui.kit)
+    out.push_str("\n== 2. BloodPad Dependencies & pkg.sig API Surface ==\n")
+    out.push_str("  Direct deps       : ${join_or_none(r.direct_deps.view_of())}\n")
+    out.push_str("  Pinned pkg.sig    : ${if r.pinned_sig_path.is_empty() { "<not found>" } else { r.pinned_sig_path }}\n")
+    out.push_str("  Target pkg.sig    : ${if r.target_sig_path.is_empty() { "<not found>" } else { r.target_sig_path }}\n")
+    for i in 0u64..r.api_deltas.len() {
+        let d = r.api_deltas[i]
+        out.push_str("  pkg/${d.pkg_name}: pinned=${d.pinned_count} syms -> target=${d.target_count} syms (+${d.added_symbols.len()} / -${d.removed_symbols.len()})\n")
+        if !d.added_symbols.is_empty() {
+            out.push_str("    + added  : ${join_capped(d.added_symbols.view_of(), 8u64)}\n")
+        }
+        if !d.removed_symbols.is_empty() {
+            out.push_str("    - removed: ${join_capped(d.removed_symbols.view_of(), 8u64)}\n")
+        }
+    }
+
+    if !r.ui_kit_dir.is_empty() {
+        out.push_str("  ui.kit modules    : ${r.ui_kit_used.len()} referenced / ${r.ui_kit_modules.len()} available (${r.ui_kit_dir})\n")
+        out.push_str("    available: ${join_or_none(r.ui_kit_modules.view_of())}\n")
+        if !r.ui_kit_used.is_empty() {
+            out.push_str("    used     : ${join_or_none(r.ui_kit_used.view_of())}\n")
+        }
+    } else {
+        out.push_str("  ui.kit modules    : cache dir not found (run `blood pkg lock` to populate)\n")
+    }
+
+    // 3. Desktop GPU Renderer Surface
+    out.push_str("\n== 3. Desktop GPU Renderer Surface (pkg.sig) ==\n")
+    let used_style_cnt = if r.ui_style_fields.len() >= r.ui_style_unused.len() {
+        r.ui_style_fields.len() - r.ui_style_unused.len()
+    } else {
+        0u64
+    }
+    out.push_str("  ui.Style fields   : ${used_style_cnt}/${r.ui_style_fields.len()} used directly in src/ui/*.blood\n")
+    if !r.ui_style_unused.is_empty() {
+        out.push_str("    unused/new (${r.ui_style_unused.len()}): ${join_or_none(r.ui_style_unused.view_of())}\n")
+    }
+    for i in 0u64..r.enum_surfaces.len() {
+        let es = r.enum_surfaces[i]
+        out.push_str("  ${es.api_name} (${es.variants.len()}): ${join_or_none(es.variants.view_of())}\n")
+        if !es.unused_in_bloodpad.is_empty() {
+            out.push_str("    not directly referenced in src/ui/*.blood: ${join_or_none(es.unused_in_bloodpad.view_of())}\n")
+        }
+    }
+
+    // 4. First-Party Packages (`blood guide packages`)
+    out.push_str("\n== 4. Blood First-Party Packages (`blood guide packages`) ==\n")
+    out.push_str("  Catalog total     : ${r.guide_packages_total} | Used: ${r.guide_packages_used.len()} | Excluded (non-GPU): ${r.guide_packages_excluded_non_gpu.len()} | Available: ${r.guide_packages_available.len()}\n")
+    out.push_str("  Used by BloodPad  : ${join_or_none(r.guide_packages_used.view_of())}\n")
+    out.push_str("  Excluded (TUI/TTY): ${join_or_none(r.guide_packages_excluded_non_gpu.view_of())}\n")
+    out.push_str("  Available         : ${join_or_none(r.guide_packages_available.view_of())}\n")
+
+    // 5. Migration Notes & PR Next Steps
+    out.push_str("\n== 5. Migration Notes & PR Workflow ==\n")
+    if !r.migration_upgrade_md.is_empty() {
+        out.push_str("  UPGRADE.md        : ${r.migration_upgrade_md}\n")
+    }
+    if !r.migration_api_diff.is_empty() {
+        out.push_str("  api-diff.txt      : ${r.migration_api_diff}\n")
+    }
+    if !r.migration_rewrite_script.is_empty() && !r.pinned_toolchain.is_empty() && r.pinned_toolchain != r.target_version {
+        out.push_str("  Rewrite script    : ${r.migration_rewrite_script}\n")
+        out.push_str("  Rewrite command   : blood rewrite --to ${r.target_version} --from ${r.pinned_toolchain} [--apply]\n")
+    }
+    if report_has_drift(r) {
+        let br = branch_name_for_version(r.target_version)
+        out.push_str("  Status            : DRIFT DETECTED (read-only check; no files were modified)\n")
+        out.push_str("  Next (PR flow)    : blood run -- --sync-pr --sync-target ${r.target_version}  (creates `${br}` & opens labeled PR)\n")
+        out.push_str("  Next (preview)    : blood run -- --sync-pr --sync-dry-run --sync-target ${r.target_version}\n")
+    } else {
+        out.push_str("  Status            : UP TO DATE (no toolchain or dependency API drift detected)\n")
+    }
+
+    bytes_to_str(out)
+}
+
+/// Formats a GitHub-ready Markdown PR description for a Blood toolchain sync PR.
+pub fn format_report_markdown(r: SyncReport, verify_opt: Option<VerifySummary>) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let from_v = if r.pinned_toolchain.is_empty() { "unknown" } else { r.pinned_toolchain }
+    let to_v = if r.target_version.is_empty() { from_v } else { r.target_version }
+
+    out.push_str("## Summary\n\n")
+    out.push_str("Sync BloodPad toolchain and locked first-party dependencies from **Blood `v${from_v}`** to **Blood `v${to_v}`**.\n\n")
+    out.push_str("| Field | Value |\n")
+    out.push_str("|---|---|\n")
+    out.push_str("| `package.blood` toolchain | `v${from_v}` -> `v${to_v}` |\n")
+    out.push_str("| `package.lock` tags | `${join_or_none(r.lock_tags.view_of())}` |\n")
+    out.push_str("| `model.blood` `BUILD_TOOLCHAIN` | `${if r.model_toolchain.is_empty() { "<unset>" } else { r.model_toolchain }}` |\n")
+    out.push_str("| Release status (`blood update --check`) | ${r.release_message} |\n")
+    out.push_str("| Upgrade branch | `${branch_name_for_version(to_v)}` |\n\n")
+
+    out.push_str("## BloodPad Dependency API Drift (`pkg.sig`)\n\n")
+    out.push_str("| Package | Pinned Symbols | Target Symbols | Added | Removed |\n")
+    out.push_str("|---|---:|---:|---:|---:|\n")
+    for i in 0u64..r.api_deltas.len() {
+        let d = r.api_deltas[i]
+        out.push_str("| `pkg/${d.pkg_name}` | ${d.pinned_count} | ${d.target_count} | +${d.added_symbols.len()} | -${d.removed_symbols.len()} |\n")
+    }
+    out.push_str("\n")
+
+    for i in 0u64..r.api_deltas.len() {
+        let d = r.api_deltas[i]
+        if !d.added_symbols.is_empty() || !d.removed_symbols.is_empty() {
+            out.push_str("### `pkg/${d.pkg_name}` Changes\n\n")
+            if !d.added_symbols.is_empty() {
+                out.push_str("- **Added (${d.added_symbols.len()}):** `${join_capped(d.added_symbols.view_of(), 12u64)}`\n")
+            }
+            if !d.removed_symbols.is_empty() {
+                out.push_str("- **Removed (${d.removed_symbols.len()}):** `${join_capped(d.removed_symbols.view_of(), 12u64)}`\n")
+            }
+            out.push_str("\n")
+        }
+    }
+
+    out.push_str("## Desktop GPU Surface (`pkg/ui`)\n\n")
+    out.push_str("- **`ui.kit/*` modules (${r.ui_kit_modules.len()}):** `${join_or_none(r.ui_kit_modules.view_of())}`\n")
+    out.push_str("- **`ui.Style` fields (${r.ui_style_fields.len()} total, ${r.ui_style_unused.len()} unused in `src/ui/`):** `${join_capped(r.ui_style_unused.view_of(), 16u64)}`\n")
+    for i in 0u64..r.enum_surfaces.len() {
+        let es = r.enum_surfaces[i]
+        out.push_str("- **`${es.api_name}` (${es.variants.len()}):** `${join_or_none(es.variants.view_of())}`")
+        if !es.unused_in_bloodpad.is_empty() {
+            out.push_str(" (unused: `${join_or_none(es.unused_in_bloodpad.view_of())}`)")
+        }
+        out.push_str("\n")
+    }
+    out.push_str("- **Non-GPU packages excluded (`AGENTS.md`):** `${join_or_none(r.guide_packages_excluded_non_gpu.view_of())}`\n\n")
+
+    if !r.migration_upgrade_md.is_empty() || !r.migration_rewrite_script.is_empty() {
+        out.push_str("## Migration References\n\n")
+        if !r.migration_upgrade_md.is_empty() {
+            out.push_str("- Upgrade guide: `${r.migration_upgrade_md}`\n")
+        }
+        if !r.migration_api_diff.is_empty() {
+            out.push_str("- Full API diff: `${r.migration_api_diff}`\n")
+        }
+        if !r.migration_rewrite_script.is_empty() {
+            out.push_str("- Compiler rewrite pass: `blood rewrite --to ${to_v} --from ${from_v} --apply`\n")
+        }
+        out.push_str("\n")
+    }
+
+    out.push_str("## Verification Gate\n\n")
+    match verify_opt {
+        .Some(v) => {
+            let chk = if v.check_ok { "x" } else { " " }
+            let lnt = if v.lint_ok { "x" } else { " " }
+            let tst = if v.test_ok { "x" } else { " " }
+            let bld = if v.build_ok { "x" } else { " " }
+            let aud = if v.audit_ok { "x" } else { " " }
+            out.push_str("- [${chk}] `blood check`\n")
+            out.push_str("- [${lnt}] `blood lint` (`0` findings)\n")
+            out.push_str("- [${tst}] `blood test` (100% passing)\n")
+            out.push_str("- [${bld}] `blood build --release`\n")
+            out.push_str("- [${aud}] Headless Retina 2x GPU `--audit` (${v.audit_pngs.len()} PNGs attached as \"Visual Review\" PR artifact)\n")
+        }
+        .None => {
+            out.push_str("- [ ] `blood check`\n")
+            out.push_str("- [ ] `blood lint` (`0` findings)\n")
+            out.push_str("- [ ] `blood test`\n")
+            out.push_str("- [ ] `blood build --release`\n")
+            out.push_str("- [ ] Headless Retina 2x GPU `--audit` attached as \"Visual Review\" PR artifact\n")
+        }
+    }
+
+    bytes_to_str(out)
+}
+
+// =============================================================================
+// OS Notification (Read-Only Check Mode)
+// =============================================================================
+
+priv fn send_desktop_notification(title: str, body: str) needs { std.sys.Process } {
+    if std.os.macos() {
+        let safe_title = title.replace("\"", "\\\"")
+        let safe_body = body.replace("\"", "\\\"")
+        let script = "display notification \"${safe_body}\" with title \"${safe_title}\""
+        let _ = run_cmd("osascript", ["-e", move script], "", .None, 3_000_000_000u64)
+    } else if !std.os.windows() {
+        let _ = run_cmd("notify-send", [title.clone(), body.clone()], "", .None, 3_000_000_000u64)
+    }
+}
+
+// =============================================================================
+// Verification Gate (`--sync-verify`)
+// =============================================================================
+
+priv fn collect_png_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(entries) = entries_opt else { return out }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if entries[i].kind is .File && name.ends_with(".png") {
+            out.push(std.path.join(dir, name))
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Runs the full BloodPad verification gate + headless Retina 2x GPU audit into a temp directory.
+pub fn run_verify_gate(repo_dir: str, toolchain_override: str) -> VerifySummary needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let bprog = blood_program()
+    let env_opt: Option<Vec<str>> = if !toolchain_override.is_empty() {
+        .Some(build_env_override("", "BLOOD_TOOLCHAIN", toolchain_override))
+    } else {
+        .None
+    }
+    let tmp_root = bloodpad.config.temp_dir_path()
+    let bin_out = std.path.join(tmp_root, "bloodpad-sync-release${std.os.EXE_SUFFIX}")
+    let audit_dir = std.path.join(tmp_root, "bloodpad-sync-audit")
+
+    write_stdout("== Running BloodPad Verification Gate ==\n")
+    write_stdout("  [1/5] blood check\n")
+    let r_check = run_cmd(bprog, ["check"], repo_dir, env_opt, 120_000_000_000u64)
+    if !r_check.ok {
+        let detail = collapse_whitespace_lines("${r_check.stdout}\n${r_check.stderr}")
+        return VerifySummary {
+            ok: false
+            check_ok: false
+            lint_ok: false
+            test_ok: false
+            build_ok: false
+            audit_ok: false
+            audit_dir: move audit_dir
+            audit_pngs: []
+            failed_step: "blood check"
+            failure_detail: move detail
+        }
+    }
+
+    write_stdout("  [2/5] blood lint\n")
+    let r_lint = run_cmd(bprog, ["lint"], repo_dir, env_opt, 120_000_000_000u64)
+    if !r_lint.ok {
+        let detail = collapse_whitespace_lines("${r_lint.stdout}\n${r_lint.stderr}")
+        return VerifySummary {
+            ok: false
+            check_ok: true
+            lint_ok: false
+            test_ok: false
+            build_ok: false
+            audit_ok: false
+            audit_dir: move audit_dir
+            audit_pngs: []
+            failed_step: "blood lint"
+            failure_detail: move detail
+        }
+    }
+
+    write_stdout("  [3/5] blood test\n")
+    let r_test = run_cmd(bprog, ["test"], repo_dir, env_opt, 300_000_000_000u64)
+    if !r_test.ok {
+        let detail = collapse_whitespace_lines("${r_test.stdout}\n${r_test.stderr}")
+        return VerifySummary {
+            ok: false
+            check_ok: true
+            lint_ok: true
+            test_ok: false
+            build_ok: false
+            audit_ok: false
+            audit_dir: move audit_dir
+            audit_pngs: []
+            failed_step: "blood test"
+            failure_detail: move detail
+        }
+    }
+
+    write_stdout("  [4/5] blood build --release -o ${bin_out}\n")
+    let r_build = run_cmd(bprog, ["build", "--release", "-o", bin_out.clone()], repo_dir, env_opt, 300_000_000_000u64)
+    if !r_build.ok {
+        let detail = collapse_whitespace_lines("${r_build.stdout}\n${r_build.stderr}")
+        return VerifySummary {
+            ok: false
+            check_ok: true
+            lint_ok: true
+            test_ok: true
+            build_ok: false
+            audit_ok: false
+            audit_dir: move audit_dir
+            audit_pngs: []
+            failed_step: "blood build --release"
+            failure_detail: move detail
+        }
+    }
+
+    write_stdout("  [5/5] ${bin_out} --audit ${audit_dir}\n")
+    let _ = try { std.sys.Fs.make_dir_all(audit_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let r_audit = run_cmd(bin_out, ["--audit", audit_dir.clone()], repo_dir, .None, 180_000_000_000u64)
+    let pngs = collect_png_files(audit_dir)
+    if !r_audit.ok || pngs.is_empty() {
+        let detail = collapse_whitespace_lines("${r_audit.stdout}\n${r_audit.stderr}")
+        return VerifySummary {
+            ok: false
+            check_ok: true
+            lint_ok: true
+            test_ok: true
+            build_ok: true
+            audit_ok: false
+            audit_dir: move audit_dir
+            audit_pngs: move pngs
+            failed_step: "bloodpad --audit"
+            failure_detail: move detail
+        }
+    }
+
+    write_stdout("  PASS: verification gate succeeded (${pngs.len()} Retina 2x GPU PNGs in ${audit_dir})\n")
+    VerifySummary {
+        ok: true
+        check_ok: true
+        lint_ok: true
+        test_ok: true
+        build_ok: true
+        audit_ok: true
+        audit_dir: move audit_dir
+        audit_pngs: move pngs
+        failed_step: ""
+        failure_detail: ""
+    }
+}
+
+// =============================================================================
+// Apply & PR Workflow (`--sync-apply`, `--sync-pr`)
+// =============================================================================
+
+priv fn apply_toolchain_and_lockfile(
+    repo_dir: str,
+    requested_target: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let bprog = blood_program()
+    let clean_env = build_env_override("BLOOD_TOOLCHAIN", "", "")
+
+    // 1. Check for upstream Blood release and update toolchain if needed.
+    if requested_target.is_empty() {
+        let chk = run_cmd(bprog, ["update", "--check"], repo_dir, .Some(clean_env.clone()), 15_000_000_000u64)
+        if !chk.ok && chk.exit_code == 1u8 {
+            write_stdout("  New Blood release detected; running `blood update`...\n")
+            let upd = run_cmd(bprog, ["update"], repo_dir, .Some(clean_env.clone()), 180_000_000_000u64)
+            if !upd.ok {
+                return Result.Err("`blood update` failed: ${collapse_whitespace_lines(upd.stderr)}")
+            }
+        }
+    }
+
+    // 2. Determine target version after potential `blood update`.
+    let def_res = run_cmd(bprog, ["--version"], repo_dir, .Some(clean_env.clone()), 5_000_000_000u64)
+    let def_ver = extract_semver_token(first_non_empty_line(def_res.stdout))
+    let target_ver = if !requested_target.is_empty() { requested_target.clone() } else { def_ver }
+    if target_ver.is_empty() {
+        return Result.Err("could not determine target Blood toolchain version")
+    }
+
+    // 3. Update `package.blood` toolchain pin.
+    let manifest_path = std.path.join(repo_dir, "package.blood")
+    let old_manifest = read_file_or_empty(manifest_path)
+    if old_manifest.is_empty() {
+        return Result.Err("missing or unreadable ${manifest_path}")
+    }
+    let new_manifest = rewrite_manifest_toolchain(old_manifest, target_ver)
+    if new_manifest != old_manifest {
+        let wrote = try { std.sys.write_text(manifest_path, new_manifest)?; true } catch { std.sys.IoError { .. } => false }
+        if !wrote { return Result.Err("failed to write ${manifest_path}") }
+        write_stdout("  Updated package.blood toolchain -> \"${target_ver}\"\n")
+    }
+
+    // 4. Update `src/app/model.blood` BUILD_TOOLCHAIN metadata.
+    let model_path = std.path.join(std.path.join(std.path.join(repo_dir, "src"), "app"), "model.blood")
+    let old_model = read_file_or_empty(model_path)
+    if !old_model.is_empty() {
+        let new_model = rewrite_model_toolchain(old_model, target_ver)
+        if new_model != old_model {
+            let _ = try { std.sys.write_text(model_path, new_model)?; true } catch { std.sys.IoError { .. } => false }
+            write_stdout("  Updated src/app/model.blood BUILD_TOOLCHAIN -> \"blood ${target_ver}\"\n")
+        }
+    }
+
+    // 5. Refresh `package.lock` with target toolchain (`blood pkg update && blood pkg lock`).
+    let tc_env = build_env_override("", "BLOOD_TOOLCHAIN", target_ver)
+    write_stdout("  Running `blood pkg update` (BLOOD_TOOLCHAIN=${target_ver})...\n")
+    let pu = run_cmd(bprog, ["pkg", "update"], repo_dir, .Some(tc_env.clone()), 180_000_000_000u64)
+    if !pu.ok {
+        return Result.Err("`blood pkg update` failed: ${collapse_whitespace_lines("${pu.stdout}\n${pu.stderr}")}")
+    }
+    write_stdout("  Running `blood pkg lock`...\n")
+    let pl = run_cmd(bprog, ["pkg", "lock"], repo_dir, .Some(move tc_env), 120_000_000_000u64)
+    if !pl.ok {
+        return Result.Err("`blood pkg lock` failed: ${collapse_whitespace_lines("${pl.stdout}\n${pl.stderr}")}")
+    }
+    write_stdout("  OK: package.lock refreshed for Blood v${target_ver}.\n")
+    Result.Ok(move target_ver)
+}
+
+priv fn publish_visual_review_artifact(
+    repo_dir: str,
+    pr_num: str,
+    target_ver: str,
+    pngs: [str],
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    if pr_num.is_empty() || pngs.is_empty() { return false }
+    let tmp_root = bloodpad.config.temp_dir_path()
+    let md_path = std.path.join(tmp_root, "bloodpad-sync-visual-review.md")
+    let md = std.bytes.Bytes.with_capacity(1024u64)
+    md.push_str("# BloodPad Visual Review — Blood `v${target_ver}`\n\n")
+    md.push_str("Captured offscreen at Retina 2x via `bloodpad --audit` during `--sync-pr`.\n\n")
+    let args: Vec<str> = [
+        "pr-artifact",
+        "publish",
+        pr_num.clone(),
+        md_path.clone(),
+        "--name",
+        "Visual Review",
+    ]
+    let cap = if pngs.len() > 8u64 { 8u64 } else { pngs.len() }
+    for i in 0u64..cap {
+        let p = pngs[i]
+        let base = bloodpad.state.basename_of(p)
+        md.push_str("## ${base}\n\n![${base}](${p})\n\n")
+        args.push("--attach")
+        args.push(p.clone())
+    }
+    let md_str = bytes_to_str(md)
+    let wrote = try { std.sys.write_text(md_path, md_str)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote { return false }
+    let pub_res = run_cmd("gh", args, repo_dir, .None, 120_000_000_000u64)
+    if pub_res.ok {
+        write_stdout("  Attached \"Visual Review\" PR artifact (${cap} screenshots) to PR #${pr_num}.\n")
+        true
+    } else {
+        std.sys.Stdio.eprintln("warn: gh pr-artifact publish failed (optional): ${collapse_whitespace_lines(pub_res.stderr)}")
+        false
+    }
+}
+
+priv fn run_pr_workflow(opts: SyncOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let repo_dir = if opts.repo_dir.is_empty() { "." } else { opts.repo_dir.clone() }
+    let pre = collect_sync_report(opts)
+
+    let target_ver = pre.target_version.clone()
+    if target_ver.is_empty() {
+        std.sys.Stdio.eprintln("sync-pr error: unable to determine target Blood version")
+        return 1u8
+    }
+    let branch = branch_name_for_version(target_ver)
+
+    if opts.dry_run {
+        write_stdout("== BloodPad Sync PR Dry Run (no files, git branches, or PRs modified) ==\n")
+        write_stdout("  Base branch    : ${pre.current_branch}\n")
+        write_stdout("  Target branch  : ${branch}\n")
+        write_stdout("  Version change : v${pre.pinned_toolchain} -> v${target_ver}\n")
+        write_stdout("  Planned steps  :\n")
+        write_stdout("    1. git checkout -B ${branch}\n")
+        write_stdout("    2. Update package.blood toolchain & src/app/model.blood BUILD_TOOLCHAIN -> ${target_ver}\n")
+        write_stdout("    3. blood pkg update && blood pkg lock\n")
+        write_stdout("    4. blood check && blood lint && blood test && blood build --release && --audit\n")
+        write_stdout("    5. git commit & git push -u origin ${branch}\n")
+        write_stdout("    6. gh pr create --label enhancement --label ui\n")
+        write_stdout("    7. gh pr-artifact publish <PR> <temp>/bloodpad-sync-visual-review.md --name \"Visual Review\"\n\n")
+        write_stdout("--- Planned PR Body ---\n\n")
+        write_stdout(format_report_markdown(pre, .None))
+        return 0u8
+    }
+
+    if !pre.working_tree_clean {
+        std.sys.Stdio.eprintln("sync-pr refused: git working tree is dirty. Commit or stash changes first so upgrade PR stays clean.")
+        return 2u8
+    }
+
+    // Create dedicated upgrade branch (NEVER commit directly to `main`).
+    write_stdout("== Creating Upgrade Branch `${branch}` ==\n")
+    let co = run_cmd("git", ["checkout", "-B", branch.clone()], repo_dir, .None, 10_000_000_000u64)
+    if !co.ok {
+        std.sys.Stdio.eprintln("sync-pr error: failed to create branch `${branch}`: ${collapse_whitespace_lines(co.stderr)}")
+        return 1u8
+    }
+
+    // Apply toolchain + lockfile update on the upgrade branch.
+    let applied_ver = match apply_toolchain_and_lockfile(repo_dir, opts.target_version) {
+        .Ok(v) => v
+        .Err(err) => {
+            std.sys.Stdio.eprintln("sync-pr error: ${err}")
+            return 1u8
+        }
+    }
+
+    // Run full verification gate + headless GPU audit.
+    let verify = run_verify_gate(repo_dir, applied_ver)
+    let post = collect_sync_report(SyncOptions {
+        mode: .Check
+        target_version: applied_ver.clone()
+        repo_dir: repo_dir.clone()
+    })
+
+    if !verify.ok {
+        std.sys.Stdio.eprintln("sync-pr stopped: `${verify.failed_step}` failed on branch `${branch}`.")
+        if !verify.failure_detail.is_empty() {
+            std.sys.Stdio.eprintln("  detail: ${verify.failure_detail}")
+        }
+        if !post.migration_upgrade_md.is_empty() {
+            std.sys.Stdio.eprintln("  migration guide: ${post.migration_upgrade_md}")
+        }
+        if !post.migration_rewrite_script.is_empty() && !pre.pinned_toolchain.is_empty() {
+            std.sys.Stdio.eprintln("  try rewrite: blood rewrite --to ${applied_ver} --from ${pre.pinned_toolchain} --apply")
+        }
+        std.sys.Stdio.eprintln("  Branch `${branch}` was kept checked out for manual migration fixes; nothing was pushed.")
+        return 1u8
+    }
+
+    // Check whether anything actually changed before committing.
+    if detect_git_clean(repo_dir) {
+        write_stdout("No file changes after syncing to Blood v${applied_ver}; nothing to commit or open a PR for.\n")
+        return 0u8
+    }
+
+    // Stage only tracked sync files (never scratch PNGs).
+    let stage = run_cmd("git", ["add", "package.blood", "package.lock", "src/app/model.blood"], repo_dir, .None, 10_000_000_000u64)
+    if !stage.ok {
+        std.sys.Stdio.eprintln("sync-pr error: git add failed: ${collapse_whitespace_lines(stage.stderr)}")
+        return 1u8
+    }
+
+    let commit_msg = "chore: sync Blood toolchain to v${applied_ver}"
+    let ci = run_cmd("git", ["commit", "-m", commit_msg.clone()], repo_dir, .None, 15_000_000_000u64)
+    if !ci.ok {
+        std.sys.Stdio.eprintln("sync-pr error: git commit failed: ${collapse_whitespace_lines(ci.stderr)}")
+        return 1u8
+    }
+
+    let push = run_cmd("git", ["push", "-u", "origin", branch.clone()], repo_dir, .None, 60_000_000_000u64)
+    if !push.ok {
+        std.sys.Stdio.eprintln("sync-pr error: git push failed: ${collapse_whitespace_lines(push.stderr)}")
+        return 1u8
+    }
+
+    // Build and write Markdown PR body in temp dir.
+    let tmp_root = bloodpad.config.temp_dir_path()
+    let body_path = if !opts.pr_body_out.is_empty() {
+        opts.pr_body_out.clone()
+    } else {
+        std.path.join(tmp_root, "bloodpad-sync-pr-body.md")
+    }
+    let body_md = format_report_markdown(post, .Some(verify.clone()))
+    let wrote_body = try { std.sys.write_text(body_path, body_md)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote_body {
+        std.sys.Stdio.eprintln("sync-pr error: failed to write PR body to ${body_path}")
+        return 1u8
+    }
+
+    let pr_res = run_cmd(
+        "gh",
+        [
+            "pr",
+            "create",
+            "--title",
+            commit_msg,
+            "--body-file",
+            body_path,
+            "--label",
+            "enhancement",
+            "--label",
+            "ui",
+        ],
+        repo_dir,
+        .None,
+        60_000_000_000u64,
+    )
+    if !pr_res.ok {
+        std.sys.Stdio.eprintln("sync-pr error: `gh pr create` failed: ${collapse_whitespace_lines("${pr_res.stdout}\n${pr_res.stderr}")}")
+        return 1u8
+    }
+    let pr_out = pr_res.stdout.trim()
+    write_stdout("Opened PR: ${pr_out}\n")
+
+    if extract_pr_number_from_url(pr_out) is .Some(pr_num) {
+        let _ = publish_visual_review_artifact(repo_dir, pr_num, applied_ver, verify.audit_pngs.view_of())
+    }
+    0u8
+}
+
+// =============================================================================
+// Public CLI Entrypoint (`run_sync_cli`)
+// =============================================================================
+
+/// Main CLI dispatcher for `--sync-blood` / `--sync-check` / `--sync-apply` / `--sync-verify` / `--sync-pr`.
+pub fn run_sync_cli(opts: SyncOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let repo_dir = if opts.repo_dir.is_empty() { "." } else { opts.repo_dir.clone() }
+    match opts.mode {
+        .Check => {
+            let report = collect_sync_report(opts)
+            let output = if opts.markdown || !opts.pr_body_out.is_empty() {
+                format_report_markdown(report, .None)
+            } else {
+                format_report_text(report)
+            }
+            if !opts.pr_body_out.is_empty() {
+                let wrote = try { std.sys.write_text(opts.pr_body_out, output)?; true } catch { std.sys.IoError { .. } => false }
+                if !wrote {
+                    std.sys.Stdio.eprintln("sync-blood error: could not write report to ${opts.pr_body_out}")
+                    return 1u8
+                }
+                write_stdout("Wrote Blood sync Markdown report to ${opts.pr_body_out}\n")
+            } else {
+                write_stdout(output)
+            }
+            if opts.notify && report_has_drift(report) {
+                send_desktop_notification(
+                    "BloodPad: Blood Update / Drift Detected",
+                    "Pinned v${report.pinned_toolchain} vs target v${report.target_version}. Run `blood run -- --sync-blood` for details.",
+                )
+            }
+            0u8
+        }
+        .Apply => {
+            let branch = detect_git_branch(repo_dir)
+            if !opts.allow_main && (branch == "main" || branch == "master") {
+                std.sys.Stdio.eprintln("sync-apply refused on `${branch}`: BloodPad upgrades belong in a PR branch.")
+                std.sys.Stdio.eprintln("  Use `--sync-pr` to create a dedicated `chore/sync-blood-v<VER>` branch and open a PR,")
+                std.sys.Stdio.eprintln("  or switch branches first (pass `--sync-allow-main` only if you explicitly want to override).")
+                return 2u8
+            }
+            write_stdout("== Applying Blood Toolchain & Lockfile Sync ==\n")
+            match apply_toolchain_and_lockfile(repo_dir, opts.target_version) {
+                .Ok(new_ver) => {
+                    let post = collect_sync_report(SyncOptions {
+                        mode: .Check
+                        target_version: new_ver
+                        repo_dir: move repo_dir
+                    })
+                    write_stdout("\n")
+                    write_stdout(format_report_text(post))
+                    0u8
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("sync-apply error: ${err}")
+                    1u8
+                }
+            }
+        }
+        .Verify => {
+            let v = run_verify_gate(repo_dir, opts.target_version)
+            if !v.ok {
+                std.sys.Stdio.eprintln("sync-verify failed at `${v.failed_step}`: ${v.failure_detail}")
+                return 1u8
+            }
+            0u8
+        }
+        .PullRequest => run_pr_workflow(opts)
+    }
+}

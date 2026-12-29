@@ -1,0 +1,268 @@
+/// Unit tests for BloodPad's pure-Blood toolchain & API sync engine (`src/sync/sync.blood`).
+namespace bloodpad.sync_tests
+
+test "semver parsing, comparison, branch naming, and PR URL extraction" {
+    assert bloodpad.sync.extract_semver_token("blood 0.0.26 (#26b18274, store vintage #33f2e756)") == "0.0.26"
+    assert bloodpad.sync.extract_semver_token("blood 0.0.25") == "0.0.25"
+    assert bloodpad.sync.extract_semver_token("no version here") == ""
+
+    assert bloodpad.sync.compare_semver("0.0.25", "0.0.26") == -1
+    assert bloodpad.sync.compare_semver("0.0.26", "0.0.26") == 0
+    assert bloodpad.sync.compare_semver("0.1.0", "0.0.99") == 1
+
+    assert bloodpad.sync.branch_name_for_version("0.0.26") == "chore/sync-blood-v0.0.26"
+    assert bloodpad.sync.branch_name_for_version("0.0.26-rc1") == "chore/sync-blood-v0.0.26-rc1"
+
+    let pr1 = bloodpad.sync.extract_pr_number_from_url("https://github.com/niklasfp/bloodpad/pull/42\n")
+    assert pr1 == .Some("42")
+    let pr2 = bloodpad.sync.extract_pr_number_from_url("opened successfully")
+    assert pr2 == .None
+}
+
+test "manifest, model, and package.lock parsing and lossless toolchain rewrites" {
+    let manifest = """
+Package {
+    name: "bloodpad"
+    version: "0.1.0"
+    toolchain: "0.0.25"
+    deps: [
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep {
+            name: "ui"
+            source: .Blood
+            allow_ffi: true
+        }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "lua", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}
+"""
+    assert bloodpad.sync.parse_manifest_toolchain(manifest) == "0.0.25"
+    let deps = bloodpad.sync.parse_manifest_deps(manifest)
+    assert deps.len() == 6u64
+    assert deps.contains("lua")
+    assert deps.contains("regex")
+    assert deps.contains("ui")
+    assert deps.contains("ui.desktop")
+    assert deps.contains("ui.tokens")
+    assert deps.contains("verify")
+
+    let updated_manifest = bloodpad.sync.rewrite_manifest_toolchain(manifest, "0.0.26")
+    assert bloodpad.sync.parse_manifest_toolchain(updated_manifest) == "0.0.26"
+    assert updated_manifest.contains("name: \"bloodpad\"")
+    assert updated_manifest.contains("version: \"0.1.0\"")
+
+    let model_src = "pub const APP_VERSION: str = \"0.1.0\"\npub const BUILD_TOOLCHAIN: str = \"blood 0.0.25\"\n"
+    assert bloodpad.sync.parse_model_toolchain(model_src) == "blood 0.0.25"
+    let updated_model = bloodpad.sync.rewrite_model_toolchain(model_src, "0.0.26")
+    assert bloodpad.sync.parse_model_toolchain(updated_model) == "blood 0.0.26"
+    assert updated_model.contains("APP_VERSION: str = \"0.1.0\"")
+
+    let lock_src = """
+Lock {
+  deps: [
+    LockedDep {
+      name: "ui"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4"
+      hash: "blake3:76cd50b4"
+      path: "pkg/ui"
+    }
+    LockedDep {
+      name: "verify"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4"
+      hash: "blake3:aba798d9"
+      path: "pkg/verify"
+      test_only: true
+    }
+  ]
+}
+"""
+    let locked = bloodpad.sync.parse_lock_deps(lock_src)
+    assert locked.len() == 2u64
+    assert locked[0].name == "ui"
+    assert locked[0].hash == "76cd50b4"
+    assert !locked[0].test_only
+    assert locked[1].name == "verify"
+    assert locked[1].test_only
+
+    let tags = bloodpad.sync.extract_lock_tags(locked.view_of())
+    assert tags.len() == 1u64
+    assert tags[0] == "0.0.25"
+}
+
+test "pkg.sig struct fields, enum variants, symbol diffs, and guide packages parser" {
+    let sig_old = """
+enum ui.Glass { Flat, Surface, Pill }
+enum ui.SurfaceMode { Standard { start_hidden: bool = false unified_toolbar: bool = false } FloatingPanel { start_hidden: bool = false } Headless { scale: ui.BackingScale = ui.BackingScale.Retina2x } }
+struct ui.Style { pad: ui.Insets = ui.Insets { left: 0.0, top: 0.0 }, radius: f32 = 0.0, bg: Option<ui.Color> = Option.None, glass_rim: Option<ui.GlassRim> = Option.None }
+fn ui.old_helper(x: u64) -> u64
+struct regex.CompileOptions { unicode: bool = true }
+fn lua.eval(s: str) -> str
+"""
+    let sig_new = """
+enum ui.Glass { Flat, Surface, Pill }
+enum ui.SurfaceMode { Standard { start_hidden: bool = false } FloatingPanel { start_hidden: bool = false } OverlayHud { start_hidden: bool = false } Headless { scale: ui.BackingScale = ui.BackingScale.Retina2x } }
+struct ui.Style { pad: ui.Insets = ui.Insets { left: 0.0, top: 0.0 }, radius: f32 = 0.0, bg: Option<ui.Color> = Option.None, glass_rim: Option<ui.GlassRim> = Option.None, gradient: Option<ui.Gradient> = Option.None }
+fn ui.new_helper(x: u64) -> u64
+struct regex.CompileOptions { unicode: bool = true }
+fn regex.fast_find(s: str) -> u64
+fn lua.eval(s: str) -> str
+"""
+
+    let fields = bloodpad.sync.extract_sig_struct_fields(sig_new, "ui.Style")
+    assert fields.len() == 5u64
+    assert fields.contains("pad")
+    assert fields.contains("radius")
+    assert fields.contains("bg")
+    assert fields.contains("glass_rim")
+    assert fields.contains("gradient")
+
+    let glass_vars = bloodpad.sync.extract_sig_enum_variants(sig_new, "ui.Glass")
+    assert glass_vars.len() == 3u64
+    assert glass_vars.contains("Flat")
+    assert glass_vars.contains("Surface")
+    assert glass_vars.contains("Pill")
+
+    let surf_vars = bloodpad.sync.extract_sig_enum_variants(sig_new, "ui.SurfaceMode")
+    assert surf_vars.len() == 4u64
+    assert surf_vars.contains("Standard")
+    assert surf_vars.contains("FloatingPanel")
+    assert surf_vars.contains("OverlayHud")
+    assert surf_vars.contains("Headless")
+
+    let ui_old = bloodpad.sync.extract_sig_symbols_for_pkg(sig_old, "ui")
+    let ui_new = bloodpad.sync.extract_sig_symbols_for_pkg(sig_new, "ui")
+    let delta = bloodpad.sync.diff_pkg_symbols("ui", ui_old.view_of(), ui_new.view_of())
+    assert delta.added_symbols.contains("fn ui.new_helper")
+    assert delta.removed_symbols.contains("fn ui.old_helper")
+
+    let corpus = "let s = ui.Style { radius: 8.0, bg: .Some(c) }\nlet m = ui.SurfaceMode.Standard { unified_toolbar: true }\nlet h = .Headless { scale: .Retina2x }\n"
+    assert bloodpad.sync.source_uses_style_field(corpus, "radius")
+    assert bloodpad.sync.source_uses_style_field(corpus, "bg")
+    assert !bloodpad.sync.source_uses_style_field(corpus, "gradient")
+    assert bloodpad.sync.source_uses_enum_variant(corpus, "SurfaceMode", "Standard")
+    assert bloodpad.sync.source_uses_enum_variant(corpus, "SurfaceMode", "Headless")
+    assert !bloodpad.sync.source_uses_enum_variant(corpus, "SurfaceMode", "OverlayHud")
+
+    let guide = """
+## First-party packages
+
+- `ui`, `ui.desktop`: GPU desktop UI toolkit
+- `tui`, `terminal`: terminal UI and ANSI output
+- `regex`: linear-time DFA regex engine
+- `diff`, `fuzzy`: text diffing and fuzzy matching
+
+## Environment variables
+
+- `BLOOD_TOOLCHAIN`: overrides the active toolchain
+"""
+    let pkgs = bloodpad.sync.extract_guide_packages(guide)
+    assert pkgs.contains("ui")
+    assert pkgs.contains("ui.desktop")
+    assert pkgs.contains("tui")
+    assert pkgs.contains("terminal")
+    assert pkgs.contains("regex")
+    assert pkgs.contains("diff")
+    assert pkgs.contains("fuzzy")
+    assert !pkgs.contains("BLOOD_TOOLCHAIN")
+    assert bloodpad.sync.is_non_gpu_excluded_pkg("tui")
+    assert bloodpad.sync.is_non_gpu_excluded_pkg("terminal")
+    assert bloodpad.sync.is_non_gpu_excluded_pkg("ui.terminal")
+    assert !bloodpad.sync.is_non_gpu_excluded_pkg("ui")
+    assert !bloodpad.sync.is_non_gpu_excluded_pkg("diff")
+
+    let kit_corpus = "let tip = ui.kit.TooltipState.new()\nlet rn = ui.kit.RollingNumber {}\n"
+    assert bloodpad.sync.source_uses_kit_module(kit_corpus, "tooltip")
+    assert bloodpad.sync.source_uses_kit_module(kit_corpus, "rolling_number")
+    assert !bloodpad.sync.source_uses_kit_module(kit_corpus, "accordion")
+}
+
+test "sync report drift detection and text + markdown rendering" {
+    let report = bloodpad.sync.SyncReport {
+        repo_dir: "."
+        current_branch: "main"
+        working_tree_clean: true
+        pinned_toolchain: "0.0.25"
+        model_toolchain: "blood 0.0.25"
+        active_blood_line: "blood 0.0.25"
+        active_blood_version: "0.0.25"
+        default_blood_line: "blood 0.0.26 (#26b18274)"
+        default_blood_version: "0.0.26"
+        target_version: "0.0.26"
+        installed_toolchains: ["0.0.25", "0.0.26"]
+        lock_tags: ["0.0.25"]
+        locked_deps: []
+        direct_deps: ["lua", "regex", "ui", "ui.desktop", "ui.tokens", "verify"]
+        release_status: .UpToDate
+        release_message: "blood 0.0.26 is up to date"
+        pinned_sig_path: "/home/.blood/toolchains/v0.0.25/share/skill/pkg.sig"
+        target_sig_path: "/home/.blood/toolchains/v0.0.26/share/skill/pkg.sig"
+        ui_kit_dir: "/cache/ui/kit"
+        ui_kit_modules: ["button", "switch", "tooltip"]
+        ui_kit_used: ["switch"]
+        ui_style_fields: ["bg", "radius", "gradient"]
+        ui_style_unused: ["gradient"]
+        enum_surfaces: [
+            bloodpad.sync.EnumSurface {
+                api_name: "ui.Glass"
+                variants: ["Flat", "Surface", "Pill"]
+                unused_in_bloodpad: ["Surface"]
+            },
+        ]
+        api_deltas: [
+            bloodpad.sync.PackageApiDelta {
+                pkg_name: "ui.tokens"
+                pinned_count: 107u64
+                target_count: 119u64
+                added_symbols: ["fn ui.tokens.new_thing"]
+                removed_symbols: []
+            },
+        ]
+        guide_packages_total: 10u64
+        guide_packages_used: ["lua", "regex", "ui"]
+        guide_packages_excluded_non_gpu: ["terminal", "tui"]
+        guide_packages_available: ["diff", "fuzzy"]
+        migration_upgrade_md: "/home/.blood/toolchains/v0.0.26/share/migrations/UPGRADE.md"
+        migration_api_diff: "/home/.blood/toolchains/v0.0.26/share/migrations/api-diff.txt"
+        migration_rewrite_script: "/home/.blood/toolchains/v0.0.26/share/migrations/to-0.0.26.blood"
+    }
+
+    assert bloodpad.sync.report_has_drift(report)
+
+    let text = bloodpad.sync.format_report_text(report)
+    assert text.contains("BloodPad — Blood Toolchain & API Drift Report")
+    assert text.contains("DRIFT (upgrade): package.blood pins v0.0.25, target/default toolchain is v0.0.26")
+    assert text.contains("pkg/ui.tokens: pinned=107 syms -> target=119 syms (+1 / -0)")
+    assert text.contains("Excluded (TUI/TTY): terminal, tui")
+    assert text.contains("blood rewrite --to 0.0.26 --from 0.0.25")
+    assert text.contains("chore/sync-blood-v0.0.26")
+
+    let verify = bloodpad.sync.VerifySummary {
+        ok: true
+        check_ok: true
+        lint_ok: true
+        test_ok: true
+        build_ok: true
+        audit_ok: true
+        audit_dir: "/tmp/bloodpad-sync-audit"
+        audit_pngs: ["/tmp/bloodpad-sync-audit/obsidian-blood.png"]
+        failed_step: ""
+        failure_detail: ""
+    }
+    let md = bloodpad.sync.format_report_markdown(report, .Some(verify))
+    assert md.contains("## Summary")
+    assert md.contains("`v0.0.25` -> `v0.0.26`")
+    assert md.contains("| `pkg/ui.tokens` | 107 | 119 | +1 | -0 |")
+    assert md.contains("- [x] `blood check`")
+    assert md.contains("1 PNGs attached as \"Visual Review\" PR artifact")
+}

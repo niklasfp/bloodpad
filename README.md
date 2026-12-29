@@ -98,6 +98,14 @@ blood run -- --theme boreal-aurora
 # Print version, commit SHA, and toolchain
 blood run -- --version
 
+# Check Blood toolchain updates & pkg.sig API drift (read-only, 100% pure Blood)
+blood run -- --sync-blood
+blood run -- --sync-blood --sync-markdown
+
+# Preview or run a PR-driven Blood toolchain upgrade (never modifies `main` directly)
+blood run -- --sync-pr --sync-dry-run
+blood run -- --sync-pr
+
 # Generate a fresh single-page HTML performance report in 100% pure Blood (~1.9 s)
 # Automatically appends to per-machine `perf-history.json` (same-machine comparisons only!)
 blood run --release -- --perf-report perf-report.html --perf-label "Milestone Name"

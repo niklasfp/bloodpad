@@ -90,10 +90,47 @@ priv fn run_large_benchmark(size_mb: u64) -> u8 needs { std.sys.Fs, std.sys.Env,
     }
 }
 
+/// Prints concise CLI usage help for `--help` / `-h`.
+priv fn cli_help_text() -> str {
+    """
+BloodPad — Pure-Blood Native GPU Desktop Code Editor
+
+Usage:
+  bloodpad [FILE ...] [--theme NAME] [--grammar PATH.tmLanguage.json]
+  bloodpad --version | -V
+  bloodpad --help | -h
+
+Blood Toolchain & API Sync (PR-Driven, 100% Pure Blood):
+  bloodpad --sync-blood | --sync-check   Read-only toolchain & API drift report (default)
+  bloodpad --sync-apply                  Update toolchain + package.blood + package.lock (non-main branch)
+  bloodpad --sync-verify                 Run check, lint, test, release build & headless GPU --audit
+  bloodpad --sync-pr                     Create chore/sync-blood-v<NEW>, verify, push & open labeled PR
+    --sync-markdown                      Emit GitHub-ready Markdown PR body in check mode
+    --sync-pr-body <PATH>                Write Markdown PR body to <PATH>
+    --sync-target <VER>                  Target a specific Blood version (e.g. 0.0.26)
+    --sync-notify                        Send OS desktop notification when drift/update is found
+    --sync-dry-run                       Preview --sync-pr steps & PR body without making changes
+    --sync-allow-main                    Allow --sync-apply while on main/master
+    --sync-repo <DIR>                    Repository directory (default: .)
+
+Diagnostics, Grammars & Visual Audit:
+  bloodpad --list-scenes
+  bloodpad --snap <PNG> --scene <NAME> [--theme <THEME>] [--size WxH]
+  bloodpad --audit <OUT_DIR>
+  bloodpad --perf-report [OUT.html] [--perf-label NAME] [--perf-baseline] [--perf-no-record]
+  bloodpad --bench-large <SIZE_MB>
+  bloodpad --bench-render
+  bloodpad --list-grammars | --search-langs [QUERY] | --install-lang <QUERY>
+  bloodpad --install-grammar <PATH> | --sync-linguist
+"""
+}
+
 /// Cross-platform native desktop entrypoint for BloodPad (macOS Metal, Linux Vulkan, Windows D3D12).
 /// Usage:
 ///   bloodpad [FILE ...] [--theme NAME] [--grammar PATH.tmLanguage.json]
 ///   bloodpad --version
+///   bloodpad --sync-blood [--sync-markdown] [--sync-target VER] [--sync-notify]
+///   bloodpad --sync-apply | --sync-verify | --sync-pr [--sync-dry-run]
 ///   bloodpad --bench-large SIZE_MB
 ///   bloodpad --perf-report OUT.html
 ///   bloodpad --list-scenes
@@ -131,14 +168,58 @@ pub fn main() -> u8 {
         let want_list_grammars = false
         let want_render_bench = false
         let bench_mb: u64 = 0u64
+        let want_sync = false
+        let sync_opts = bloodpad.sync.SyncOptions {}
 
         let i: u64 = 0u64
         while i < args.len() {
             let a = args[i]
-            if a == "--version" || a == "-V" {
+            if a == "--help" || a == "-h" {
+                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(cli_help_text()).view_of())?; true } catch { std.sys.IoError { .. } => false }
+                return 0u8
+            } else if a == "--version" || a == "-V" {
                 let ver_line = "BloodPad ${bloodpad.model.APP_VERSION} (${bloodpad.model.BUILD_GIT_SHA}, ${bloodpad.model.BUILD_TOOLCHAIN})\n"
                 let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(ver_line).view_of())?; true } catch { std.sys.IoError { .. } => false }
                 return 0u8
+            } else if a == "--sync-blood" || a == "--sync-check" {
+                want_sync = true
+                sync_opts.mode = bloodpad.sync.SyncMode.Check
+                i += 1u64
+            } else if a == "--sync-apply" {
+                want_sync = true
+                sync_opts.mode = bloodpad.sync.SyncMode.Apply
+                i += 1u64
+            } else if a == "--sync-verify" {
+                want_sync = true
+                sync_opts.mode = bloodpad.sync.SyncMode.Verify
+                i += 1u64
+            } else if a == "--sync-pr" {
+                want_sync = true
+                sync_opts.mode = bloodpad.sync.SyncMode.PullRequest
+                i += 1u64
+            } else if a == "--sync-markdown" {
+                want_sync = true
+                sync_opts.markdown = true
+                i += 1u64
+            } else if a == "--sync-pr-body" && i + 1u64 < args.len() {
+                want_sync = true
+                sync_opts.pr_body_out = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--sync-target" && i + 1u64 < args.len() {
+                sync_opts.target_version = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--sync-notify" {
+                sync_opts.notify = true
+                i += 1u64
+            } else if a == "--sync-dry-run" {
+                sync_opts.dry_run = true
+                i += 1u64
+            } else if a == "--sync-allow-main" {
+                sync_opts.allow_main = true
+                i += 1u64
+            } else if a == "--sync-repo" && i + 1u64 < args.len() {
+                sync_opts.repo_dir = args[i + 1u64].clone()
+                i += 2u64
             } else if a == "--list-scenes" {
                 want_list = true
                 i += 1u64
@@ -226,6 +307,10 @@ pub fn main() -> u8 {
             } else {
                 i += 1u64
             }
+        }
+
+        if want_sync {
+            return bloodpad.sync.run_sync_cli(sync_opts)
         }
 
         if want_list {
