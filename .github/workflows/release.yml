@@ -255,10 +255,9 @@ jobs:
             throw "blood.exe not found after extracting $archive"
           }
           $bloodDir = $bloodExe.DirectoryName
-          $bloodParent = Split-Path -Parent $bloodDir
-          $hasStdStore = (Test-Path (Join-Path $bloodDir "std-store\sysroot.k2")) -or (Test-Path (Join-Path $bloodParent "std-store\sysroot.k2"))
-          if (-not $hasStdStore) {
-            throw "Expected std-store\sysroot.k2 beside blood.exe in $bloodDir or $bloodParent"
+          $sysroot = Get-ChildItem -Path $dest -Filter "sysroot.k2" -Recurse | Select-Object -First 1
+          if (-not $sysroot) {
+            throw "Expected std-store\sysroot.k2 inside extracted Blood archive at $dest"
           }
           Add-Content -Path $env:GITHUB_PATH -Value $bloodDir
           & $bloodExe.FullName --version
