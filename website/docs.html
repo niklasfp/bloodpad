@@ -73,7 +73,9 @@
       <aside class="docs-sidebar" aria-label="Documentation Sections">
         <div class="docs-sidebar-title">Guides</div>
         <ul class="docs-toc">
-          <li><a href="#getting-started">Getting Started &amp; CLI</a></li>
+          <li><a href="#install">Prebuilt Install &amp; Updates</a></li>
+          <li><a class="docs-toc-sub" href="#updates">Signed Updates &amp; Self-Update</a></li>
+          <li><a href="#getting-started">Build from Source &amp; CLI</a></li>
           <li><a class="docs-toc-sub" href="#cli-flags">CLI Flags Reference</a></li>
           <li><a href="#features">Features Overview</a></li>
           <li><a href="#shortcuts">Keyboard Shortcuts</a></li>
@@ -88,6 +90,8 @@
         <div class="docs-sidebar-title">Raw Markdown</div>
         <ul class="docs-toc">
           <li><a href="../docs/README.md">docs/README.md</a></li>
+          <li><a href="../docs/releasing.md">releasing.md</a></li>
+          <li><a href="../docs/updates.md">updates.md</a></li>
           <li><a href="../docs/getting-started.md">getting-started.md</a></li>
           <li><a href="../docs/features.md">features.md</a></li>
           <li><a href="../docs/shortcuts.md">shortcuts.md</a></li>
@@ -100,11 +104,99 @@
 
       <!-- Main Documentation Body -->
       <div class="docs-content">
+        <!-- 0. Prebuilt Install & Signed Updates -->
+        <article class="doc-section" id="install">
+          <div class="doc-section-head">
+            <div>
+              <h2>Installing Prebuilt Releases &amp; Signed Updates</h2>
+              <p>Download verified macOS &amp; Linux binaries from GitHub Releases and opt into Ed25519-signed updates.</p>
+            </div>
+            <a class="btn btn-secondary btn-sm" href="https://github.com/niklasfp/bloodpad/releases" target="_blank" rel="noopener noreferrer">GitHub Releases ↗</a>
+          </div>
+
+          <h3>macOS (Apple Silicon, macOS 15+)</h3>
+          <p>
+            Download <code>bloodpad-&lt;tag&gt;-aarch64-apple-darwin.zip</code> and <code>SHA256SUMS.txt</code> from
+            <a href="https://github.com/niklasfp/bloodpad/releases" target="_blank" rel="noopener noreferrer">GitHub Releases</a>,
+            verify the checksum, and drag <code>BloodPad.app</code> into <code>/Applications</code>:
+          </p>
+          <pre><code>shasum -a 256 -c --ignore-missing SHA256SUMS.txt
+unzip bloodpad-v0.1.0-alpha.1-aarch64-apple-darwin.zip
+# Ad-hoc signed bundle: Right-click → Open on first launch, or clear quarantine:
+xattr -dr com.apple.quarantine /Applications/BloodPad.app</code></pre>
+
+          <h3>Linux (<code>x86_64</code>) — User Install with Atomic Self-Update</h3>
+          <p>
+            Download <code>bloodpad-&lt;tag&gt;-x86_64-unknown-linux-gnu.tar.gz</code> and <code>SHA256SUMS.txt</code>, verify, extract, and run <code>--install-linux</code>.
+            This installs into <code>~/.local/lib/bloodpad</code>, symlinks <code>~/.local/bin/bloodpad</code>, registers the XDG desktop entry &amp; icons, and enables atomic <code>.tar.zst</code> in-app self-updates:
+          </p>
+          <pre><code>sha256sum -c --ignore-missing SHA256SUMS.txt
+tar -xzf bloodpad-v0.1.0-alpha.1-x86_64-unknown-linux-gnu.tar.gz
+./bloodpad-v0.1.0-alpha.1-x86_64-unknown-linux-gnu/bloodpad --install-linux
+
+# Remove cleanly anytime:
+bloodpad --uninstall-linux</code></pre>
+
+          <div class="callout blue">
+            <strong>Windows status:</strong> Prebuilt Windows <code>x86_64</code> archives are temporarily paused pending an upstream Blood compiler fix (<a href="https://github.com/anomalyco/blood/issues/214" target="_blank" rel="noopener noreferrer">anomalyco/blood#214</a>).
+          </div>
+
+          <h3 id="updates">Signed Updates &amp; Auto-Updater</h3>
+          <p>
+            BloodPad is <strong>manual by default</strong> (<code>updates.check = "manual"</code>) and makes <strong>zero network requests on startup</strong> unless you click
+            <strong>Check for Updates</strong> (app/Help menu, About dialog, or <code>⌘K</code>/<code>Ctrl+K</code> Command Palette) or enable startup checks in <strong>Settings → Updates</strong>.
+          </p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Platform / Install Type</th>
+                  <th>Signed Check</th>
+                  <th>In-App Self-Update</th>
+                  <th>Behavior When Update Found</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Linux</strong> (<code>--install-linux</code> user install)</td>
+                  <td>Yes</td>
+                  <td><strong>Yes</strong></td>
+                  <td>Downloads &amp; verifies Ed25519 <code>latest.json</code> + exact size + streaming SHA-256 of <code>.tar.zst</code>, probes staged binary, and swaps atomically on <strong>Restart to Update</strong> (preserving unsaved buffers).</td>
+                </tr>
+                <tr>
+                  <td><strong>macOS</strong> (ad-hoc signed <code>BloodPad.app</code>)</td>
+                  <td>Yes</td>
+                  <td>Download-only</td>
+                  <td>Opens the verified GitHub Release page for manual install without bypassing Gatekeeper.</td>
+                </tr>
+                <tr>
+                  <td><strong>Linux</strong> (read-only / distro / source build)</td>
+                  <td>Yes</td>
+                  <td>Download-only</td>
+                  <td>Guided link to the verified GitHub Release page; never modifies system binaries.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p style="margin-top:12px;">
+            Choose <strong>Stable</strong> or <strong>Prerelease</strong> (for alpha builds) in <strong>Settings → Updates</strong>, or check from the terminal:
+          </p>
+          <pre><code>bloodpad update check --channel prerelease
+bloodpad update embedded-keys
+bloodpad update verify-manifest --manifest latest.json --assets-dir . --channel prerelease</code></pre>
+          <p>
+            Every release signs a canonical <code>latest.json</code> manifest with Ed25519, downloads over audited OS TLS (<code>curl</code>), pins download URLs to this repository, and enforces monotonic anti-rollback in <code>updates.json</code>. See
+            <a href="https://github.com/niklasfp/bloodpad/blob/main/docs/updates.md" target="_blank" rel="noopener noreferrer">docs/updates.md ↗</a>
+            and
+            <a href="https://github.com/niklasfp/bloodpad/blob/main/docs/releasing.md" target="_blank" rel="noopener noreferrer">docs/releasing.md ↗</a>.
+          </p>
+        </article>
+
         <!-- 1. Getting Started & CLI -->
         <article class="doc-section" id="getting-started">
           <div class="doc-section-head">
             <div>
-              <h2>1. Getting Started &amp; CLI</h2>
+              <h2>1. Build from Source &amp; CLI</h2>
               <p>Install Blood, build the native binary, and open files or workspaces.</p>
             </div>
             <a class="btn btn-secondary btn-sm" href="https://github.com/niklasfp/bloodpad/blob/main/docs/getting-started.md" target="_blank" rel="noopener noreferrer">Markdown on GitHub ↗</a>
@@ -147,6 +239,10 @@ blood build --release -o /tmp/bloodpad-release</code></pre>
               </thead>
               <tbody>
                 <tr><td><code>--version</code>, <code>-V</code></td><td>—</td><td>Print BloodPad version, build commit SHA, and Blood toolchain</td></tr>
+                <tr><td><code>--install-linux</code> / <code>--uninstall-linux</code></td><td><code>[--prefix-home DIR]</code></td><td>Install or remove Linux unpacked user layout (<code>~/.local/lib/bloodpad</code>, XDG desktop/icons, atomic self-update support)</td></tr>
+                <tr><td><code>update check</code></td><td><code>[--channel stable|prerelease] [--json]</code></td><td>Check for Ed25519-signed releases against the embedded trust root and monotonic <code>updates.json</code> state</td></tr>
+                <tr><td><code>update embedded-keys</code></td><td>—</td><td>Print the Ed25519 public trust root embedded in a release binary</td></tr>
+                <tr><td><code>update verify-manifest</code></td><td><code>--manifest FILE [--assets-dir DIR] [--channel ...]</code></td><td>Fail-closed verification of a downloaded <code>latest.json</code> and release archives</td></tr>
                 <tr><td><code>--theme</code></td><td><code>&lt;name&gt;</code></td><td>Start with a theme key or alias (e.g. <code>obsidian-dark</code>, <code>github-black</code>, <code>boreal-aurora</code>, <code>plastic-blood</code>)</td></tr>
                 <tr><td><code>--grammar</code></td><td><code>&lt;path&gt;</code></td><td>Load a <code>.tmLanguage.json</code> syntax grammar for the current session</td></tr>
                 <tr><td><code>--install-grammar</code></td><td><code>&lt;path&gt;</code></td><td>Install a <code>.tmLanguage.json</code> or XML <code>.tmLanguage</code> grammar into BloodPad's grammars folder</td></tr>

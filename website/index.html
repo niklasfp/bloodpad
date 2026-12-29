@@ -73,16 +73,15 @@
           </p>
 
           <div class="btn-row hero-actions">
-            <a class="btn btn-primary" href="docs.html#getting-started">Get Started</a>
+            <a class="btn btn-primary" href="https://github.com/niklasfp/bloodpad/releases" target="_blank" rel="noopener noreferrer">Download Release</a>
+            <a class="btn btn-secondary" href="docs.html#install">Install &amp; Updates</a>
             <a class="btn btn-secondary" href="https://github.com/niklasfp/bloodpad" target="_blank" rel="noopener noreferrer">View on GitHub</a>
-            <span class="cmd-pill" aria-label="Quick start command">
-              <span class="prompt">$</span>
-              <span>blood run</span>
-            </span>
           </div>
 
           <div class="hero-subnote">
-            <span>macOS · Linux · Windows</span>
+            <span>macOS &amp; Linux Prebuilt</span>
+            <span>·</span>
+            <span>Ed25519 Signed Updates</span>
             <span>·</span>
             <span>Piece Table + 64K Paged LRU</span>
             <span>·</span>
@@ -132,7 +131,7 @@
             <div class="telemetry-label">Matte &amp; GPU Themes</div>
           </div>
           <div class="telemetry-card">
-            <div class="telemetry-value">37/37</div>
+            <div class="telemetry-value">53/53</div>
             <div class="telemetry-label">Verified Tests</div>
           </div>
         </div>
@@ -362,7 +361,39 @@
             <div class="bento-meta">
               <span class="badge-mono badge-blue">780-State pkg/verify</span>
               <span class="badge-mono">0 Lint Findings</span>
-              <span class="badge-mono">37/37 Passing</span>
+              <span class="badge-mono">53/53 Passing</span>
+            </div>
+          </article>
+
+          <article class="bento-card span-7">
+            <div class="bento-icon">🔒</div>
+            <h3>Privacy-First Signed Updates &amp; Linux Self-Update</h3>
+            <p>
+              Manual by default with <strong>zero startup network calls</strong>. Opt in via <strong>Settings → Updates</strong> (Stable or Prerelease)
+              or <code>bloodpad update check</code> to verify Ed25519-signed <code>latest.json</code> manifests over OS TLS with monotonic
+              anti-rollback (<code>updates.json</code>). Linux user installs (<code>--install-linux</code>) download, verify, probe, and atomically swap
+              <code>.tar.zst</code> updates on restart; macOS bundles get guided release links.
+            </p>
+            <div class="bento-meta">
+              <span class="badge-mono badge-crimson">Ed25519 latest.json</span>
+              <span class="badge-mono">Anti-Rollback</span>
+              <span class="badge-mono">Linux Atomic .tar.zst</span>
+            </div>
+          </article>
+
+          <article class="bento-card span-5">
+            <div class="bento-icon blue">⬇</div>
+            <h3>Prebuilt Releases &amp; One-Command Linux Setup</h3>
+            <p>
+              Grab ad-hoc signed <code>BloodPad.app</code> for Apple Silicon macOS or <code>x86_64</code> Linux archives from
+              <a href="https://github.com/niklasfp/bloodpad/releases" target="_blank" rel="noopener noreferrer">GitHub Releases</a>,
+              verified with <code>SHA256SUMS.txt</code>. Run <code>./bloodpad --install-linux</code> to install binary, XDG desktop entry, icons, and self-updates
+              (remove cleanly with <code>--uninstall-linux</code>).
+            </p>
+            <div class="bento-meta">
+              <span class="badge-mono badge-blue">SHA256SUMS.txt</span>
+              <span class="badge-mono">--install-linux</span>
+              <span class="badge-mono">BloodPad.app</span>
             </div>
           </article>
         </div>
@@ -496,8 +527,8 @@
               </tr>
               <tr>
                 <td><strong>Verification Suite</strong></td>
-                <td class="mono-strong">37 / 37 Passed</td>
-                <td>0 lint findings · 780-state <code>pkg/verify</code> BFS model check · fold bijection · 6 headless UI E2E tests</td>
+                <td class="mono-strong">53 / 53 Passed</td>
+                <td>0 lint findings · 780-state <code>pkg/verify</code> BFS model check · fold bijection · Ed25519/SHA-256 vectors · headless UI E2E tests</td>
               </tr>
             </tbody>
           </table>
@@ -510,14 +541,15 @@
       <div class="container">
         <div class="cta-strip">
           <div class="cta-strip-copy">
-            <h2>Build and launch BloodPad in under two seconds.</h2>
+            <h2>Install a prebuilt release or build from source in under two seconds.</h2>
             <p>
-              Explore the complete CLI reference, keyboard shortcuts, 13 themes, and sandboxed Lua <code>editor.*</code> scripting docs.
+              Download signed prebuilt binaries, read the Linux self-update and macOS install guides, or explore the CLI, themes, and Lua <code>editor.*</code> docs.
             </p>
           </div>
           <div class="btn-row">
-            <a class="btn btn-primary" href="docs.html">Read Documentation</a>
-            <a class="btn btn-secondary" href="brand.html">Explore Brand &amp; Icon Kit</a>
+            <a class="btn btn-primary" href="https://github.com/niklasfp/bloodpad/releases" target="_blank" rel="noopener noreferrer">Download Release</a>
+            <a class="btn btn-secondary" href="docs.html#install">Install &amp; Update Guide</a>
+            <a class="btn btn-secondary" href="brand.html">Brand &amp; Icon Kit</a>
           </div>
         </div>
       </div>
