@@ -1,0 +1,89 @@
+name: Deploy Website to GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "website/**"
+      - "assets/**"
+      - "perf-report.html"
+      - "LICENSE"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build & Deploy GitHub Pages
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure GitHub Pages
+        id: pages
+        uses: actions/configure-pages@v5
+
+      - name: Stage static website bundle
+        env:
+          BASE_URL: ${{ steps.pages.outputs.base_url }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          BASE_URL="${BASE_URL%/}"
+          rm -rf _site
+          mkdir -p _site
+
+          cp -R website/. _site/
+          cp -R assets _site/assets
+          cp perf-report.html _site/perf-report.html
+          cp LICENSE _site/LICENSE
+          touch _site/.nojekyll
+
+          for html in _site/*.html; do
+            name="$(basename "$html")"
+            if [ "$name" = "index.html" ]; then
+              page_url="${BASE_URL}/"
+            else
+              page_url="${BASE_URL}/${name}"
+            fi
+
+            tmp="$(mktemp)"
+            sed \
+              -e "s|content=\"../assets/|content=\"${BASE_URL}/assets/|g" \
+              -e "s|property=\"og:url\" content=\"https://github.com/${REPO}\"|property=\"og:url\" content=\"${page_url}\"|g" \
+              -e "s|href=\"../docs/|href=\"https://github.com/${REPO}/blob/main/docs/|g" \
+              -e "s|href=\"../assets/|href=\"assets/|g" \
+              -e "s|src=\"../assets/|src=\"assets/|g" \
+              -e "s|href=\"../perf-report.html\"|href=\"perf-report.html\"|g" \
+              -e "s|href=\"../LICENSE\"|href=\"LICENSE\"|g" \
+              "$html" > "$tmp"
+            mv "$tmp" "$html"
+          done
+
+          if grep -rn '\.\./' _site/index.html _site/docs.html _site/brand.html; then
+            echo "::error::Unresolved '../' paths remain in staged HTML files."
+            exit 1
+          fi
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
