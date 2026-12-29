@@ -1,6 +1,6 @@
 namespace bloodpad.perf_report
 
-/// Cross-platform OS memory & CPU telemetry service (`native/macos_menu.c`).
+/// Cross-platform OS memory & CPU telemetry service (`src/native/macos_menu.c`).
 pub extern service SysTelemetry {
     fn exe_size_bytes() -> u64 = "bloodpad_sys_exe_size_bytes"
     fn rss_bytes() -> u64 = "bloodpad_sys_rss_bytes"
@@ -48,8 +48,16 @@ priv fn dir_total_bytes(dir_path: str, suffix: str) -> (u64, u64) needs { std.sy
     let total: u64 = 0u64
     for i in 0u64..entries.len() {
         let name = entries[i].name.clone()
+        if name.starts_with(".") { continue }
+        let full = std.path.join(dir_path, name)
+        if entries[i].kind is .Dir {
+            let (sub_n, sub_b) = dir_total_bytes(full, suffix)
+            count += sub_n
+            total += sub_b
+            continue
+        }
         if !suffix.is_empty() && !name.ends_with(suffix) { continue }
-        let sz = stat_file_bytes(std.path.join(dir_path, name))
+        let sz = stat_file_bytes(full)
         if sz > 0u64 {
             count += 1u64
             total += sz
@@ -1175,7 +1183,12 @@ pub fn generate_html_report_with_opts(
             note: "Self-contained native binary (Metal/Vulkan/D3D12 + 18 built-in grammars + 13 themes)"
         })
     }
-    let (blood_src_n, blood_src_b) = dir_total_bytes(".", ".blood")
+    let (blood_src_n, blood_src_b) = dir_total_bytes("src", ".blood")
+    let manifest_b = stat_file_bytes("package.blood")
+    if manifest_b > 0u64 {
+        blood_src_n += 1u64
+        blood_src_b += manifest_b
+    }
     if blood_src_b > 0u64 {
         file_sizes.push(FileSizeEntry {
             label: "Pure-Blood Source Code (${blood_src_n} .blood files)"
@@ -1184,10 +1197,10 @@ pub fn generate_html_report_with_opts(
             note: "100% pure Blood application, piece table, highlighter, GUI, GPU themes, tests & report generator"
         })
     }
-    let c_shim_b = stat_file_bytes("native/macos_menu.c")
+    let c_shim_b = stat_file_bytes("src/native/macos_menu.c")
     if c_shim_b > 0u64 {
         file_sizes.push(FileSizeEntry {
-            label: "Platform FFI Shim (native/macos_menu.c)"
+            label: "Platform FFI Shim (src/native/macos_menu.c)"
             category: "Source"
             bytes: c_shim_b
             note: "Native macOS system menu bar, OS font catalog, and OS memory/CPU telemetry"

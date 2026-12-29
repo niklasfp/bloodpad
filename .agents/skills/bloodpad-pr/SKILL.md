@@ -39,7 +39,7 @@ Every PR in this repository **must** carry at least one appropriate GitHub label
 
 ## 3. UI Changes: Attach Screenshots as GitHub PR Artifacts (Never Commit)
 
-Whenever a PR modifies user-visible UI (`ui/`, themes, GPU FX, DevTools, modals, menus, `native/macos_menu.c`, fonts, layouts, etc.):
+Whenever a PR modifies user-visible UI (`src/ui/`, themes, GPU FX, DevTools, modals, menus, `src/native/macos_menu.c`, fonts, layouts, etc.):
 
 1. **Capture Retina 2× GPU screenshots into `/tmp/`** using the built release binary (see `.agents/skills/blood-ui-audit/SKILL.md`):
    ```sh

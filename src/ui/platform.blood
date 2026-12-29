@@ -1,7 +1,7 @@
 /// Native OS bridge (`MacMenuSys`), system font catalog, menu enablement, and host font sync.
 namespace bloodpad.gui
 
-/// Native macOS AppKit system menu bar & OS font catalog bridge (`native/macos_menu.c`).
+/// Native macOS AppKit system menu bar & OS font catalog bridge (`src/native/macos_menu.c`).
 /// Compiles to no-op stubs on Linux, Windows, and zero-GPU TUI builds.
 pub extern service MacMenuSys {
     fn install(host_handle: u64) -> u32 = "bloodpad_macos_menu_install"

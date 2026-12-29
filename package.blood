@@ -1,15 +1,15 @@
 /// BloodPad: standalone, Notepad++-inspired cross-platform native GPU desktop code editor
-/// written in pure Blood with a thin platform C FFI shim (`native/macos_menu.c`).
+/// written in pure Blood with a thin platform C FFI shim (`src/native/macos_menu.c`).
 Package {
     name: "bloodpad"
     version: "0.1.0"
     toolchain: "0.0.25"
-    src: "."
+    src: "src"
     entry: "bloodpad.main"
     ffi: Ffi {
         symbols: ["bloodpad_macos_menu_*", "bloodpad_sys_*"]
         common: Link {
-            c_sources: ["native/macos_menu.c"]
+            c_sources: ["src/native/macos_menu.c"]
         }
     }
     deps: [
@@ -28,7 +28,7 @@ Package {
         Dep { name: "verify", source: .Blood }
     ]
     batches: [
-        Batch { name: "bloodpad", include: ["*.blood"], exclude: ["*_tests.blood"] }
-        Batch { name: "tests", marks: [.Test, .Leaf], include: ["*_tests.blood"] }
+        Batch { name: "bloodpad", include: ["src/*.blood"], exclude: ["src/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/*_tests.blood"] }
     ]
 }

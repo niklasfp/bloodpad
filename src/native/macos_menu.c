@@ -1,4 +1,4 @@
-// native/macos_menu.c
+// src/native/macos_menu.c
 // Native macOS system menu bar (NSApp.mainMenu), Finder file-drop, right-click,
 // OS font catalog, and cross-platform OS memory/CPU telemetry bridge for BloodPad.
 // Uses dynamic Objective-C runtime lookup on macOS, and compiles cleanly to

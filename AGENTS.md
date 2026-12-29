@@ -1,14 +1,14 @@
 # AGENTS.md — BloodPad
 
-**BloodPad** is a standalone, Notepad++-inspired cross-platform native GPU desktop code editor written in pure **Blood (`0.0.25`)** (+ thin `native/macos_menu.c` AppKit FFI shim).
+**BloodPad** is a standalone, Notepad++-inspired cross-platform native GPU desktop code editor written in pure **Blood (`0.0.25`)** (+ thin `src/native/macos_menu.c` AppKit FFI shim).
 
 ## Non-Negotiable Constraints & Conventions
 
-1. **100% Pure Blood (+ `native/macos_menu.c` FFI shim):** Do **not** introduce Python, TypeScript, JS/MJS, or shell scripts into the project.
+1. **100% Pure Blood (+ `src/native/macos_menu.c` FFI shim):** Do **not** introduce Python, TypeScript, JS/MJS, or shell scripts into the project.
 2. **Desktop GPU Only:** Do not introduce `pkg/tui` or `pkg/terminal`.
 3. **UI Terminology:** Never mention "TextMate" anywhere in user-facing UI except inside `Settings → Syntax & Languages` solely to explain compatibility. Use "Syntax Highlighter" / "Syntax Scope".
 4. **Platform-Idiomatic Menus & Chrome:**
-   - **macOS:** Native `NSApp.mainMenu` (`native/macos_menu.c`) and a single-row unified titlebar (`ui.SurfaceMode.Standard { unified_toolbar: true, ... }` with an `84pt` left traffic-light safe inset, passive non-truncating `BloodPad` brand, flexible live-resizing tabs, hover tooltips, right-click Tab & Editor context menus). No redundant in-window menu strip or second toolbar row.
+   - **macOS:** Native `NSApp.mainMenu` (`src/native/macos_menu.c`) and a single-row unified titlebar (`ui.SurfaceMode.Standard { unified_toolbar: true, ... }` with an `84pt` left traffic-light safe inset, passive non-truncating `BloodPad` brand, flexible live-resizing tabs, hover tooltips, right-click Tab & Editor context menus). No redundant in-window menu strip or second toolbar row.
    - **Linux & Windows:** In-window `File | Edit | Selection | Search | View | Language` menu bar with `Ctrl` shortcuts.
    - Keep `Settings` toggles as native sliding switches (never `"ON"`/`"OFF"` text), keep dialogs transactional (`Esc` reverts/cancels, `Enter` confirms), and avoid macOS `sh.set_glass` vibrancy bleed.
    - Keep all menus, context menus, and the `⌘K`/`Ctrl+K` Command Palette strictly context-aware (disable/hide doc-only, edit-only, selection-only, paged-incompatible, and boundary actions when inapplicable).
@@ -28,15 +28,15 @@
 
 ## Repository Layout (Idiomatic Blood Package)
 
-Single Blood package (`package.blood` at repo root with `src: "."`, `toolchain: "0.0.25"`, and explicit `bloodpad` / `tests` batches), `main.blood` entrypoint, internal domain subfolders without nested manifests, and colocated sibling `*_tests.blood` suites:
+Single Blood package (`package.blood` at repo root with `src: "src"`, `toolchain: "0.0.25"`, and explicit `bloodpad` / `tests` batches), keeping the repo root clean for docs, website, assets, and platform shims, with internal domain subfolders under `src/` (no nested manifests) and colocated sibling `*_tests.blood` suites:
 
-- `main.blood` — CLI/desktop entrypoint (`namespace bloodpad`, `entry: "bloodpad.main"`).
-- `editor/` — Core document & editing engine (`buffer`, `encoding`, `folding`, `multicursor`, `ops`, `search`, `watch`, plus `buffer_tests.blood` & `editor_tests.blood`).
-- `syntax/` — Syntax highlighter engine, 18 built-in grammars, GitHub Linguist catalog & symbol outline (`engine`, `grammars`, `linguist`, `outline`, plus `syntax_tests.blood`).
-- `app/` — Application model, state, reducer, Command Palette, config/session persistence, Workspace tree, Lua macros & samples (`model`, `state`, `reducer`, `palette`, `config`, `folder_tree`, `macro_lua`, `samples`, plus `state_tests.blood`).
-- `ui/` — Desktop GPU presentation, themes, GPU FX, DevTools side window, platform bridge, chrome, editor view, modals, event loop & headless scenes (`theme`, `gpu_fx`, `devtools`, `platform`, `chrome`, `editor_view`, `modals`, `runtime`, `scenes`, plus `ui_tests.blood` & `e2e_tests.blood`).
-- `perf/` — Built-in pure-Blood performance report & hardware-isolated history (`report.blood`, plus `report_tests.blood`).
-- `native/` — Thin platform C FFI shim (`macos_menu.c`).
+- `src/main.blood` — CLI/desktop entrypoint (`namespace bloodpad`, `entry: "bloodpad.main"`).
+- `src/editor/` — Core document & editing engine (`buffer`, `encoding`, `folding`, `multicursor`, `ops`, `search`, `watch`, plus `buffer_tests.blood` & `editor_tests.blood`).
+- `src/syntax/` — Syntax highlighter engine, 18 built-in grammars, GitHub Linguist catalog & symbol outline (`engine`, `grammars`, `linguist`, `outline`, plus `syntax_tests.blood`).
+- `src/app/` — Application model, state, reducer, Command Palette, config/session persistence, Workspace tree, Lua macros & samples (`model`, `state`, `reducer`, `palette`, `config`, `folder_tree`, `macro_lua`, `samples`, plus `state_tests.blood`).
+- `src/ui/` — Desktop GPU presentation, themes, GPU FX, DevTools side window, platform bridge, chrome, editor view, modals, event loop & headless scenes (`theme`, `gpu_fx`, `devtools`, `platform`, `chrome`, `editor_view`, `modals`, `runtime`, `scenes`, plus `ui_tests.blood` & `e2e_tests.blood`).
+- `src/perf/` — Built-in pure-Blood performance report & hardware-isolated history (`report.blood`, plus `report_tests.blood`).
+- `src/native/` — Thin platform C FFI shim (`macos_menu.c`).
 
 ## Toolchain & Verification Gate
 
@@ -52,7 +52,7 @@ Single Blood package (`package.blood` at repo root with `src: "."`, `toolchain: 
 ## Pull Requests & Git Conventions
 
 - **Always label every PR** with appropriate GitHub labels (e.g., `bug`, `enhancement`, `refactor`, `ui`, `documentation`, `accessibility`, `performance`).
-- **UI PR Screenshots via PR Artifacts Only:** Whenever a PR changes UI (`ui/`, themes, GPU FX, DevTools, chrome, modals, menus, or `native/macos_menu.c`), capture Retina 2× screenshots into `/tmp/` via `/tmp/bloodpad-live --snap /tmp/<name>.png --scene <name>`, visually inspect them, and attach them to the PR using **GitHub PR Artifacts** (`gh pr-artifact publish <PR_NUMBER> /tmp/pr-visual-review.md --name "Visual Review" --attach /tmp/<shot>.png`). **Never commit** PR review screenshots to the repository (see [`.agents/skills/bloodpad-pr/SKILL.md`](.agents/skills/bloodpad-pr/SKILL.md)).
+- **UI PR Screenshots via PR Artifacts Only:** Whenever a PR changes UI (`src/ui/`, themes, GPU FX, DevTools, chrome, modals, menus, or `src/native/macos_menu.c`), capture Retina 2× screenshots into `/tmp/` via `/tmp/bloodpad-live --snap /tmp/<name>.png --scene <name>`, visually inspect them, and attach them to the PR using **GitHub PR Artifacts** (`gh pr-artifact publish <PR_NUMBER> /tmp/pr-visual-review.md --name "Visual Review" --attach /tmp/<shot>.png`). **Never commit** PR review screenshots to the repository (see [`.agents/skills/bloodpad-pr/SKILL.md`](.agents/skills/bloodpad-pr/SKILL.md)).
 - Never commit `.blood/`, `.blood-db/`, compiled binaries, or `.env` files.
 - Commit `package.lock` whenever dependencies change.
 - Pre-alpha notice: Blood is `0.x` pre-alpha with no backward-compatibility guarantees before 1.0, and its cryptography/TLS packages are unaudited.
