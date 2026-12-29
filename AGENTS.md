@@ -21,9 +21,21 @@
 
 ## Blood Skills & Reference Docs
 
-- Read [`.agents/skills/blood/SKILL.md`](.agents/skills/blood/SKILL.md) for Blood syntax, stdlib signatures, and pitfalls.
+- Read [`.agents/skills/blood/SKILL.md`](.agents/skills/blood/SKILL.md) (also symlinked at `.claude/skills`) for Blood syntax, stdlib signatures, and pitfalls.
 - Read [`.agents/skills/blood-ui-audit/SKILL.md`](.agents/skills/blood-ui-audit/SKILL.md) for headless `ui.Scene` / `ui.Tape` tests and offscreen Retina 2× GPU screenshots.
 - Offline CLI guides: `blood guide list` / `blood guide <topic>` (`std`, `packages`, `ffi`, `effects`, `bytes`, `concurrency`, `testing`, `ui`, `perf`, `style`, `naming`).
+
+## Repository Layout (Idiomatic Blood Package)
+
+Single Blood package (`package.blood` at repo root with `src: "."`, `toolchain: "0.0.25"`, and explicit `bloodpad` / `tests` batches), `main.blood` entrypoint, internal domain subfolders without nested manifests, and colocated sibling `*_tests.blood` suites:
+
+- `main.blood` — CLI/desktop entrypoint (`namespace bloodpad`, `entry: "bloodpad.main"`).
+- `editor/` — Core document & editing engine (`buffer`, `encoding`, `folding`, `multicursor`, `ops`, `search`, `watch`, plus `buffer_tests.blood` & `editor_tests.blood`).
+- `syntax/` — Syntax highlighter engine, 18 built-in grammars, GitHub Linguist catalog & symbol outline (`engine`, `grammars`, `linguist`, `outline`, plus `syntax_tests.blood`).
+- `app/` — Application model, state, reducer, Command Palette, config/session persistence, Workspace tree, Lua macros & samples (`model`, `state`, `reducer`, `palette`, `config`, `folder_tree`, `macro_lua`, `samples`, plus `state_tests.blood`).
+- `ui/` — Desktop GPU presentation, themes, GPU FX, DevTools side window, platform bridge, chrome, editor view, modals, event loop & headless scenes (`theme`, `gpu_fx`, `devtools`, `platform`, `chrome`, `editor_view`, `modals`, `runtime`, `scenes`, plus `ui_tests.blood` & `e2e_tests.blood`).
+- `perf/` — Built-in pure-Blood performance report & hardware-isolated history (`report.blood`, plus `report_tests.blood`).
+- `native/` — Thin platform C FFI shim (`macos_menu.c`).
 
 ## Toolchain & Verification Gate
 

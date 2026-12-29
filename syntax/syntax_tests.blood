@@ -1,0 +1,337 @@
+/// Tests for built-in & pluggable TextMate grammars, Oniguruma normalization, GitHub Linguist catalog, and Symbol Outline.
+namespace bloodpad.syntax_tests
+
+// =============================================================================
+// 3. TextMate `.tmLanguage.json` Parser, Captures & Multi-line Begin/End Tests
+// =============================================================================
+
+test "all 18 built-in TextMate JSON grammars parse with zero skipped rules including C#, Go, Java, Swift, SQL, Shell, YAML, HTML, XML" {
+    let gs = bloodpad.textmate.builtin_grammars()
+    assert gs.len() == 18u64
+    for i in 0u64..gs.len() {
+        assert !gs[i].name.is_empty()
+        assert !gs[i].scope_name.is_empty()
+        assert gs[i].skipped_rules == 0u64
+    }
+    assert gs[bloodpad.textmate.detect_grammar_index(gs.view_of(), "app.blood")].scope_name == "source.blood"
+    assert gs[bloodpad.textmate.detect_grammar_index(gs.view_of(), "index.tsx")].scope_name == "source.ts"
+    assert gs[bloodpad.textmate.detect_grammar_index(gs.view_of(), "Program.cs")].scope_name == "source.cs"
+    assert gs[bloodpad.textmate.detect_grammar_index(gs.view_of(), "server.go")].scope_name == "source.go"
+    assert gs[bloodpad.textmate.detect_grammar_index(gs.view_of(), "Main.java")].scope_name == "source.java"
+    assert gs[bloodpad.textmate.detect_grammar_index(gs.view_of(), "App.swift")].scope_name == "source.swift"
+    assert gs[bloodpad.textmate.detect_grammar_index(gs.view_of(), "schema.sql")].scope_name == "source.sql"
+    assert gs[bloodpad.textmate.detect_grammar_index(gs.view_of(), "deploy.sh")].scope_name == "source.shell"
+    assert gs[bloodpad.textmate.detect_grammar_index(gs.view_of(), "config.yaml")].scope_name == "source.yaml"
+    assert gs[bloodpad.textmate.detect_grammar_index(gs.view_of(), "index.html")].scope_name == "text.html.basic"
+    assert gs[bloodpad.textmate.detect_grammar_index(gs.view_of(), "App.csproj")].scope_name == "text.xml"
+    assert gs[bloodpad.textmate.detect_grammar_index(gs.view_of(), "script.py")].scope_name == "source.python"
+    assert gs[bloodpad.textmate.detect_grammar_index(gs.view_of(), "cluster.log")].scope_name == "text.log"
+    assert gs[bloodpad.textmate.detect_grammar_index(gs.view_of(), "lang.tmLanguage.json")].scope_name == "source.json"
+
+    // Built-in C#, Go, SQL, and HTML grammars highlight accurately out of the box
+    let g_cs = gs[bloodpad.textmate.detect_grammar_index(gs.view_of(), "Model.cs")]
+    let (cs_sp, _) = bloodpad.textmate.tokenize_line(g_cs, "public const string Key = \"ok\";", bloodpad.textmate.LineState.initial())
+    assert bloodpad.textmate.scope_at_col(cs_sp.view_of(), 0u64, "").starts_with("storage.modifier")
+    assert bloodpad.textmate.scope_at_col(cs_sp.view_of(), 27u64, "").starts_with("string")
+
+    let g_go = gs[bloodpad.textmate.detect_grammar_index(gs.view_of(), "main.go")]
+    let (go_sp, _) = bloodpad.textmate.tokenize_line(g_go, "func Serve(port int) error {", bloodpad.textmate.LineState.initial())
+    assert bloodpad.textmate.scope_at_col(go_sp.view_of(), 0u64, "").starts_with("storage.type")
+    assert bloodpad.textmate.scope_at_col(go_sp.view_of(), 5u64, "").starts_with("entity.name.function")
+
+    let g_sql = gs[bloodpad.textmate.detect_grammar_index(gs.view_of(), "q.sql")]
+    let (sql_sp, _) = bloodpad.textmate.tokenize_line(g_sql, "select count(*) from users where active = true;", bloodpad.textmate.LineState.initial())
+    assert bloodpad.textmate.scope_at_col(sql_sp.view_of(), 0u64, "").starts_with("keyword")
+    assert bloodpad.textmate.scope_at_col(sql_sp.view_of(), 7u64, "").starts_with("support.function")
+
+    let g_html = gs[bloodpad.textmate.detect_grammar_index(gs.view_of(), "page.html")]
+    let (html_sp, _) = bloodpad.textmate.tokenize_line(g_html, "<div class=\"hero\">Hello</div>", bloodpad.textmate.LineState.initial())
+    assert bloodpad.textmate.scope_at_col(html_sp.view_of(), 1u64, "") == "entity.name.tag.html"
+    assert bloodpad.textmate.scope_at_col(html_sp.view_of(), 12u64, "").starts_with("string")
+}
+
+test "TextMate tokenizer handles captures, repository #includes, and multi-line begin/end stacks" {
+    let gs = bloodpad.textmate.builtin_grammars()
+    let g_blood = gs[bloodpad.textmate.detect_grammar_index(gs.view_of(), "main.blood")]
+    let g_ts = gs[bloodpad.textmate.detect_grammar_index(gs.view_of(), "demo.ts")]
+
+    // Blood capture rule: `pub fn hello(x: u64)` -> `fn` is storage, `hello` is function, `u64` is builtin type
+    let (sp_b, _) = bloodpad.textmate.tokenize_line(g_blood, "pub fn hello(x: u64)", bloodpad.textmate.LineState.initial())
+    assert bloodpad.textmate.scope_at_col(sp_b.view_of(), 0u64, "") == "storage.modifier.blood"
+    assert bloodpad.textmate.scope_at_col(sp_b.view_of(), 4u64, "") == "storage.type.function.blood"
+    assert bloodpad.textmate.scope_at_col(sp_b.view_of(), 7u64, "") == "entity.name.function.blood"
+    assert bloodpad.textmate.scope_at_col(sp_b.view_of(), 16u64, "") == "support.type.builtin.blood"
+
+    // Multi-line TypeScript `/* ... \n ... */` block comment carries state across lines and pops cleanly
+    let st0 = bloodpad.textmate.LineState.initial()
+    let (s1, st1) = bloodpad.textmate.tokenize_line(g_ts, "const a = 1; /* start", st0)
+    assert st1.stack.len() == 1u64
+    assert bloodpad.textmate.scope_at_col(s1.view_of(), 15u64, "") == "comment.block.ts"
+
+    let (s2, st2) = bloodpad.textmate.tokenize_line(g_ts, "   still inside block comment", st1)
+    assert st2.stack.len() == 1u64
+    assert s2.len() == 1u64
+    assert s2[0].scope == "comment.block.ts"
+
+    let (s3, st3) = bloodpad.textmate.tokenize_line(g_ts, "end */ return a;", st2)
+    assert st3.stack.len() == 0u64
+    assert bloodpad.textmate.scope_at_col(s3.view_of(), 0u64, "") == "comment.block.ts"
+    assert bloodpad.textmate.scope_at_col(s3.view_of(), 7u64, "") == "keyword.control.ts"
+}
+
+test "external custom .tmLanguage.json parses with Oniguruma normalization" {
+    let custom_json = r##"{
+      "name": "IniConfig",
+      "scopeName": "source.ini",
+      "fileTypes": ["ini", "cfg"],
+      "patterns": [
+        { "include": "#sec" },
+        { "name": "comment.line.ini", "match": "\\A\\s*;.*\\z" },
+        {
+          "match": "^([A-Za-z_][A-Za-z0-9_]++)\\s*(=)\\s*(.*)$",
+          "captures": {
+            "1": { "name": "support.type.property-name.ini" },
+            "2": { "name": "punctuation.separator.ini" },
+            "3": { "name": "string.unquoted.ini" }
+          }
+        }
+      ],
+      "repository": {
+        "sec": { "name": "markup.heading.ini", "match": "^\\[[^\\]]+\\]$" }
+      }
+    }"##
+    let parsed = bloodpad.textmate.parse_tmlanguage_json(custom_json)
+    let .Ok(g) = move parsed else {
+        assert false
+        return
+    }
+    assert g.name == "IniConfig"
+    assert g.compiled_rules == 3u64
+    assert g.skipped_rules == 0u64
+    let (sp1, _) = bloodpad.textmate.tokenize_line(g, "[server]", bloodpad.textmate.LineState.initial())
+    assert sp1[0].scope == "markup.heading.ini"
+    let (sp2, _) = bloodpad.textmate.tokenize_line(g, "port = 8080", bloodpad.textmate.LineState.initial())
+    assert bloodpad.textmate.scope_at_col(sp2.view_of(), 0u64, "") == "support.type.property-name.ini"
+    assert bloodpad.textmate.scope_at_col(sp2.view_of(), 7u64, "") == "string.unquoted.ini"
+}
+
+test "pluggable TextMate grammars folder loads VS Code & Linguist .tmLanguage.json and detects exact filenames" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad-grammars-")?
+        let root_path = tmp.path()
+        let ok = try {
+            let sub = std.path.join(root_path, "zig-lang")
+            let syn = std.path.join(sub, "syntaxes")
+            std.sys.Fs.make_dir_all(syn)?
+
+            let zig_tm = r##"{
+              "name": "Zig",
+              "scopeName": "source.zig",
+              "fileTypes": ["zig", "build.zig.zon"],
+              "patterns": [
+                { "name": "keyword.control.zig", "match": "\\b(const|var|pub|fn|return|if|else|while|for)\\b" },
+                { "name": "comment.line.double-slash.zig", "match": "//.*$" }
+              ]
+            }"##
+            std.sys.write_text(std.path.join(syn, "zig.tmLanguage.json"), zig_tm)?
+
+            // Also test raw GitHub Linguist XML Plist `.tmLanguage` grammar directly in the pluggable folder!
+            let swift_plist = r##"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>name</key><string>Swift</string>
+  <key>scopeName</key><string>source.swift</string>
+  <key>fileTypes</key><array><string>swift</string></array>
+  <key>patterns</key>
+  <array>
+    <dict>
+      <key>name</key><string>keyword.control.swift</string>
+      <key>match</key><string>\b(func|let|var|struct|enum|return|guard|if|else)\b</string>
+    </dict>
+  </array>
+</dict>
+</plist>"##
+            std.sys.write_text(std.path.join(root_path, "Swift.tmLanguage"), swift_plist)?
+
+            // Also test upstream VS Code grammars that omit `"fileTypes"` completely (like Go & C#)
+            let go_no_ft = r##"{
+              "name": "Go",
+              "scopeName": "source.go",
+              "patterns": [
+                { "name": "comment.line.double-slash.go", "begin": "(//)", "end": "(?:\\n|$)" },
+                { "name": "keyword.control.go", "match": "\\b(package|import|func|return|if|else|type|struct)\\b" }
+              ]
+            }"##
+            let cs_no_ft = r##"{
+              "name": "C#",
+              "scopeName": "source.cs",
+              "patterns": [
+                {
+                  "name": "comment.block.documentation.cs",
+                  "begin": "(^\\s+)?(///)(?!/)",
+                  "while": "^(\\s*)(///)(?!/)",
+                  "patterns": [
+                    { "name": "entity.name.tag.cs", "match": "</?[a-z]+>" }
+                  ]
+                },
+                { "name": "keyword.control.cs", "match": "(?x)\n\\b(using|namespace|public|class|async|await|return)\\b" }
+              ]
+            }"##
+            std.sys.write_text(std.path.join(root_path, "go.tmLanguage.json"), go_no_ft)?
+            std.sys.write_text(std.path.join(root_path, "csharp.tmLanguage.json"), cs_no_ft)?
+
+            let state = bloodpad.state.initial_state()
+            let before_n = state.grammars.len()
+            let loaded = bloodpad.config.load_grammars_from_dir(mut state, root_path)
+            assert loaded == 4u64
+            // `source.go`, `source.cs`, and `source.swift` override built-ins in-place; `source.zig` appends (+1)
+            assert state.grammars.len() == before_n + 1u64
+            let g_zig = bloodpad.textmate.detect_grammar_index(state.grammars.view_of(), "main.zig")
+            assert state.grammars[g_zig].scope_name == "source.zig"
+            let g_swift = bloodpad.textmate.detect_grammar_index(state.grammars.view_of(), "App.swift")
+            assert state.grammars[g_swift].scope_name == "source.swift"
+            let g_exact = bloodpad.textmate.detect_grammar_index(state.grammars.view_of(), "/repo/build.zig.zon")
+            assert state.grammars[g_exact].scope_name == "source.zig"
+            let g_go = bloodpad.textmate.detect_grammar_index(state.grammars.view_of(), "server.go")
+            assert state.grammars[g_go].scope_name == "source.go"
+            let g_cs = bloodpad.textmate.detect_grammar_index(state.grammars.view_of(), "Program.cs")
+            assert state.grammars[g_cs].scope_name == "source.cs"
+
+            // Verify single-line `begin`/`end` comment with `end: "(?:\\n|$)"` pops at EOL and does not leak to next line!
+            let (_, st_after_comment) = bloodpad.textmate.tokenize_line(state.grammars[g_go], "// a comment", bloodpad.textmate.LineState.initial())
+            assert st_after_comment.stack.is_empty()
+            // Verify `begin`/`while` C# `///` XML doc comments stay active across `///` lines and pop cleanly on code lines!
+            let (doc_sp1, doc_st1) = bloodpad.textmate.tokenize_line(state.grammars[g_cs], "/// <summary>Doc</summary>", bloodpad.textmate.LineState.initial())
+            assert doc_st1.stack.len() == 1u64
+            assert doc_sp1.len() >= 2u64
+            let (cs_spans, doc_st2) = bloodpad.textmate.tokenize_line(state.grammars[g_cs], "public async class Demo", doc_st1)
+            assert doc_st2.stack.is_empty()
+            assert cs_spans.len() >= 3u64 && (cs_spans[0].role is .Keyword)
+
+            // Re-loading the same scopeName replaces in-place instead of duplicating
+            let loaded2 = bloodpad.config.load_grammars_from_dir(mut state, root_path)
+            assert loaded2 == 4u64
+            assert state.grammars.len() == before_n + 1u64
+            assert !state.grammars[g_zig].is_builtin
+            // Built-in grammar cannot be removed; user-installed Zig grammar removes cleanly
+            assert bloodpad.config.remove_installed_grammar(mut state, "source.blood").is_err()
+            assert bloodpad.config.remove_installed_grammar(mut state, "source.zig").is_ok()
+            assert state.grammars.len() == before_n
+
+            // Drag-and-drop file handling: dropping a code file opens it once and focuses on re-drop;
+            // dropping a `.tmLanguage.json` grammar installs & loads it directly.
+            let sample_go_path = std.path.join(root_path, "dropped.go")
+            std.sys.write_text(sample_go_path, "package main\nfunc main() {}\n")?
+            let tabs_before = state.tabs.len()
+            assert bloodpad.gui.handle_dropped_file(mut state, sample_go_path)
+            assert state.tabs.len() == tabs_before + 1u64
+            assert state.tabs[state.active_tab].title == "dropped.go"
+            assert state.grammars[state.tabs[state.active_tab].grammar_idx].scope_name == "source.go"
+            // Re-dropping the same file switches to it without creating a duplicate tab
+            bloodpad.state.reduce(mut state, .SelectTab { idx: 0u64 })
+            assert bloodpad.gui.handle_dropped_file(mut state, sample_go_path)
+            assert state.tabs.len() == tabs_before + 1u64
+            assert state.tabs[state.active_tab].title == "dropped.go"
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        tmp.close()?
+        assert ok
+    }
+}
+
+test "pure-Blood GitHub Linguist catalog parses .gitmodules, grammars.yml, languages.yml and searches entries" {
+    let gm = r##"[submodule "vendor/grammars/Zig"]
+	path = vendor/grammars/Zig
+	url = https://github.com/ziglang/sublime-zig-language.git
+[submodule "vendor/grammars/Odin"]
+	path = vendor/grammars/Odin
+	url = https://github.com/odin-lang/sublime-odin
+"##
+    let gy = r##"vendor/grammars/Zig:
+- source.zig
+vendor/grammars/Odin:
+- source.odin
+"##
+    let ly = r##"Zig:
+  type: programming
+  extensions:
+  - .zig
+  - .zon
+  tm_scope: source.zig
+Odin:
+  type: programming
+  extensions:
+  - .odin
+  tm_scope: source.odin
+Plain:
+  type: prose
+  tm_scope: none
+"##
+    let mods = bloodpad.linguist.parse_gitmodules(gm)
+    assert mods.len() == 2u64
+    let scopes = bloodpad.linguist.parse_grammars_yml(gy)
+    assert scopes.len() == 2u64
+    let langs = bloodpad.linguist.parse_languages_yml(ly, scopes, mods)
+    assert langs.len() == 2u64
+    assert langs[0].name == "Zig"
+    assert langs[0].scope_name == "source.zig"
+    assert langs[0].repo_url == "https://github.com/ziglang/sublime-zig-language"
+    assert langs[1].name == "Odin"
+
+    let merged = bloodpad.linguist.merge_catalogs(bloodpad.linguist.curated_catalog(), langs)
+    assert merged.len() > 40u64
+    // Built-in scopes (like C#, Go, Python, HTML, YAML) must never appear in the installable catalog
+    for mi in 0u64..merged.len() {
+        assert !bloodpad.textmate.is_builtin_scope(merged[mi].scope_name)
+    }
+    let tsv = bloodpad.linguist.encode_catalog_tsv(merged.view_of())
+    let back = bloodpad.linguist.decode_catalog_tsv(tsv)
+    assert back.len() == merged.len()
+    let odin_idx = bloodpad.linguist.find_best_entry(back.view_of(), "odin")
+    assert odin_idx.is_some()
+}
+
+test "Tier 3.2: Symbol Outline extraction across Blood, Python, Markdown, filter/sort, and fold auto-unfold jump" {
+    let st = bloodpad.state.initial_state()
+    bloodpad.state.reduce(mut st, .ToggleOutlineSidebar)
+    assert st.outline_open
+    assert st.outline_symbols.len() >= 3u64
+
+    // Active symbol tracking
+    let act = bloodpad.outline.active_symbol_index(st.outline_symbols.view_of(), 25u64)
+    assert act.is_some()
+
+    // Filter and A-Z sort
+    let sorted = bloodpad.outline.filter_and_sort_outline(st.outline_symbols.view_of(), "", true)
+    assert sorted.len() == st.outline_symbols.len()
+
+    // Block comments are ignored & Python / Markdown extract cleanly
+    let py_src = "class Worker:\n    def run(self):\n        return 1\ndef helper():\n    pass\n"
+    let py_buf = bloodpad.buffer.TextBuffer.from_str(py_src)
+    let py_g = bloodpad.textmate.detect_grammar_index(st.grammars.view_of(), "worker.py")
+    let py_out = bloodpad.outline.extract_outline(mut py_buf, st.grammars[py_g], 1000u64)
+    assert py_out.symbols.len() == 3u64
+    assert py_out.symbols[0].name == "Worker" && (py_out.symbols[0].kind is .Class)
+    assert py_out.symbols[1].name == "run" && (py_out.symbols[1].kind is .Method)
+    assert py_out.symbols[2].name == "helper" && (py_out.symbols[2].kind is .Function)
+
+    let md_src = "# Title\n```python\ndef fake(): pass\n```\n## Section Two\n### Deep\n"
+    let md_buf = bloodpad.buffer.TextBuffer.from_str(md_src)
+    let md_g = bloodpad.textmate.detect_grammar_index(st.grammars.view_of(), "doc.md")
+    let md_out = bloodpad.outline.extract_outline(mut md_buf, st.grammars[md_g], 1000u64)
+    assert md_out.symbols.len() == 3u64
+    assert md_out.symbols[0].name == "Title" && md_out.symbols[0].depth == 0u8
+    assert md_out.symbols[1].name == "Section Two" && md_out.symbols[1].depth == 1u8
+    assert md_out.symbols[2].name == "Deep" && md_out.symbols[2].depth == 2u8
+
+    // Jumping to a symbol inside a folded block automatically unfolds it
+    bloodpad.state.reduce(mut st, .FoldAll)
+    assert !st.tabs[0].folded_starts.is_empty()
+    let target_ln = st.outline_symbols[st.outline_symbols.len() - 1u64].line
+    bloodpad.state.reduce(mut st, .OutlineJumpTo { line: target_ln, col: 0u64 })
+    let (cln, _) = st.tabs[0].buf.offset_to_line_col(st.tabs[0].cursor)
+    assert cln == target_ln
+}

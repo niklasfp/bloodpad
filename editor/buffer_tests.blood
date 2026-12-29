@@ -1,0 +1,414 @@
+/// Piece-table, 64 KiB paged backend, zero-alloc `@budget`, and `pkg/verify` buffer conformance tests.
+namespace bloodpad.buffer_tests
+
+// =============================================================================
+// 1. Piece Table Equivalence, UTF-8, Line Index & Undo/Redo Tests
+// =============================================================================
+
+priv fn ref_insert(s: str, off: u64, ins: str) -> str {
+    let a: view str = s[0u64..off]
+    let b: view str = s[off..s.len()]
+    "${a.to_owned()}$ins${b.to_owned()}"
+}
+
+priv fn ref_delete(s: str, lo: u64, hi: u64) -> str {
+    let a: view str = s[0u64..lo]
+    let b: view str = s[hi..s.len()]
+    "${a.to_owned()}${b.to_owned()}"
+}
+
+priv fn buf_to_str(b: bloodpad.buffer.TextBuffer) -> str {
+    let raw = b.read_range_cached(0u64, b.total_bytes)
+    bloodpad.buffer.bytes_to_utf8_lossy(raw.view_of())
+}
+
+test "piece table matches reference string across inserts, deletes, coalescing, undo and redo" {
+    let init = "alpha\nbeta\ngamma\ndelta\n"
+    let buf = bloodpad.buffer.TextBuffer.from_str(init)
+    let model = init.clone()
+    assert buf_to_str(buf) == model
+    assert buf.total_lines == 5u64
+    assert buf.line_text(0u64) == "alpha"
+    assert buf.line_text(2u64) == "gamma"
+    assert buf.line_text(4u64) == ""
+
+    // Sequential single-char typing coalesces in both pieces and undo stack.
+    buf.insert_str(5u64, "!", 5u64, 6u64)
+    buf.insert_str(6u64, "?", 6u64, 7u64)
+    model = ref_insert(model, 5u64, "!?")
+    assert buf_to_str(buf) == model
+    assert buf.undo_stack.len() == 1u64
+
+    // Multi-line insert in the middle
+    buf.insert_str(13u64, "\ninserted_1\ninserted_2", 13u64, 34u64)
+    model = ref_insert(model, 13u64, "\ninserted_1\ninserted_2")
+    assert buf_to_str(buf) == model
+    assert buf.total_lines == 7u64
+
+    // Delete spanning across Original + Add pieces
+    buf.delete_range(4u64, 18u64, 18u64, 4u64)
+    model = ref_delete(model, 4u64, 18u64)
+    assert buf_to_str(buf) == model
+
+    // Replace range
+    buf.replace_range(0u64, 4u64, "OMEGA", 4u64, 5u64)
+    model = ref_insert(ref_delete(model, 0u64, 4u64), 0u64, "OMEGA")
+    assert buf_to_str(buf) == model
+
+    // Offset <-> (line, col) roundtrip for every byte in document
+    for off in 0u64..=buf.total_bytes {
+        let (ln, col) = buf.offset_to_line_col(off)
+        let back = buf.line_col_to_offset(ln, col)
+        assert back == off
+    }
+
+    // Full undo back to initial text, then redo back to final text
+    let steps: u64 = 0u64
+    while buf.undo().is_some() {
+        steps += 1u64
+    }
+    assert steps == 4u64
+    assert buf_to_str(buf) == init
+
+    while buf.redo().is_some() {}
+    assert buf_to_str(buf) == model
+}
+
+// =============================================================================
+// 2. Large-File Paged Backend (64 KiB LRU, Checkpoints, Regex Search, Atomic Save)
+// =============================================================================
+
+test "paged large-file backend indexes checkpoints, jumps mid-file, edits, searches regex, and saves atomically" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_large") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try {
+                tmp.close()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+
+        let src_path = std.path.join(tmp.path(), "big_2mb.log")
+        let out_path = std.path.join(tmp.path(), "big_2mb_saved.log")
+
+        // Generate 2 MiB structured log (~16,000+ lines) and force paged mode with 256 KiB threshold.
+        let (bytes, lines) = bloodpad.samples.generate_large_log_file(src_path, 2u64) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        assert bytes >= 2_000_000u64
+        assert lines >= 10_000u64
+
+        let buf = bloodpad.buffer.TextBuffer.open_file_with_threshold(src_path, 262_144u64) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        assert buf.is_paged()
+        assert buf.total_bytes == bytes
+        assert buf.total_lines == lines + 1u64
+        assert buf.orig_checkpoints.len() >= 15u64
+        assert buf.cached_pages() == 1u64
+
+        // Jump straight to line 10,000 via sparse checkpoints + LRU page cache
+        let target_ln: u64 = 10_000u64
+        buf.prefetch_viewport(target_ln, 40u64)
+        let ln_txt = buf.line_text(target_ln)
+        assert ln_txt.contains("seq=10000 ")
+        assert buf.cached_pages() <= bloodpad.buffer.MAX_CACHED_PAGES
+
+        // Insert edit right at line 10,000 in O(1) without loading file into RAM
+        let off = buf.line_start_offset(target_ln)
+        let marker = "2026-12-27T19:00:00.000Z ERROR [paged-edit] marker=\"BLOODPAD_OK\"\n"
+        buf.insert_str(off, marker, off, off + marker.len())
+        assert buf.pieces.len() == 3u64
+        assert buf.total_bytes == bytes + marker.len()
+        assert buf.line_text(target_ln).contains("BLOODPAD_OK")
+        assert buf.line_text(target_ln + 1u64).contains("seq=10000 ")
+
+        // Streaming regex search finds both the inserted marker and original ERROR lines
+        let hit_marker = bloodpad.buffer.search_buffer(
+            mut buf,
+            "BLOODPAD_OK",
+            bloodpad.buffer.SearchOptions { case_sensitive: true },
+            100u64,
+        )
+        assert hit_marker.error.is_empty()
+        assert hit_marker.hits.len() == 1u64
+        assert hit_marker.hits[0].line == target_ln
+
+        let hit_errors = bloodpad.buffer.search_buffer(
+            mut buf,
+            "ERROR \\[worker-[0-9]+\\]",
+            bloodpad.buffer.SearchOptions { use_regex: true },
+            500u64,
+        )
+        assert hit_errors.error.is_empty()
+        assert hit_errors.hits.len() >= 100u64
+
+        // Streaming atomic save preserves exact edited byte length & content
+        let save_ok = try {
+            buf.save_atomic(out_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert save_ok
+        let saved_st = std.sys.Fs.lstat(out_path) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        assert saved_st.len == bytes + marker.len()
+
+        let reopened = bloodpad.buffer.TextBuffer.open_file_with_threshold(out_path, 262_144u64) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        reopened.prefetch_viewport(target_ln, 10u64)
+        assert reopened.line_text(target_ln).contains("BLOODPAD_OK")
+        assert reopened.line_text(target_ln + 1u64).contains("seq=10000 ")
+    }
+}
+
+// =============================================================================
+// 5. Zero-Allocation Hot-Path Budget Proof (`@budget(max_heap_allocs: 0)`)
+// =============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hot_paths(sample: [u8]) -> u64 {
+    let nl = bloodpad.buffer.count_newlines(sample)
+    let eol = bloodpad.buffer.detect_eol(sample)
+    let r1 = bloodpad.textmate.scope_to_role("keyword.control.blood")
+    let r2 = bloodpad.textmate.scope_to_role("comment.block.ts")
+    let bonus: u64 = if eol is .Lf && r1 is .Keyword && r2 is .Comment { 1u64 } else { 0u64 }
+    nl + bonus
+}
+
+test "hot-path newline counter, EOL detector, and TextMate scope matcher allocate zero heap bytes" {
+    let sample = std.bytes.of_str("fn a() {}\nfn b() {}\nfn c() {}\n")
+    let res = zero_alloc_hot_paths(sample.view_of())
+    assert res == 4u64
+}
+
+// =============================================================================
+// 8. `pkg/verify` Formal Conformance Proof for Piece Table + Undo/Redo Engine
+// =============================================================================
+
+@derive(Eq, Hash, Show)
+pub struct BufModelState {
+    pub text: str
+    pub has_undo: bool
+    pub prev_text: str
+    pub has_redo: bool
+    pub next_text: str
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BufAct {
+    InsertFront
+    InsertNewlineEnd
+    DeleteFirst
+    Undo
+    Redo
+}
+
+@derive(Copy)
+pub struct BufModel {}
+
+impl verify.Named<BufAct> for BufModel {
+    fn action_name(_m: BufModel, a: BufAct) -> str {
+        match a {
+            .InsertFront => "insert_front"
+            .InsertNewlineEnd => "insert_nl_end"
+            .DeleteFirst => "delete_first"
+            .Undo => "undo"
+            .Redo => "redo"
+        }
+    }
+}
+
+impl verify.Model<BufModelState, BufAct> for BufModel {
+    fn init(_m: BufModel, mut out: Vec<BufModelState>) {
+        out.push(BufModelState {
+            text: "ab"
+            has_undo: false
+            prev_text: ""
+            has_redo: false
+            next_text: ""
+        })
+    }
+
+    fn actions(_m: BufModel, s: BufModelState, mut out: Vec<BufAct>) {
+        if !s.has_undo && s.text.len() < 4u64 {
+            out.push(.InsertFront)
+            out.push(.InsertNewlineEnd)
+        }
+        if !s.has_undo && s.text.len() > 0u64 {
+            out.push(.DeleteFirst)
+        }
+        if s.has_undo {
+            out.push(.Undo)
+        }
+        if s.has_redo {
+            out.push(.Redo)
+        }
+    }
+
+    fn step(_m: BufModel, s: BufModelState, a: BufAct) -> Option<BufModelState> {
+        match a {
+            .InsertFront => {
+                if s.has_undo || s.text.len() >= 4u64 { return .None }
+                .Some(BufModelState {
+                    text: "x${s.text}"
+                    has_undo: true
+                    prev_text: s.text.clone()
+                    has_redo: false
+                    next_text: ""
+                })
+            }
+            .InsertNewlineEnd => {
+                if s.has_undo || s.text.len() >= 4u64 { return .None }
+                .Some(BufModelState {
+                    text: "${s.text}\n"
+                    has_undo: true
+                    prev_text: s.text.clone()
+                    has_redo: false
+                    next_text: ""
+                })
+            }
+            .DeleteFirst => {
+                if s.has_undo || s.text.len() == 0u64 { return .None }
+                let rest_v: view str = s.text[1u64..s.text.len()]
+                .Some(BufModelState {
+                    text: rest_v.to_owned()
+                    has_undo: true
+                    prev_text: s.text.clone()
+                    has_redo: false
+                    next_text: ""
+                })
+            }
+            .Undo => {
+                if !s.has_undo { return .None }
+                .Some(BufModelState {
+                    text: s.prev_text.clone()
+                    has_undo: false
+                    prev_text: ""
+                    has_redo: true
+                    next_text: s.text.clone()
+                })
+            }
+            .Redo => {
+                if !s.has_redo { return .None }
+                .Some(BufModelState {
+                    text: s.next_text.clone()
+                    has_undo: true
+                    prev_text: s.text.clone()
+                    has_redo: false
+                    next_text: ""
+                })
+            }
+        }
+    }
+
+    fn check(_m: BufModel, s: BufModelState, mut broken: Vec<verify.FailureId>) {
+        if s.text.len() > 4u64 {
+            broken.push(verify.FailureId.invariant("buffer", .Custom("len_oob")))
+        }
+        if s.has_undo && s.has_redo {
+            broken.push(verify.FailureId.invariant("buffer", .Custom("dual_stack_depth1")))
+        }
+    }
+}
+
+pub struct RealBufSut {
+    pub buf: bloodpad.buffer.TextBuffer
+    pub shadow_prev: str
+    pub shadow_next: str
+}
+
+impl verify.Sut<BufModelState, BufAct> for RealBufSut {
+    fn reset(mut sut: RealBufSut) {
+        sut.buf = bloodpad.buffer.TextBuffer.from_str("ab")
+        sut.shadow_prev = ""
+        sut.shadow_next = ""
+    }
+
+    fn apply(mut sut: RealBufSut, a: BufAct) fails { verify.Refused } {
+        let cur = buf_to_str(sut.buf)
+        match a {
+            .InsertFront => {
+                if !sut.buf.undo_stack.is_empty() || sut.buf.total_bytes >= 4u64 { fail verify.Refused {} }
+                sut.shadow_prev = cur
+                sut.shadow_next = ""
+                sut.buf.insert_str(0u64, "x", 0u64, 1u64)
+            }
+            .InsertNewlineEnd => {
+                if !sut.buf.undo_stack.is_empty() || sut.buf.total_bytes >= 4u64 { fail verify.Refused {} }
+                sut.shadow_prev = cur
+                sut.shadow_next = ""
+                let end_off = sut.buf.total_bytes
+                sut.buf.insert_str(end_off, "\n", end_off, end_off + 1u64)
+            }
+            .DeleteFirst => {
+                if !sut.buf.undo_stack.is_empty() || sut.buf.total_bytes == 0u64 { fail verify.Refused {} }
+                sut.shadow_prev = cur
+                sut.shadow_next = ""
+                sut.buf.delete_range(0u64, 1u64, 1u64, 0u64)
+            }
+            .Undo => {
+                if sut.buf.undo().is_none() { fail verify.Refused {} }
+                sut.shadow_next = cur
+                sut.shadow_prev = ""
+            }
+            .Redo => {
+                if sut.buf.redo().is_none() { fail verify.Refused {} }
+                sut.shadow_prev = cur
+                sut.shadow_next = ""
+            }
+        }
+        // Assert line count and offset<->(line,col) bijection hold on EVERY single transition!
+        let txt = buf_to_str(sut.buf)
+        let nl = bloodpad.buffer.count_newlines(std.bytes.of_str(txt).view_of())
+        assert sut.buf.total_lines == nl + 1u64
+        for off in 0u64..=sut.buf.total_bytes {
+            let (ln, col) = sut.buf.offset_to_line_col(off)
+            assert sut.buf.line_col_to_offset(ln, col) == off
+        }
+    }
+
+    fn observe(sut: RealBufSut) -> BufModelState {
+        BufModelState {
+            text: buf_to_str(sut.buf)
+            has_undo: !sut.buf.undo_stack.is_empty()
+            prev_text: sut.shadow_prev.clone()
+            has_redo: !sut.buf.redo_stack.is_empty()
+            next_text: sut.shadow_next.clone()
+        }
+    }
+}
+
+test "pkg/verify formal piece-table conformance proves exact byte and line-index bijection across all reachable edits" {
+    let sp = verify.spec<BufModel, BufModelState, BufAct>(BufModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "bloodpad_piece_table", deadlock: true })
+    assert space.states_len() >= 6u64
+    let sut = RealBufSut {
+        buf: bloodpad.buffer.TextBuffer.from_str("ab")
+        shadow_prev: ""
+        shadow_next: ""
+    }
+    sp.conform(space, mut sut, verify.ConformOptions { name: "bloodpad_piece_table_conform" })
+}

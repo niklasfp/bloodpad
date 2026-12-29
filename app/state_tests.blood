@@ -1,0 +1,853 @@
+/// Tests for reducer, navigation, settings/session restore, `pkg/verify` state model, Command Palette, Lua macros, and Workspace tree.
+namespace bloodpad.state_tests
+
+priv fn buf_to_str(b: bloodpad.buffer.TextBuffer) -> str {
+    let raw = b.read_range_cached(0u64, b.total_bytes)
+    bloodpad.buffer.bytes_to_utf8_lossy(raw.view_of())
+}
+
+// =============================================================================
+// 4. Editor Reducer Features (Find/Replace Regex, Bookmarks, Auto-Indent, Brackets)
+// =============================================================================
+
+test "editor reducer supports auto-indent, duplicate line, toggle comment, bookmarks, and regex replace" {
+    let s = bloodpad.state.state_with_tab("test.blood", "", bloodpad.buffer.TextBuffer.from_str("fn main() {\n    let x = 1\n}\n"))
+
+    // Matching brackets on line 0 (`{` at col 10 matches `}` at line 2 col 0)
+    bloodpad.state.reduce(mut s, .ClickPosition { line: 0u64, col: 10u64, extend: false })
+    let br = bloodpad.state.find_matching_bracket(s.tabs[0])
+    assert br.is_some()
+
+    // Auto-indent on Enter from indented line 1
+    bloodpad.state.reduce(mut s, .ClickPosition { line: 1u64, col: 13u64, extend: false })
+    bloodpad.state.reduce(mut s, .InsertNewline)
+    bloodpad.state.reduce(mut s, .InsertText { text: "let y = 2" })
+    assert s.tabs[0].buf.line_text(2u64) == "    let y = 2"
+
+    // Toggle line comment (`Cmd+/`) adds and removes `// `
+    bloodpad.state.reduce(mut s, .ToggleLineComment)
+    assert s.tabs[0].buf.line_text(2u64) == "    // let y = 2"
+    bloodpad.state.reduce(mut s, .ToggleLineComment)
+    assert s.tabs[0].buf.line_text(2u64) == "    let y = 2"
+
+    // Duplicate line (`Cmd+D`)
+    bloodpad.state.reduce(mut s, .DuplicateLine)
+    assert s.tabs[0].buf.line_text(3u64) == "    let y = 2"
+
+    // Bookmarks toggle & cycling
+    bloodpad.state.reduce(mut s, .ToggleBookmark { line: 0u64 })
+    bloodpad.state.reduce(mut s, .ToggleBookmark { line: 3u64 })
+    assert bloodpad.state.is_bookmarked(s.tabs[0], 0u64)
+    assert bloodpad.state.is_bookmarked(s.tabs[0], 3u64)
+    bloodpad.state.reduce(mut s, .ClickPosition { line: 1u64, col: 0u64, extend: false })
+    bloodpad.state.reduce(mut s, .NextBookmark)
+    let (bln, _) = s.tabs[0].buf.offset_to_line_col(s.tabs[0].cursor)
+    assert bln == 3u64
+
+    // Regex Find & Replace All
+    bloodpad.state.reduce(mut s, .OpenFind { with_replace: true })
+    bloodpad.state.reduce(mut s, .ToggleFindRegex)
+    bloodpad.state.reduce(mut s, .SetFindQuery { text: "let [xy]" })
+    assert s.tabs[0].find_hits.len() == 3u64
+    bloodpad.state.reduce(mut s, .SetReplaceText { text: "const z" })
+    bloodpad.state.reduce(mut s, .ReplaceAll)
+    assert s.tabs[0].buf.line_text(1u64) == "    const z = 1"
+    assert s.tabs[0].buf.line_text(2u64) == "    const z = 2"
+
+    // Move line down/up, SelectLine, Menus, Categorized Settings, Word Wrap & Horizontal scroll
+    bloodpad.state.reduce(mut s, .ClickPosition { line: 1u64, col: 4u64, extend: false })
+    bloodpad.state.reduce(mut s, .MoveLineDown)
+    assert s.tabs[0].buf.line_text(1u64) == "    const z = 2"
+    assert s.tabs[0].buf.line_text(2u64) == "    const z = 1"
+    bloodpad.state.reduce(mut s, .MoveLineUp)
+    assert s.tabs[0].buf.line_text(1u64) == "    const z = 1"
+
+    bloodpad.state.reduce(mut s, .SelectLine)
+    assert bloodpad.state.has_selection(s.tabs[0])
+
+    bloodpad.state.reduce(mut s, .ToggleMenu { id: .File })
+    assert s.open_menu is .File
+    bloodpad.state.reduce(mut s, .OpenSettings)
+    assert s.open_menu is .None
+    assert s.modal is .Settings
+    bloodpad.state.reduce(mut s, .SelectSettingsCategory { cat: .LargeFiles })
+    bloodpad.state.reduce(mut s, .SetPagedThresholdMb { mb: 16u64 })
+    assert s.settings.paged_threshold_mb == 16u64
+    bloodpad.state.reduce(mut s, .CloseModal)
+
+    // Horizontal scroll clamps to real content width (never scrolling into empty void)
+    bloodpad.state.reduce(mut s, .ScrollToCol { col: 24u64 })
+    assert s.tabs[0].scroll_col == 0u64
+    let long_s = bloodpad.state.initial_state()
+    bloodpad.state.reduce(mut long_s, .SelectTab { idx: 2u64 })
+    bloodpad.state.reduce(mut long_s, .SetViewportCols { cols: 40u64 })
+    bloodpad.state.reduce(mut long_s, .ScrollToCol { col: 12u64 })
+    assert long_s.tabs[2].scroll_col == 12u64
+    let max_c = bloodpad.state.max_scroll_col(long_s.tabs[2], 40u64)
+    assert max_c > 20u64
+    bloodpad.state.reduce(mut long_s, .ScrollToCol { col: 999u64 })
+    assert long_s.tabs[2].scroll_col == max_c
+    bloodpad.state.reduce(mut long_s, .ToggleWordWrap)
+    assert long_s.word_wrap
+    assert long_s.tabs[2].scroll_col == 0u64
+
+    // Five-Pen highlighter marks caret word, toggles off on repeat, and clears cleanly
+    bloodpad.state.reduce(mut s, .ClickPosition { line: 1u64, col: 6u64, extend: false })
+    bloodpad.state.reduce(mut s, .MarkPenAtCursor { pen: 0u64 })
+    assert s.pens[0] == "const"
+    bloodpad.state.reduce(mut s, .MarkPenAtCursor { pen: 0u64 })
+    assert s.pens[0].is_empty()
+    bloodpad.state.reduce(mut s, .MarkPenAtCursor { pen: 2u64 })
+    assert s.pens[2] == "const"
+    bloodpad.state.reduce(mut s, .ClearAllPens)
+    assert s.pens[2].is_empty()
+}
+
+test "non-Vim cursor navigation supports word, camelCase/snake_case subword, Smart Home, and word/line deletion" {
+    let s = bloodpad.state.state_with_tab(
+        "nav.cs",
+        "",
+        bloodpad.buffer.TextBuffer.from_str("    public readonly EventBusModel max_cached_pages = 32;\nsecond line\n"),
+    )
+    // Smart Home toggles between indent col 4 and col 0
+    bloodpad.state.reduce(mut s, .ClickPosition { line: 0u64, col: 15u64, extend: false })
+    bloodpad.state.reduce(mut s, .MoveLineHome { extend: false })
+    assert s.tabs[0].cursor == 4u64
+    bloodpad.state.reduce(mut s, .MoveLineHome { extend: false })
+    assert s.tabs[0].cursor == 0u64
+    bloodpad.state.reduce(mut s, .MoveLineHome { extend: false })
+    assert s.tabs[0].cursor == 4u64
+
+    // Word-right steps word by word (`public`, `readonly`, `EventBusModel`)
+    bloodpad.state.reduce(mut s, .MoveWordRight { extend: false })
+    assert s.tabs[0].cursor == 10u64
+    bloodpad.state.reduce(mut s, .MoveWordRight { extend: false })
+    assert s.tabs[0].cursor == 19u64
+    bloodpad.state.reduce(mut s, .MoveWordRight { extend: false })
+    assert s.tabs[0].cursor == 33u64
+
+    // Subword-left steps through PascalCase `Event|Bus|Model`
+    bloodpad.state.reduce(mut s, .MoveSubwordLeft { extend: false })
+    assert s.tabs[0].cursor == 28u64 // before `Model`
+    bloodpad.state.reduce(mut s, .MoveSubwordLeft { extend: false })
+    assert s.tabs[0].cursor == 25u64 // before `Bus`
+    bloodpad.state.reduce(mut s, .MoveSubwordLeft { extend: false })
+    assert s.tabs[0].cursor == 20u64 // before `Event`
+
+    // Subword-right across snake_case `max_cached_pages`
+    bloodpad.state.reduce(mut s, .ClickPosition { line: 0u64, col: 34u64, extend: false })
+    bloodpad.state.reduce(mut s, .MoveSubwordRight { extend: false })
+    assert s.tabs[0].cursor == 37u64 // after `max`
+    bloodpad.state.reduce(mut s, .MoveSubwordRight { extend: false })
+    assert s.tabs[0].cursor == 44u64 // after `cached`
+
+    // DeleteWordLeft removes `cached` (`max__pages` -> wait: `max_` + `_pages`)
+    bloodpad.state.reduce(mut s, .ClickPosition { line: 0u64, col: 10u64, extend: false })
+    bloodpad.state.reduce(mut s, .DeleteWordLeft)
+    assert s.tabs[0].buf.line_text(0u64).starts_with("     readonly")
+    bloodpad.state.reduce(mut s, .DeleteToLineEnd)
+    assert s.tabs[0].buf.line_text(0u64) == "    "
+    bloodpad.state.reduce(mut s, .DeleteToLineStart)
+    assert s.tabs[0].buf.line_text(0u64) == ""
+
+    // Keybinding settings persist & toggle Smart Home behavior cleanly
+    bloodpad.state.reduce(mut s, .SetKeymapProfile { profile: .PcStandard })
+    assert s.settings.keymap_profile is .PcStandard
+    bloodpad.state.reduce(mut s, .ToggleSmartHome)
+    assert !s.settings.smart_home
+    bloodpad.state.reduce(mut s, .ToggleSubwordNavigation)
+    assert !s.settings.subword_navigation
+    bloodpad.state.reduce(mut s, .ToggleMacosEmacsCtrl)
+    assert !s.settings.macos_emacs_ctrl
+}
+
+test "persistent settings JSON encodes and restores themes, typography, large-file thresholds, and recent files" {
+    let s = bloodpad.state.initial_state()
+    bloodpad.state.reduce(mut s, .SetTheme { id: .PlasticBlood })
+    bloodpad.state.reduce(mut s, .SetTabSize { size: 2u64 })
+    bloodpad.state.reduce(mut s, .SetPagedThresholdMb { mb: 16u64 })
+    bloodpad.state.reduce(mut s, .SetCursorStyle { style: .Block })
+    bloodpad.state.reduce(mut s, .ToggleWordWrap)
+    bloodpad.state.reduce(mut s, .OpenFileLoaded {
+        title: "alpha.blood"
+        path: "/tmp/alpha.blood"
+        buf: bloodpad.buffer.TextBuffer.from_str("pub fn a() {}\n")
+    })
+    bloodpad.state.reduce(mut s, .OpenFileLoaded {
+        title: "beta.ts"
+        path: "/tmp/beta.ts"
+        buf: bloodpad.buffer.TextBuffer.from_str("export const b = 1;\n")
+    })
+
+    let snap = bloodpad.config.snapshot_from_state(s)
+    let json = bloodpad.config.encode_json(snap)
+    assert json.contains("plastic-blood")
+    assert json.contains("/tmp/beta.ts")
+
+    let decoded = bloodpad.config.decode_json(json)
+    let .Ok(ps) = move decoded else {
+        assert false
+        return
+    }
+    let s2 = bloodpad.state.initial_state()
+    bloodpad.config.apply_to_state(mut s2, ps)
+    assert s2.theme is .PlasticBlood
+    assert s2.settings.tab_size == 2u64
+    assert s2.settings.paged_threshold_mb == 16u64
+    assert s2.settings.cursor_style is .Block
+    assert s2.word_wrap
+    assert s2.recent_files.len() == 2u64
+    assert s2.recent_files[0] == "/tmp/beta.ts"
+    assert s2.recent_files[1] == "/tmp/alpha.blood"
+    bloodpad.state.reduce(mut s2, .ClearRecentFiles)
+    assert s2.recent_files.is_empty()
+}
+
+// =============================================================================
+// 7. `pkg/verify` Formal Verification: BFS Safety, Tarjan Liveness, Conformance & Mutation Gate
+// =============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub struct PadState {
+    pub tab_count: u8
+    pub active_tab: u8
+    pub modal: bloodpad.model.ModalKind
+    pub find_open: bool
+    pub theme: bloodpad.theme.ThemeId
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PadAct {
+    NewTab
+    CloseActive
+    NextTab
+    ToggleFind
+    OpenGoTo
+    OpenLang
+    OpenScope
+    OpenSettings
+    CloseModal
+    CycleTheme
+}
+
+@derive(Copy)
+pub struct PadModel {
+    pub plant_oob_tab_bug: bool = false
+}
+
+impl verify.Named<PadAct> for PadModel {
+    fn action_name(_m: PadModel, a: PadAct) -> str {
+        match a {
+            .NewTab => "new_tab"
+            .CloseActive => "close_active"
+            .NextTab => "next_tab"
+            .ToggleFind => "toggle_find"
+            .OpenGoTo => "open_goto"
+            .OpenLang => "open_lang"
+            .OpenScope => "open_scope"
+            .OpenSettings => "open_settings"
+            .CloseModal => "close_modal"
+            .CycleTheme => "cycle_theme"
+        }
+    }
+}
+
+impl verify.Model<PadState, PadAct> for PadModel {
+    fn init(_m: PadModel, mut out: Vec<PadState>) {
+        out.push(PadState {
+            tab_count: 1u8
+            active_tab: 0u8
+            modal: .None
+            find_open: false
+            theme: .ObsidianDark
+        })
+    }
+
+    fn actions(_m: PadModel, s: PadState, mut out: Vec<PadAct>) {
+        if !(s.modal is .None) {
+            out.push(.CloseModal)
+            return
+        }
+        if s.tab_count < 3u8 { out.push(.NewTab) }
+        out.push(.CloseActive)
+        out.push(.NextTab)
+        out.push(.ToggleFind)
+        out.push(.OpenGoTo)
+        out.push(.OpenLang)
+        out.push(.OpenScope)
+        out.push(.OpenSettings)
+        out.push(.CycleTheme)
+    }
+
+    fn step(m: PadModel, s: PadState, a: PadAct) -> Option<PadState> {
+        if !(s.modal is .None) {
+            match a {
+                .CloseModal => return .Some(PadState { modal: .None, ..s })
+                _ => return .None
+            }
+        }
+        match a {
+            .NewTab => {
+                if s.tab_count >= 3u8 { return .None }
+                let nt = s.tab_count + 1u8
+                .Some(PadState { tab_count: nt, active_tab: nt - 1u8, ..s })
+            }
+            .CloseActive => {
+                if s.tab_count == 0u8 {
+                    .Some(PadState { tab_count: 0u8, active_tab: 0u8, find_open: false, ..s })
+                } else if s.tab_count == 1u8 {
+                    .Some(PadState { tab_count: 0u8, active_tab: 0u8, find_open: false, ..s })
+                } else {
+                    let nt = s.tab_count - 1u8
+                    let next_active = if m.plant_oob_tab_bug {
+                        s.active_tab
+                    } else if s.active_tab >= nt {
+                        nt - 1u8
+                    } else {
+                        s.active_tab
+                    }
+                    .Some(PadState { tab_count: nt, active_tab: next_active, ..s })
+                }
+            }
+            .NextTab => {
+                let na = if s.tab_count > 1u8 { (s.active_tab + 1u8) % s.tab_count } else { 0u8 }
+                .Some(PadState { active_tab: na, ..s })
+            }
+            .ToggleFind => {
+                if s.tab_count == 0u8 {
+                    .Some(PadState { find_open: false, ..s })
+                } else {
+                    .Some(PadState { find_open: !s.find_open, ..s })
+                }
+            }
+            .OpenGoTo => .Some(PadState { modal: .GoToLine, ..s })
+            .OpenLang => .Some(PadState { modal: .LanguagePicker, ..s })
+            .OpenScope => .Some(PadState { modal: .ScopeInspector, ..s })
+            .OpenSettings => .Some(PadState { modal: .Settings, ..s })
+            .CloseModal => .Some(PadState { modal: .None, ..s })
+            .CycleTheme => .Some(PadState { theme: s.theme.next(), ..s })
+        }
+    }
+
+    fn check(_m: PadModel, s: PadState, mut broken: Vec<verify.FailureId>) {
+        if s.tab_count > 3u8 {
+            broken.push(verify.FailureId.invariant("tabs", .Custom("tab_count_oob")))
+        }
+        if s.tab_count == 0u8 {
+            if s.active_tab != 0u8 {
+                broken.push(verify.FailureId.invariant("tabs", .Custom("active_tab_oob")))
+            }
+        } else if s.active_tab >= s.tab_count {
+            broken.push(verify.FailureId.invariant("tabs", .Custom("active_tab_oob")))
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PadPred {
+    ModalOpen
+    ModalClosed
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PadLaw {
+    DismissModal
+}
+
+impl verify.Temporal<PadState, PadAct, PadPred, PadLaw> for PadModel {
+    fn holds(_m: PadModel, p: PadPred, s: PadState) -> bool {
+        match p {
+            .ModalOpen => !(s.modal is .None)
+            .ModalClosed => s.modal is .None
+        }
+    }
+
+    fn law(_m: PadModel, a: PadAct) -> Option<PadLaw> {
+        match a {
+            .CloseModal => .Some(.DismissModal)
+            _ => .None
+        }
+    }
+
+    fn law_bit(_m: PadModel, _law: PadLaw) -> u8 { 0u8 }
+
+    fn properties(_m: PadModel, mut props: Vec<verify.Property<PadPred>>, mut fair: Vec<verify.Fairness<PadLaw>>) {
+        props.push(.LeadsTo { trigger: .ModalOpen, response: .ModalClosed })
+        fair.push(.Weak { law: .DismissModal })
+    }
+}
+
+pub struct RealPadSut {
+    pub app: bloodpad.model.EditorState
+}
+
+priv fn compact_pad_state() -> bloodpad.model.EditorState {
+    let st = bloodpad.state.state_with_tab("verify.blood", "", bloodpad.buffer.TextBuffer.from_str("fn ok() {}\n"))
+    move st
+}
+
+impl verify.Sut<PadState, PadAct> for RealPadSut {
+    fn reset(mut sut: RealPadSut) {
+        // Reset tabs/modal/find/theme in-place without recompiling all 18 regex grammars on every BFS edge!
+        let saved_grammars = std.mem.take(mut sut.app.grammars)
+        sut.app.tabs = [
+            bloodpad.model.TabDoc {
+                id: 1u64
+                title: "verify.blood"
+                path: ""
+                buf: bloodpad.buffer.TextBuffer.from_str("fn ok() {}\n")
+                grammar_idx: 0u64
+                cursor: 0u64
+                anchor: 0u64
+                preferred_col: 0u64
+                scroll_line: 0u64
+                scroll_px_acc: 0.0
+                scroll_col: 0u64
+                scroll_col_px_acc: 0.0
+                bookmarks: []
+                find_hits: []
+                find_truncated: false
+                find_active_idx: 0u64
+                find_error: ""
+                needs_prefetch: false
+                needs_paged_search: false
+                pending_goto_line: .None
+                pending_goto_col: 0u64
+                hl_rev: 0u64
+                hl_grammar: 9999u64
+                hl_first_line: 0u64
+                hl_count: 0u64
+                hl_valid: false
+                hl_lines: []
+                cursor_scope: "source.blood"
+            }
+        ]
+        sut.app.active_tab = 0u64
+        sut.app.next_tab_id = 2u64
+        sut.app.modal = .None
+        sut.app.find_open = false
+        sut.app.replace_open = false
+        sut.app.theme = .ObsidianDark
+        sut.app.grammars = move saved_grammars
+    }
+
+    fn apply(mut sut: RealPadSut, a: PadAct) fails { verify.Refused } {
+        if !(sut.app.modal is .None) {
+            match a {
+                .CloseModal => bloodpad.state.reduce(mut sut.app, .CloseModal)
+                _ => fail verify.Refused {}
+            }
+            return
+        }
+        match a {
+            .NewTab => {
+                if sut.app.tabs.len() >= 3u64 { fail verify.Refused {} }
+                bloodpad.state.reduce(mut sut.app, .NewTab)
+            }
+            .CloseActive => {
+                let idx = sut.app.active_tab
+                bloodpad.state.reduce(mut sut.app, .CloseTab { idx })
+            }
+            .NextTab => bloodpad.state.reduce(mut sut.app, .NextTab)
+            .ToggleFind => {
+                if sut.app.find_open {
+                    bloodpad.state.reduce(mut sut.app, .CloseFind)
+                } else {
+                    bloodpad.state.reduce(mut sut.app, .OpenFind { with_replace: false })
+                }
+            }
+            .OpenGoTo => bloodpad.state.reduce(mut sut.app, .OpenGoToLine)
+            .OpenLang => bloodpad.state.reduce(mut sut.app, .OpenLanguagePicker)
+            .OpenScope => bloodpad.state.reduce(mut sut.app, .OpenScopeInspector)
+            .OpenSettings => bloodpad.state.reduce(mut sut.app, .OpenSettings)
+            .CloseModal => bloodpad.state.reduce(mut sut.app, .CloseModal)
+            .CycleTheme => bloodpad.state.reduce(mut sut.app, .CycleTheme)
+        }
+    }
+
+    fn observe(sut: RealPadSut) -> PadState {
+        PadState {
+            tab_count: sut.app.tabs.len().to_u8()
+            active_tab: sut.app.active_tab.to_u8()
+            modal: sut.app.modal
+            find_open: sut.app.find_open
+            theme: sut.app.theme
+        }
+    }
+}
+
+test "pkg/verify formal model check proves BFS safety, deadlock freedom, Tarjan liveness, and real-reducer conformance" {
+    let sp = verify.spec<PadModel, PadState, PadAct>(PadModel {})
+
+    // Exhaustive BFS: (Home 0-tab×1 find + 6 tab/active combos×2 find = 13) × 5 modals × 13 themes = 845 states!
+    let space = sp.explore(verify.ExploreOptions { name: "bloodpad_ui", deadlock: true })
+    assert space.states_len() == 845u64
+
+    // Tarjan SCC temporal liveness proof: every open modal eventually closes.
+    sp.liveness(space, verify.LivenessOptions { name: "bloodpad_modal_liveness" })
+
+    // Formal conformance proof: replay every reachable edge against REAL `bloodpad.state.reduce`.
+    let sut = RealPadSut { app: compact_pad_state() }
+    sp.conform(space, mut sut, verify.ConformOptions { name: "bloodpad_reducer_conform" })
+}
+
+test "pkg/verify mutation gate confirms formal spec catches out-of-bounds active_tab bug on tab close" {
+    let mutant = verify.spec<PadModel, PadState, PadAct>(PadModel { plant_oob_tab_bug: true })
+    let explored = mutant.try_explore(verify.ExploreOptions { name: "bloodpad_mutant", deadlock: true })
+    verify.assert_all_break([
+        verify.breaks(
+            "oob_active_tab_on_close",
+            explored.verdict,
+            verify.BreakOptions {
+                op: .Some("tabs")
+                kind: .Some(.Custom("active_tab_oob"))
+            },
+        )
+    ])
+}
+
+test "Command Palette (Cmd+K / Ctrl+K) fuzzy filters themes, languages, commands, and :line jump" {
+    let state = bloodpad.state.initial_state()
+    bloodpad.state.reduce(mut state, .OpenCommandPalette)
+    assert state.modal is .CommandPalette
+    let all = bloodpad.state.filter_palette_commands(state, "")
+    assert all.len() >= 60u64
+
+    // Fuzzy subsequence search ("ghb" -> GitHub Black theme)
+    bloodpad.state.reduce(mut state, .SetPaletteQuery { text: "ghb" })
+    let gh_hits = bloodpad.state.filter_palette_commands(state, state.palette_query)
+    assert gh_hits.len() >= 1u64
+    assert gh_hits[0].category == "Theme"
+    bloodpad.state.reduce(mut state, .ConfirmModal)
+    assert state.modal is .None
+    assert state.theme is .GitHubBlack
+
+    // Reopen, filter languages ("csharp" / "c#"), navigate with arrows and run
+    bloodpad.state.reduce(mut state, .OpenCommandPalette)
+    bloodpad.state.reduce(mut state, .SetPaletteQuery { text: "syntax c#" })
+    let cs_hits = bloodpad.state.filter_palette_commands(state, state.palette_query)
+    assert cs_hits.len() >= 1u64
+    bloodpad.state.reduce(mut state, .PaletteExecuteSelected)
+    assert state.modal is .None
+    assert state.grammars[state.tabs[state.active_tab].grammar_idx].scope_name == "source.cs"
+
+    // Direct `:line` jump inside Command Palette
+    bloodpad.state.reduce(mut state, .OpenCommandPalette)
+    bloodpad.state.reduce(mut state, .SetPaletteQuery { text: ":12" })
+    bloodpad.state.reduce(mut state, .ConfirmModal)
+    assert state.modal is .None
+    let (ln, _) = state.tabs[state.active_tab].buf.offset_to_line_col(state.tabs[state.active_tab].cursor)
+    assert ln == 11u64
+
+    // Keyboard arrow wrap-around & Esc cancel
+    bloodpad.state.reduce(mut state, .OpenCommandPalette)
+    bloodpad.state.reduce(mut state, .SetPaletteQuery { text: "wrap" })
+    let wh = bloodpad.state.filter_palette_commands(state, state.palette_query)
+    assert wh.len() >= 1u64
+    bloodpad.state.reduce(mut state, .PaletteMoveSelection { delta: -1 })
+    assert state.palette_selected == wh.len() - 1u64
+    bloodpad.state.reduce(mut state, .CancelModal)
+    assert state.modal is .None
+
+    // Live ui.Scene end-to-end test: Cmd+K opens palette -> autofocuses palette_input ->
+    // real .Commit typing filters commands -> Down arrow moves selection -> Enter executes!
+    let live_sh = ui.FakeShell {}
+    let live_sc = ui.Scene.open<bloodpad.model.Msg>(4096u64, 1280.0, 800.0)
+    bloodpad.state.reduce(mut state, .SetViewportSize { w: 1280.0, h: 800.0 })
+    let _ = live_sc.step_with(state, mut live_sh, ui.OutlineText {}, bloodpad.gui.draw)
+    let pal_in_id = ui.key("root").child("modal_backdrop").child("palette_card").child("pal_hdr").child("palette_input")
+
+    // Open via global Cmd+K / Ctrl+K key chord
+    let pal_mods = if std.os.macos() { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }
+    live_sc.input_with(mut state, .Key { key: .Char { ch: 'k' }, mods: pal_mods }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert state.modal is .CommandPalette
+    let _ = live_sc.step_with(state, mut live_sh, ui.OutlineText {}, bloodpad.gui.draw)
+    // Apply exact post-step focus handoff used in run_desktop
+    live_sc.input_with(mut state, .Focus { id: pal_in_id }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert live_sc.eph.focus == pal_in_id
+    let _ = live_sc.step_with(state, mut live_sh, ui.OutlineText {}, bloodpad.gui.draw)
+
+    // Real typing directly into autofocused palette_input without clicking it
+    live_sc.input_with(mut state, .Commit { text: "theme", composed: false }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert state.palette_query == "theme"
+    let _ = live_sc.step_with(state, mut live_sh, ui.OutlineText {}, bloodpad.gui.draw)
+
+    // Arrow Down moves selection even while palette_input has focus, and Enter executes it!
+    live_sc.input_with(mut state, .Key { key: .Down, mods: ui.Mods {} }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert state.palette_selected == 1u64
+    let _ = live_sc.step_with(state, mut live_sh, ui.OutlineText {}, bloodpad.gui.draw)
+    live_sc.input_with(mut state, .Key { key: .Enter, mods: ui.Mods {} }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert state.modal is .None
+    assert state.theme is .GitHubBlack
+}
+
+test "session restore persists file-backed tabs, dirty untitled scratchpads, caret, scroll, bookmarks and grammar overrides" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_session") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        let cfg_dir = std.path.join(tmp.path(), "cfg")
+        let disk_file = std.path.join(tmp.path(), "notes.rs")
+        let disk_body = "fn main() {\n    let x = 42;\n    println!(\"{}\", x);\n}\n"
+        let wrote = try {
+            std.sys.Fs.write_atomic(disk_file, std.bytes.of_str(disk_body).view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert wrote
+
+        let st = bloodpad.state.initial_state()
+        // Tab 0: clean file-backed Rust tab with custom caret, scroll, and bookmarks
+        let disk_buf = bloodpad.buffer.TextBuffer.open_file(disk_file) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let rs_g = bloodpad.textmate.detect_grammar_index(st.grammars.view_of(), "notes.rs")
+        let tab0 = bloodpad.state.make_tab(10u64, "notes.rs", disk_file, move disk_buf, rs_g)
+        tab0.cursor = 16u64
+        tab0.anchor = 16u64
+        tab0.scroll_line = 2u64
+        tab0.scroll_col = 4u64
+        tab0.bookmarks = [0u64, 2u64]
+
+        // Tab 1: dirty untitled scratchpad with unsaved text, custom grammar override (JSON), CRLF, bookmark
+        let scratch_buf = bloodpad.buffer.TextBuffer.from_str("{\"hello\": \"world\"}\nline two\n")
+        scratch_buf.dirty = true
+        scratch_buf.eol = .CrLf
+        let json_g = bloodpad.textmate.detect_grammar_index(st.grammars.view_of(), "data.json")
+        let tab1 = bloodpad.state.make_tab(11u64, "scratch-pad.txt", "", move scratch_buf, json_g)
+        tab1.cursor = 9u64
+        tab1.anchor = 2u64
+        tab1.scroll_line = 1u64
+        tab1.bookmarks = [1u64]
+
+        st.tabs = [move tab0, move tab1]
+        st.active_tab = 1u64
+        st.next_tab_id = 12u64
+
+        assert bloodpad.config.save_session_to_dir(st, cfg_dir)
+        // Only the dirty/untitled tab should have a .bak file; clean disk file should not be duplicated.
+        assert !(std.sys.Fs.exists(std.path.join(std.path.join(cfg_dir, "backup"), "tab_10.bak"))?)
+        assert std.sys.Fs.exists(std.path.join(std.path.join(cfg_dir, "backup"), "tab_11.bak"))?
+
+        // Reload into a completely fresh EditorState
+        let fresh = bloodpad.state.initial_state()
+        assert bloodpad.config.restore_session_from_dir(mut fresh, cfg_dir)
+        assert fresh.tabs.len() == 2u64
+        assert fresh.active_tab == 1u64
+        assert fresh.next_tab_id == 12u64
+
+        assert fresh.tabs[0].title == "notes.rs"
+        assert fresh.tabs[0].path == disk_file
+        assert buf_to_str(fresh.tabs[0].buf) == disk_body
+        assert !fresh.tabs[0].buf.dirty
+        assert fresh.tabs[0].cursor == 16u64
+        assert fresh.tabs[0].scroll_line == 2u64
+        assert fresh.tabs[0].scroll_col == 4u64
+        assert fresh.tabs[0].bookmarks.len() == 2u64
+        assert fresh.tabs[0].bookmarks[0] == 0u64 && fresh.tabs[0].bookmarks[1] == 2u64
+
+        assert fresh.tabs[1].title == "scratch-pad.txt"
+        assert fresh.tabs[1].path.is_empty()
+        assert buf_to_str(fresh.tabs[1].buf) == "{\"hello\": \"world\"}\nline two\n"
+        assert fresh.tabs[1].buf.dirty
+        assert fresh.tabs[1].buf.eol is .CrLf
+        assert fresh.tabs[1].grammar_idx == json_g
+        assert fresh.tabs[1].cursor == 9u64
+        assert fresh.tabs[1].anchor == 2u64
+        assert fresh.tabs[1].scroll_line == 1u64
+        assert fresh.tabs[1].bookmarks.len() == 1u64 && fresh.tabs[1].bookmarks[0] == 1u64
+
+        // Clear session removes session.json and .bak files
+        bloodpad.config.clear_session_in_dir(cfg_dir)
+        assert !(std.sys.Fs.exists(std.path.join(cfg_dir, "session.json"))?)
+        assert !(std.sys.Fs.exists(std.path.join(std.path.join(cfg_dir, "backup"), "tab_11.bak"))?)
+        let fresh2 = bloodpad.state.initial_state()
+        assert !bloodpad.config.restore_session_from_dir(mut fresh2, cfg_dir)
+
+        // RequestDiscardSession resets tabs and queues DiscardSession IO
+        bloodpad.state.reduce(mut fresh, .RequestDiscardSession)
+        assert fresh.tabs.len() == 1u64
+        assert fresh.active_tab == 0u64
+        assert fresh.pending_io is .DiscardSession
+    }
+}
+
+test "Tier 3.1: Lua macro recording, playback, run-N/until-EOF, single-step undo, sandbox limits, and read-only guard" {
+    // 1. Live recording emits readable, coalesced Lua script
+    let st = bloodpad.state.state_with_tab("items.txt", "", bloodpad.buffer.TextBuffer.from_str("alpha\nbeta\ngamma\ndelta\n"))
+    bloodpad.state.reduce(mut st, .ToggleMacroRecording)
+    assert st.macro_recording
+    bloodpad.state.reduce(mut st, .MoveLineHome { extend: false })
+    bloodpad.state.reduce(mut st, .InsertText { text: "-" })
+    bloodpad.state.reduce(mut st, .InsertText { text: " " })
+    bloodpad.state.reduce(mut st, .MoveDown { extend: false })
+    bloodpad.state.reduce(mut st, .ToggleMacroRecording)
+    assert !st.macro_recording
+    assert st.macro_last_lua.contains("editor.insert(\"- \")")
+    assert st.macro_last_lua.contains("editor.move(\"down\", false)")
+
+    // 2. Playback once transforms line 2 and is revertible in ONE undo step
+    bloodpad.state.reduce(mut st, .PlayLastMacro)
+    assert buf_to_str(st.tabs[0].buf) == "- alpha\n- beta\ngamma\ndelta\n"
+    bloodpad.state.reduce(mut st, .Undo)
+    assert buf_to_str(st.tabs[0].buf) == "- alpha\nbeta\ngamma\ndelta\n"
+    bloodpad.state.reduce(mut st, .PlayLastMacro)
+
+    // 3. Run Macro Multiple Times (repeat = 2) transforms gamma & delta in a single undoable transaction
+    bloodpad.state.reduce(mut st, .OpenRunMacroModal)
+    assert st.modal is .RunMacroMultiple
+    bloodpad.state.reduce(mut st, .SetMacroRepeatInput { text: "2" })
+    bloodpad.state.reduce(mut st, .ConfirmModal)
+    assert st.modal is .None
+    assert buf_to_str(st.tabs[0].buf) == "- alpha\n- beta\n- gamma\n- delta\n"
+    bloodpad.state.reduce(mut st, .Undo)
+    assert buf_to_str(st.tabs[0].buf) == "- alpha\n- beta\ngamma\ndelta\n"
+
+    // 4. Custom Lua script using editor.* read/write API + Lua string library
+    let lua_script = "editor.select_line()\nlocal s = editor.get_selection()\neditor.replace_selection(\"[DONE] \" .. string.upper(s))\neditor.toast(\"Formatted via Lua\")\n"
+    let snap = bloodpad.macro_lua.LuaEditorSnapshot {
+        text: "task one\ntask two"
+        caret: 0u64
+        anchor: 0u64
+        bookmarks: []
+        path: ""
+        language: "Plain Text"
+        comment_prefix: "//"
+        tab_size: 4u64
+        insert_spaces: true
+        read_only: false
+    }
+    let res = bloodpad.macro_lua.run_lua_macro(lua_script, snap, 1u64, false)
+    assert res.ok
+    assert res.mutated
+    assert res.text == "[DONE] TASK ONE\ntask two"
+    assert res.toasts.len() == 1u64 && res.toasts[0] == "Formatted via Lua"
+
+    // 5. Sandboxing: infinite loop hits lua.Limits cleanly without hanging
+    let inf_res = bloodpad.macro_lua.run_lua_macro("while true do end", snap, 1u64, false)
+    assert !inf_res.ok
+    assert !inf_res.error.is_empty()
+
+    // 6. Read-Only lock blocks mutating Lua scripts cleanly
+    let ro_snap = bloodpad.macro_lua.LuaEditorSnapshot {
+        text: "protected"
+        caret: 0u64
+        anchor: 0u64
+        bookmarks: []
+        path: ""
+        language: "Plain Text"
+        comment_prefix: "//"
+        tab_size: 4u64
+        insert_spaces: true
+        read_only: true
+    }
+    let ro_res = bloodpad.macro_lua.run_lua_macro("editor.insert(\"X\")", ro_snap, 1u64, false)
+    assert !ro_res.ok
+    assert ro_res.error.contains("read-only")
+
+    // 7. Filename sanitization prevents path traversal
+    assert bloodpad.macro_lua.sanitize_macro_name("../Format TODOs!!") == "format_todos"
+    assert bloodpad.macro_lua.sanitize_macro_name("   ") == "macro"
+}
+
+test "Tier 3.3 & 3.4: Folder as Workspace lazy tree, ignore rules, session restore, and Incremental Search Bar" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_ws_")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let root = tmp.path()
+        let src_dir = std.path.join(root, "src")
+        let git_dir = std.path.join(root, ".git")
+        let nm_dir = std.path.join(root, "node_modules")
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.Fs.make_dir_all(git_dir)?
+        std.sys.Fs.make_dir_all(nm_dir)?
+        std.sys.write_text(std.path.join(root, "README.md"), "# Demo\n")?
+        std.sys.write_text(std.path.join(src_dir, "main.blood"), "pub fn main() {}\n")?
+        std.sys.write_text(std.path.join(git_dir, "HEAD"), "ref: refs/heads/main\n")?
+        std.sys.write_text(std.path.join(nm_dir, "pkg.js"), "module.exports = 1\n")?
+
+        let ws = bloodpad.folder_tree.open_workspace(root, false)
+        assert ws.open
+        assert ws.nodes.len() == 2u64
+        // Directories sort before files, .git and node_modules are ignored by default
+        assert ws.nodes[0].name == "src" && ws.nodes[0].is_dir && !ws.nodes[0].loaded
+        assert ws.nodes[1].name == "README.md" && !ws.nodes[1].is_dir
+
+        // Lazy expand `src` loads `main.blood`
+        assert bloodpad.folder_tree.toggle_dir(mut ws, src_dir)
+        assert ws.nodes[0].expanded && ws.nodes[0].loaded && ws.nodes[0].children.len() == 1u64
+
+        // Filter preserves ancestor dir `src` when matching `main`
+        ws.filter = "main"
+        let rows = bloodpad.folder_tree.flatten_visible_rows(ws, std.path.join(src_dir, "main.blood"))
+        assert rows.len() == 2u64
+        assert rows[0].name == "src" && rows[0].is_dir
+        assert rows[1].name == "main.blood" && rows[1].is_active
+
+        // Refresh preserves expanded state
+        ws.filter = ""
+        bloodpad.folder_tree.refresh_workspace(mut ws)
+        assert ws.nodes[0].expanded
+
+        // Collapse all collapses `src`
+        bloodpad.folder_tree.collapse_all(mut ws)
+        assert !ws.nodes[0].expanded
+
+        // Session roundtrip persists & restores workspace root + open flag
+        let cfg_dir = std.path.join(root, "_cfg")
+        let st = bloodpad.state.initial_state()
+        bloodpad.state.reduce(mut st, .ApplyWorkspaceState { ws: move ws })
+        assert bloodpad.config.save_session_to_dir(st, cfg_dir)
+        let restored = bloodpad.state.initial_state()
+        assert bloodpad.config.restore_session_from_dir(mut restored, cfg_dir)
+        assert restored.workspace.open
+        assert restored.workspace.root_path == root
+
+        // Incremental Search Bar: saves origin, jumps live, Next/Prev cycles, Esc closes
+        let inc_st = bloodpad.state.state_with_tab("inc.txt", "", bloodpad.buffer.TextBuffer.from_str("one alpha two\nthree alpha four\nfive alpha six"))
+        bloodpad.state.reduce(mut inc_st, .OpenIncrementalSearch)
+        assert inc_st.inc_search_open && !inc_st.find_open
+        bloodpad.state.reduce(mut inc_st, .SetIncSearchQuery { text: "alpha" })
+        assert inc_st.inc_search_match_total == 3u64
+        assert inc_st.inc_search_match_idx == 0u64
+        assert !inc_st.inc_search_not_found
+        let first_cur = inc_st.tabs[0].cursor
+        bloodpad.state.reduce(mut inc_st, .IncSearchNext)
+        assert inc_st.inc_search_match_idx == 1u64
+        assert inc_st.tabs[0].cursor > first_cur
+        bloodpad.state.reduce(mut inc_st, .IncSearchPrev)
+        assert inc_st.inc_search_match_idx == 0u64
+        bloodpad.state.reduce(mut inc_st, .SetIncSearchQuery { text: "zzz_missing" })
+        assert inc_st.inc_search_not_found && inc_st.inc_search_match_total == 0u64
+        bloodpad.state.reduce(mut inc_st, .CloseIncrementalSearch { restore_origin: true })
+        assert !inc_st.inc_search_open
+        assert inc_st.tabs[0].cursor == 0u64
+
+        // Closing last tab opens the Home screen (0 tabs) and repeated closes stay cleanly on Home
+        bloodpad.state.reduce(mut inc_st, .CloseTab { idx: 0u64 })
+        assert inc_st.tabs.is_empty()
+        assert inc_st.active_tab == 0u64
+        bloodpad.state.reduce(mut inc_st, .CloseTab { idx: 0u64 })
+        assert inc_st.tabs.is_empty()
+        // Home screen renders cleanly in headless ui.Scene and NewTab creates untitled-1.txt
+        let hsh = ui.FakeShell {}
+        let hsc = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1280.0, 800.0)
+        bloodpad.state.reduce(mut inc_st, .SetViewportSize { w: 1280.0, h: 800.0 })
+        let _ = hsc.step_with(inc_st, mut hsh, ui.OutlineText {}, bloodpad.gui.draw)
+        assert hsc.rect_of(ui.key("root").child("shell").child("editor_body").child("home_view")).is_some()
+        bloodpad.state.reduce(mut inc_st, .NewTab)
+        assert inc_st.tabs.len() == 1u64
+        assert inc_st.tabs[0].title == "untitled-1.txt"
+    }
+}
