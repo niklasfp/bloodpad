@@ -100,6 +100,14 @@ Usage:
   bloodpad --version | -V
   bloodpad --help | -h
 
+Signed Updates & Linux User Install:
+  bloodpad update check [--channel stable|prerelease] [--json]
+  bloodpad update sign-manifest --tag vX.Y.Z --assets-dir DIR --out FILE [--ephemeral-dry-run]
+  bloodpad update verify-manifest --manifest FILE [--assets-dir DIR] [--pubkeys CSV]
+  bloodpad update embedded-keys
+  bloodpad --install-linux               Install unpacked user bundle into ~/.local/lib/bloodpad
+  bloodpad --uninstall-linux             Remove Linux user install, symlink & XDG desktop entry
+
 Blood Toolchain & API Sync (PR-Driven, 100% Pure Blood):
   bloodpad --sync-blood | --sync-check   Read-only toolchain & API drift report (default)
   bloodpad --sync-apply                  Update toolchain + package.blood + package.lock (non-main branch)
@@ -139,6 +147,7 @@ Diagnostics, Grammars & Visual Audit:
 pub fn main() -> u8 {
     provide {
         std.sys.Host,
+        std.tasks.PoolTasks,
         std.os.Libc,
         std.os.ExitCleanup,
         ui.WindowHost,
@@ -147,7 +156,21 @@ pub fn main() -> u8 {
         bloodpad.perf_report.SysTelemetry,
     } {
         let args = std.os.args()
+        if args.len() >= 2u64 && args[0] == "update" {
+            let sub = args[1]
+            let is_upd_sub = sub == "check" || sub == "sign-manifest" || sub == "verify-manifest" || sub == "embedded-keys" || sub == "--help" || sub == "-h"
+            if is_upd_sub {
+                let sub_args: Vec<str> = []
+                for ui in 1u64..args.len() {
+                    sub_args.push(args[ui].clone())
+                }
+                return bloodpad.updates.run_update_cli(sub_args.view_of())
+            }
+        }
         let files: Vec<str> = []
+        let want_install_linux = false
+        let want_uninstall_linux = false
+        let linux_prefix_home = ""
         let grammar_path = ""
         let install_grammar_path = ""
         let install_lang_query = ""
@@ -181,6 +204,15 @@ pub fn main() -> u8 {
                 let ver_line = "BloodPad ${bloodpad.model.APP_VERSION} (${bloodpad.model.BUILD_GIT_SHA}, ${bloodpad.model.BUILD_TOOLCHAIN})\n"
                 let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(ver_line).view_of())?; true } catch { std.sys.IoError { .. } => false }
                 return 0u8
+            } else if a == "--install-linux" {
+                want_install_linux = true
+                i += 1u64
+            } else if a == "--uninstall-linux" {
+                want_uninstall_linux = true
+                i += 1u64
+            } else if a == "--prefix-home" && i + 1u64 < args.len() {
+                linux_prefix_home = args[i + 1u64].clone()
+                i += 2u64
             } else if a == "--sync-blood" || a == "--sync-check" {
                 want_sync = true
                 sync_opts.mode = bloodpad.sync.SyncMode.Check
@@ -307,6 +339,13 @@ pub fn main() -> u8 {
             } else {
                 i += 1u64
             }
+        }
+
+        if want_install_linux {
+            return bloodpad.updates.run_install_linux_cli(linux_prefix_home)
+        }
+        if want_uninstall_linux {
+            return bloodpad.updates.run_uninstall_linux_cli(linux_prefix_home)
         }
 
         if want_sync {

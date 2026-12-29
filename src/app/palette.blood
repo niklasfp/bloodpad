@@ -334,6 +334,13 @@ pub fn filter_palette_commands(
     push_pal(mut all, "Settings", "Open Settings…", "${mk},", false, .OpenSettings)
     push_pal(mut all, "Settings", "Fetch Syntax Grammars Catalog", "", false, .RequestSyncLinguist)
     push_pal(mut all, "Settings", "Load Syntax Grammar File…", "", false, .RequestLoadGrammar)
+    let upd_busy = (s.update_status is .Checking { .. }) || (s.update_status is .Staging { .. })
+    if !upd_busy && bloodpad.model.has_embedded_update_keys() {
+        push_pal(mut all, "Updates", "Check for Updates", "", false, .RequestUpdateCheck)
+    }
+    if s.update_status is .StagedReady { staged } {
+        push_pal(mut all, "Updates", "Restart to Apply Update (${staged.tag})", "", true, .RequestRestartToUpdate)
+    }
     push_pal(mut all, "Tools", "Generate & Open 50 MiB Paged Demo", "", false, .RequestGenerateLargeDemo)
     push_pal(mut all, "Help", "About BloodPad", "", false, .OpenAbout)
 

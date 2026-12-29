@@ -7,6 +7,14 @@ namespace bloodpad.model
 pub const APP_VERSION: str = "0.1.0"
 pub const BUILD_GIT_SHA: str = "dev"
 pub const BUILD_TOOLCHAIN: str = "blood 0.0.25"
+/// Comma-separated Ed25519 trust root (`key_id:base64_32b,...`) injected at release build time
+/// from `BLOODPAD_UPDATE_PUBLIC_KEYS`. Empty in local dev/source builds (suppressing auto-checks).
+pub const EMBEDDED_UPDATE_PUBLIC_KEYS: str = ""
+
+/// Returns `true` when this binary was built with an embedded Ed25519 release trust root.
+pub fn has_embedded_update_keys() -> bool {
+    !EMBEDDED_UPDATE_PUBLIC_KEYS.trim().is_empty()
+}
 
 /// Active modal dialog overlay.
 @derive(Copy, Eq, Hash, Show)
@@ -23,6 +31,7 @@ pub enum ModalKind {
     RenameFile
     RunMacroMultiple
     SaveMacro
+    UpdateRestartConfirm
 }
 
 /// Active dropdown menu in the main menu bar.
@@ -55,6 +64,7 @@ pub enum SettingsCategory {
     Keybindings
     LargeFiles
     Syntax
+    Updates
 }
 
 /// Cursor navigation & word-editing keybinding profile.
@@ -121,6 +131,31 @@ pub struct EditorSettings {
     pub max_search_hits: u64 = 5000u64
     // Syntax & Languages
     pub auto_detect_grammar: bool = true
+    // Updates (Privacy-first: manual default -> zero startup network calls)
+    pub update_check_mode: bloodpad.updates.UpdateCheckMode = bloodpad.updates.UpdateCheckMode.Manual
+    pub update_channel: bloodpad.updates.UpdateChannel = bloodpad.updates.UpdateChannel.Stable
+}
+
+/// Live signed-update status kept on top-level `EditorState` so staged updates survive tab/workspace switches.
+@derive(Eq)
+pub enum UpdateStatus {
+    Idle
+    Checking { channel: bloodpad.updates.UpdateChannel }
+    UpToDate { latest_version: str, channel: bloodpad.updates.UpdateChannel, key_id: str }
+    UpdateAvailable {
+        tag: str
+        version: str
+        channel: bloodpad.updates.UpdateChannel
+        sequence: u64
+        notes_url: str
+        key_id: str
+        can_self_update: bool
+        asset: Option<bloodpad.updates.ManifestAsset>
+    }
+    Staging { update: bloodpad.updates.AvailableUpdate }
+    StagedReady { staged: bloodpad.updates.StagedUpdate }
+    NoStableRelease { channel: bloodpad.updates.UpdateChannel, detail: str }
+    Error { message: str }
 }
 
 /// Snapshot of a recently closed tab for `File -> Reopen Closed Tab (Cmd+Shift+T)`.
@@ -167,6 +202,17 @@ pub enum PendingIo {
     SaveNamedMacro { name: str, script: str }
     LoadAndRunSavedMacro { name: str, path: str }
     RefreshSavedMacros
+    CheckForUpdates { gen: u64, channel: bloodpad.updates.UpdateChannel }
+    StageLinuxUpdate {
+        gen: u64
+        update: bloodpad.updates.AvailableUpdate
+        install_root: str
+        bin_link: str
+        xdg_data_dir: str
+    }
+    OpenReleaseUrl { url: str }
+    ApplyStagedUpdateAndRestart { staged: bloodpad.updates.StagedUpdate, save_dirty_first: bool }
+    CleanupStagedDir { path: str }
 }
 
 /// One pre-tokenized viewport line cached for 60 FPS GPU rendering without re-lexing every frame.
@@ -379,6 +425,10 @@ pub struct EditorState {
     pub inc_search_match_idx: u64 = 0u64
     pub inc_search_match_total: u64 = 0u64
     pub inc_search_not_found: bool = false
+    // Signed Updates & Linux In-App Self-Update State (persists across tab/workspace switches)
+    pub update_status: UpdateStatus = UpdateStatus.Idle
+    pub update_request_gen: u64 = 0u64
+    pub update_capability: bloodpad.updates.InstallCapability = bloodpad.updates.InstallCapability.MacOsAdHocBundle
 }
 
 /// One searchable entry in the cross-platform Command Palette (`Cmd+K` / `Ctrl+K`).
@@ -722,4 +772,14 @@ pub enum Msg {
     ToggleIncSearchHighlightAll
     IncSearchNext
     IncSearchPrev
+    // Signed Updates & Linux Self-Update
+    ToggleAutoUpdateCheck
+    SetUpdateChannel { channel: bloodpad.updates.UpdateChannel }
+    RequestUpdateCheck
+    ApplyUpdateCheckResult { gen: u64, channel: bloodpad.updates.UpdateChannel, outcome: bloodpad.updates.CheckOutcome }
+    RequestStageLinuxUpdate
+    ApplyUpdateStageResult { gen: u64, res: Result<bloodpad.updates.StagedUpdate, str> }
+    RequestOpenReleaseUrl { url: str }
+    RequestRestartToUpdate
+    ConfirmRestartToUpdate { save_dirty_first: bool }
 }

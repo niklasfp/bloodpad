@@ -2322,6 +2322,8 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
         .CancelModal => {
             if s.modal is .Settings {
                 if s.settings_snapshot is .Some(snap) {
+                    let prev_ch = s.settings.update_channel
+                    let snap_ch = snap.settings.update_channel
                     s.settings = snap.settings.clone()
                     s.theme = snap.theme
                     s.font_pt = snap.font_pt
@@ -2331,6 +2333,17 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
                     s.show_whitespace = snap.show_whitespace
                     s.show_minimap = snap.show_minimap
                     s.settings_dirty = false
+                    if !(prev_ch == snap_ch) {
+                        s.update_request_gen += 1u64
+                        let stale_dir = match s.update_status {
+                            .StagedReady { staged } => staged.staged_dir.clone()
+                            _ => ""
+                        }
+                        s.update_status = .Idle
+                        if !stale_dir.is_empty() {
+                            s.pending_io = .CleanupStagedDir { path: stale_dir }
+                        }
+                    }
                     s.status_toast = "Settings changes canceled"
                 }
             }
@@ -2359,6 +2372,9 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
                 }
                 .SaveMacro => {
                     reduce(mut s, .SubmitSaveMacro)
+                }
+                .UpdateRestartConfirm => {
+                    reduce(mut s, .ConfirmRestartToUpdate { save_dirty_first: true })
                 }
                 .LanguagePicker | .ScopeInspector | .About | .EncodingPicker | .DocumentSummary | .None => {
                     s.modal = .None
@@ -3381,6 +3397,306 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
         }
         .IncSearchPrev => {
             run_inc_search(mut s, -1)
+        }
+
+        // ---- Signed Updates & Linux In-App Self-Update ----
+        .ToggleAutoUpdateCheck => {
+            s.settings.update_check_mode = if s.settings.update_check_mode is .Auto { .Manual } else { .Auto }
+            s.settings_dirty = true
+            s.status_toast = if s.settings.update_check_mode is .Auto {
+                "Automatic startup update checks enabled"
+            } else {
+                "Automatic startup update checks disabled (manual only)"
+            }
+        }
+        .SetUpdateChannel { channel } => {
+            if !(s.settings.update_channel == channel) {
+                s.settings.update_channel = channel
+                s.settings_dirty = true
+                // Invalidate any in-flight check/stage response AND any staged build from the old channel.
+                s.update_request_gen += 1u64
+                let old_staged_dir = match s.update_status {
+                    .StagedReady { staged } => staged.staged_dir.clone()
+                    _ => ""
+                }
+                s.update_status = .Idle
+                if !old_staged_dir.is_empty() {
+                    s.pending_io = .CleanupStagedDir { path: old_staged_dir }
+                }
+                s.status_toast = "Update channel set to ${channel.label()}"
+            }
+        }
+        .RequestUpdateCheck => {
+            s.open_menu = .None
+            s.ctx_menu = .None
+            if (s.update_status is .Checking { .. }) || (s.update_status is .Staging { .. }) {
+                return
+            }
+            let old_staged_dir = match s.update_status {
+                .StagedReady { staged } => staged.staged_dir.clone()
+                _ => ""
+            }
+            s.update_request_gen += 1u64
+            let gen = s.update_request_gen
+            let ch = s.settings.update_channel
+            s.update_status = .Checking { channel: ch }
+            // Note: old staged directory is cleaned up when replaced or pruned on next apply.
+            let _ = old_staged_dir
+            s.pending_io = .CheckForUpdates { gen, channel: ch }
+            s.status_toast = "Checking for ${ch.label()} updates…"
+        }
+        .ApplyUpdateCheckResult { gen, channel, outcome } => {
+            // Discard stale responses from superseded requests or previous channels.
+            if gen != s.update_request_gen || !(channel == s.settings.update_channel) {
+                return
+            }
+            match move outcome {
+                .UpToDate { latest_version, channel: ch, verified_key_id, .. } => {
+                    s.update_status = .UpToDate {
+                        latest_version: latest_version.clone()
+                        channel: ch
+                        key_id: verified_key_id
+                    }
+                    s.status_toast = "BloodPad v${bloodpad.model.APP_VERSION} is up to date"
+                }
+                .UpdateAvailable { update } => {
+                    let has_zst = match update.asset {
+                        .Some(a) => a.kind == "linux-unpacked-tar-zst"
+                        .None => false
+                    }
+                    let can_self = s.update_capability.can_self_update() && has_zst
+                    let tag_s = update.tag.clone()
+                    s.update_status = .UpdateAvailable {
+                        tag: update.tag
+                        version: update.version
+                        channel: update.channel
+                        sequence: update.sequence
+                        notes_url: update.notes_url
+                        key_id: update.verified_key_id
+                        can_self_update: can_self
+                        asset: move update.asset
+                    }
+                    s.status_toast = "Update available: BloodPad $tag_s"
+                }
+                .NoStableRelease { channel: ch, detail } => {
+                    s.update_status = .NoStableRelease { channel: ch, detail: detail.clone() }
+                    s.status_toast = detail
+                }
+                .Error { message } => {
+                    s.update_status = .Error { message: message.clone() }
+                    s.status_toast = "Update check failed: $message"
+                }
+            }
+        }
+        .RequestStageLinuxUpdate => {
+            if (s.update_status is .Checking { .. }) || (s.update_status is .Staging { .. }) {
+                return
+            }
+            let linux_dirs: Option<(str, str, str)> = match s.update_capability {
+                .LinuxUserInstall { install_root, bin_link, xdg_data_dir } => {
+                    .Some((install_root.clone(), bin_link.clone(), xdg_data_dir.clone()))
+                }
+                _ => .None
+            }
+            let upd_opt: Option<bloodpad.updates.AvailableUpdate> = match s.update_status {
+                .UpdateAvailable { tag, version, channel, sequence, notes_url, key_id, asset, .. } => {
+                    .Some(bloodpad.updates.AvailableUpdate {
+                        tag: tag.clone()
+                        version: version.clone()
+                        channel
+                        sequence
+                        notes_url: notes_url.clone()
+                        verified_key_id: key_id.clone()
+                        asset: match asset {
+                            .Some(a) => .Some(bloodpad.updates.ManifestAsset {
+                                target: a.target.clone()
+                                kind: a.kind.clone()
+                                filename: a.filename.clone()
+                                url: a.url.clone()
+                                size: a.size
+                                sha256: a.sha256.clone()
+                            })
+                            .None => .None
+                        }
+                    })
+                }
+                _ => .None
+            }
+            if move linux_dirs is .Some((install_root, bin_link, xdg_data_dir)) {
+                if move upd_opt is .Some(upd) {
+                    s.update_request_gen += 1u64
+                    let gen = s.update_request_gen
+                    let tag_s = upd.tag.clone()
+                    let upd_copy = bloodpad.updates.AvailableUpdate {
+                        tag: upd.tag.clone()
+                        version: upd.version.clone()
+                        channel: upd.channel
+                        sequence: upd.sequence
+                        notes_url: upd.notes_url.clone()
+                        verified_key_id: upd.verified_key_id.clone()
+                        asset: match upd.asset {
+                            .Some(a) => .Some(bloodpad.updates.ManifestAsset {
+                                target: a.target.clone()
+                                kind: a.kind.clone()
+                                filename: a.filename.clone()
+                                url: a.url.clone()
+                                size: a.size
+                                sha256: a.sha256.clone()
+                            })
+                            .None => .None
+                        }
+                    }
+                    s.update_status = .Staging { update: move upd_copy }
+                    s.pending_io = .StageLinuxUpdate {
+                        gen
+                        update: move upd
+                        install_root
+                        bin_link
+                        xdg_data_dir
+                    }
+                    s.status_toast = "Downloading & verifying BloodPad $tag_s…"
+                }
+            }
+        }
+        .ApplyUpdateStageResult { gen, res } => {
+            if gen != s.update_request_gen {
+                // Clean up abandoned staging directory from superseded request so disk never leaks.
+                if move res is .Ok(stale) {
+                    if !stale.staged_dir.is_empty() {
+                        s.pending_io = .CleanupStagedDir { path: stale.staged_dir }
+                    }
+                }
+                return
+            }
+            match move res {
+                .Ok(staged) => {
+                    let tag_s = staged.tag.clone()
+                    s.update_status = .StagedReady { staged: move staged }
+                    s.status_toast = "BloodPad $tag_s verified & ready — click Restart to update"
+                }
+                .Err(err) => {
+                    // Graceful fallback preserving verified release & asset metadata so user can
+                    // either retry Download & Stage or open the verified GitHub Release page.
+                    let prev_upd: Option<bloodpad.updates.AvailableUpdate> = match s.update_status {
+                        .Staging { update } => .Some(bloodpad.updates.AvailableUpdate {
+                            tag: update.tag.clone()
+                            version: update.version.clone()
+                            channel: update.channel
+                            sequence: update.sequence
+                            notes_url: update.notes_url.clone()
+                            verified_key_id: update.verified_key_id.clone()
+                            asset: match update.asset {
+                                .Some(a) => .Some(bloodpad.updates.ManifestAsset {
+                                    target: a.target.clone()
+                                    kind: a.kind.clone()
+                                    filename: a.filename.clone()
+                                    url: a.url.clone()
+                                    size: a.size
+                                    sha256: a.sha256.clone()
+                                })
+                                .None => .None
+                            }
+                        })
+                        _ => .None
+                    }
+                    match move prev_upd {
+                        .Some(u) => {
+                            let has_zst = match u.asset {
+                                .Some(a) => a.kind == "linux-unpacked-tar-zst"
+                                .None => false
+                            }
+                            s.update_status = .UpdateAvailable {
+                                tag: u.tag
+                                version: u.version
+                                channel: u.channel
+                                sequence: u.sequence
+                                notes_url: u.notes_url
+                                key_id: u.verified_key_id
+                                can_self_update: s.update_capability.can_self_update() && has_zst
+                                asset: move u.asset
+                            }
+                            s.status_toast = "In-place staging failed ($err) — retry or use Release page"
+                        }
+                        .None => {
+                            s.update_status = .Error { message: err.clone() }
+                            s.status_toast = "Update staging failed: $err"
+                        }
+                    }
+                }
+            }
+        }
+        .RequestOpenReleaseUrl { url } => {
+            if url.starts_with("${bloodpad.updates.GITHUB_RELEASE_BASE}/") {
+                s.pending_io = .OpenReleaseUrl { url }
+            } else {
+                s.status_toast = "Refused unverified release URL"
+            }
+        }
+        .RequestRestartToUpdate => {
+            s.open_menu = .None
+            s.ctx_menu = .None
+            // Preserve transactional Settings dialog semantics: revert unconfirmed Settings edits
+            // if Restart to Update is triggered from inside an unconfirmed Settings dialog.
+            if s.modal is .Settings {
+                if s.settings_snapshot is .Some(snap) {
+                    s.settings = snap.settings.clone()
+                    s.theme = snap.theme
+                    s.font_pt = snap.font_pt
+                    s.font_family = snap.font_family.clone()
+                    s.font_input = snap.font_family.clone()
+                    s.word_wrap = snap.word_wrap
+                    s.show_whitespace = snap.show_whitespace
+                    s.show_minimap = snap.show_minimap
+                    s.settings_dirty = false
+                }
+                s.settings_snapshot = .None
+            }
+            let staged_opt: Option<bloodpad.updates.StagedUpdate> = match s.update_status {
+                .StagedReady { staged } => .Some(bloodpad.updates.StagedUpdate {
+                    tag: staged.tag.clone()
+                    version: staged.version.clone()
+                    channel: staged.channel
+                    sequence: staged.sequence
+                    notes_url: staged.notes_url.clone()
+                    staged_dir: staged.staged_dir.clone()
+                    install_root: staged.install_root.clone()
+                    bin_link: staged.bin_link.clone()
+                    xdg_data_dir: staged.xdg_data_dir.clone()
+                })
+                _ => .None
+            }
+            let .Some(staged) = move staged_opt else {
+                s.status_toast = "No verified update is staged for restart"
+                return
+            }
+            let any_dirty = for ti in 0u64..s.tabs.len() {
+                if s.tabs[ti].buf.dirty { break true }
+            } else {
+                false
+            }
+            if any_dirty {
+                s.modal = .UpdateRestartConfirm
+            } else {
+                s.modal = .None
+                s.pending_io = .ApplyStagedUpdateAndRestart { staged: move staged, save_dirty_first: false }
+            }
+        }
+        .ConfirmRestartToUpdate { save_dirty_first } => {
+            s.modal = .None
+            if s.update_status is .StagedReady { staged } {
+                let staged_copy = bloodpad.updates.StagedUpdate {
+                    tag: staged.tag.clone()
+                    version: staged.version.clone()
+                    channel: staged.channel
+                    sequence: staged.sequence
+                    notes_url: staged.notes_url.clone()
+                    staged_dir: staged.staged_dir.clone()
+                    install_root: staged.install_root.clone()
+                    bin_link: staged.bin_link.clone()
+                    xdg_data_dir: staged.xdg_data_dir.clone()
+                }
+                s.pending_io = .ApplyStagedUpdateAndRestart { staged: move staged_copy, save_dirty_first }
+            }
         }
     }
 }

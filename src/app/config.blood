@@ -42,6 +42,8 @@ pub struct PersistedSettings {
     pub max_tokenize_bytes: u64 = 1024u64
     pub max_search_hits: u64 = 5000u64
     pub auto_detect_grammar: bool = true
+    pub update_check: str = "manual"
+    pub update_channel: str = "stable"
     pub recent_files: Vec<str> = []
 }
 
@@ -618,6 +620,8 @@ pub fn snapshot_from_state(s: bloodpad.model.EditorState) -> PersistedSettings {
         max_tokenize_bytes: s.settings.max_tokenize_bytes
         max_search_hits: s.settings.max_search_hits
         auto_detect_grammar: s.settings.auto_detect_grammar
+        update_check: s.settings.update_check_mode.as_str()
+        update_channel: s.settings.update_channel.as_str()
         recent_files: s.recent_files.clone()
     }
 }
@@ -676,6 +680,8 @@ pub fn apply_to_state(mut s: bloodpad.model.EditorState, ps: PersistedSettings) 
     s.settings.max_tokenize_bytes = if ps.max_tokenize_bytes < 256u64 { 256u64 } else if ps.max_tokenize_bytes > 8192u64 { 8192u64 } else { ps.max_tokenize_bytes }
     s.settings.max_search_hits = if ps.max_search_hits < 100u64 { 100u64 } else if ps.max_search_hits > 50_000u64 { 50_000u64 } else { ps.max_search_hits }
     s.settings.auto_detect_grammar = ps.auto_detect_grammar
+    s.settings.update_check_mode = bloodpad.updates.UpdateCheckMode.from_str(ps.update_check)
+    s.settings.update_channel = bloodpad.updates.UpdateChannel.from_str_lossy(ps.update_channel)
     let rec: Vec<str> = []
     for ri in 0u64..ps.recent_files.len() {
         let rp = ps.recent_files[ri].trim()

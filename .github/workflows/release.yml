@@ -33,25 +33,31 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       channel: ${{ steps.version.outputs.channel }}
       toolchain: ${{ steps.version.outputs.toolchain }}
+      update_public_keys: ${{ steps.version.outputs.update_public_keys }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Verify tag matches package.blood and src/app/model.blood
+      - name: Verify tag, package.blood, src/app/model.blood & update public keys
         id: version
         env:
           DRY_RUN_VERSION: ${{ inputs.version }}
+          UPDATE_PUBLIC_KEYS: ${{ vars.BLOODPAD_UPDATE_PUBLIC_KEYS }}
         run: |
           set -euo pipefail
           node --test packaging/release-version.test.mjs
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
             node packaging/release-version.mjs verify \
               --dry-run-version "${DRY_RUN_VERSION}" \
+              --update-public-keys "${UPDATE_PUBLIC_KEYS}" \
               --github-output "$GITHUB_OUTPUT"
           else
+            # Tagged v* releases fail closed if BLOODPAD_UPDATE_PUBLIC_KEYS is missing or malformed.
             node packaging/release-version.mjs verify \
               --tag "${GITHUB_REF_NAME}" \
+              --update-public-keys "${UPDATE_PUBLIC_KEYS}" \
+              --require-update-keys \
               --github-output "$GITHUB_OUTPUT"
           fi
 
@@ -104,6 +110,7 @@ jobs:
       RELEASE_TAG: ${{ needs.gate.outputs.tag }}
       RELEASE_VERSION: ${{ needs.gate.outputs.version }}
       PINNED_TOOLCHAIN: ${{ needs.gate.outputs.toolchain }}
+      UPDATE_PUBLIC_KEYS: ${{ needs.gate.outputs.update_public_keys }}
     strategy:
       fail-fast: false
       matrix:
@@ -244,14 +251,22 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value $bloodDir
           & $bloodExe.FullName --version
 
-      - name: Stamp release version and commit SHA into src/app/model.blood
+      - name: Stamp release version, commit SHA, and embedded update public keys into src/app/model.blood
         shell: bash
         run: |
           set -euo pipefail
           SHORT_SHA="$(git rev-parse --short=7 HEAD)"
-          node packaging/release-version.mjs stamp --version "${RELEASE_VERSION}" --sha "${SHORT_SHA}"
+          STAMP_ARGS=(
+            --version "${RELEASE_VERSION}"
+            --sha "${SHORT_SHA}"
+            --update-public-keys "${UPDATE_PUBLIC_KEYS}"
+          )
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            STAMP_ARGS+=(--require-update-keys)
+          fi
+          node packaging/release-version.mjs stamp "${STAMP_ARGS[@]}"
 
-      - name: Build and verify release binary (Unix)
+      - name: Build and verify release binary & embedded trust root (Unix)
         if: runner.os != 'Windows'
         shell: bash
         env:
@@ -268,8 +283,19 @@ jobs:
             echo "::error::build/bloodpad reports version '${REPORTED}', expected '${RELEASE_VERSION}'"
             exit 1
           fi
+          if [ -n "${UPDATE_PUBLIC_KEYS}" ]; then
+            EMBEDDED="$(build/bloodpad update embedded-keys)"
+            if [ "${EMBEDDED}" != "${UPDATE_PUBLIC_KEYS}" ]; then
+              echo "::error::Embedded update public keys in build/bloodpad do not match BLOODPAD_UPDATE_PUBLIC_KEYS"
+              exit 1
+            fi
+            echo "Verified embedded update trust root in build/bloodpad"
+          elif [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            echo "::error::Tagged release binary is missing embedded BLOODPAD_UPDATE_PUBLIC_KEYS"
+            exit 1
+          fi
 
-      - name: Build and verify release binary (Windows)
+      - name: Build and verify release binary & embedded trust root (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
@@ -283,6 +309,15 @@ jobs:
           $reported = ($verLine -split '\s+')[1]
           if ($reported -ne $env:RELEASE_VERSION) {
             throw "build\bloodpad.exe reports version '$reported', expected '$env:RELEASE_VERSION'"
+          }
+          if ($env:UPDATE_PUBLIC_KEYS) {
+            $embedded = (& .\build\bloodpad.exe update embedded-keys | Select-Object -First 1).Trim()
+            if ($embedded -ne $env:UPDATE_PUBLIC_KEYS) {
+              throw "Embedded update public keys in build\bloodpad.exe do not match BLOODPAD_UPDATE_PUBLIC_KEYS"
+            }
+            Write-Host "Verified embedded update trust root in build\bloodpad.exe"
+          } elseif ($env:GITHUB_EVENT_NAME -eq "push") {
+            throw "Tagged release binary is missing embedded BLOODPAD_UPDATE_PUBLIC_KEYS"
           }
 
       - name: Package BloodPad.app (macOS)
@@ -352,11 +387,13 @@ jobs:
           if-no-files-found: error
 
   assets:
-    name: Collect release assets & checksums
+    name: Collect release assets, sign latest.json & checksums
     needs: [gate, build]
     runs-on: ubuntu-latest
     env:
       RELEASE_TAG: ${{ needs.gate.outputs.tag }}
+      RELEASE_CHANNEL: ${{ needs.gate.outputs.channel }}
+      UPDATE_PUBLIC_KEYS: ${{ needs.gate.outputs.update_public_keys }}
 
     steps:
       - name: Download all build artifacts
@@ -389,11 +426,52 @@ jobs:
             exit 1
           fi
 
+      - name: Sign & fail-closed verify latest.json with shipped binary's embedded trust root
+        env:
+          BLOODPAD_UPDATE_SIGNING_KEY: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) && secrets.BLOODPAD_UPDATE_SIGNING_KEY || '' }}
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "${tmp}"' EXIT
+          tar -xzf "release-assets/bloodpad-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz" -C "${tmp}"
+          SHIPPED_BIN="${tmp}/bloodpad-${RELEASE_TAG}-x86_64-unknown-linux-gnu/bloodpad"
+          chmod 0755 "${SHIPPED_BIN}"
+
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            # Dry runs ALWAYS use an ephemeral keypair and never touch the production signing key.
+            echo "Dry run (workflow_dispatch) — signing with ephemeral dry-run key"
+            "${SHIPPED_BIN}" update sign-manifest \
+              --tag "${RELEASE_TAG}" \
+              --assets-dir release-assets \
+              --out release-assets/latest.json \
+              --ephemeral-dry-run \
+              --pubkeys-out "${tmp}/ephemeral-pubkeys.txt"
+            EPHEMERAL_KEYS="$(cat "${tmp}/ephemeral-pubkeys.txt")"
+            "${SHIPPED_BIN}" update verify-manifest \
+              --manifest release-assets/latest.json \
+              --assets-dir release-assets \
+              --channel "${RELEASE_CHANNEL}" \
+              --pubkeys "${EPHEMERAL_KEYS}"
+          elif [ -n "${BLOODPAD_UPDATE_SIGNING_KEY}" ]; then
+            "${SHIPPED_BIN}" update sign-manifest \
+              --tag "${RELEASE_TAG}" \
+              --assets-dir release-assets \
+              --out release-assets/latest.json
+            # Fail-closed verification using the shipped binary's own embedded trust root.
+            "${SHIPPED_BIN}" update verify-manifest \
+              --manifest release-assets/latest.json \
+              --assets-dir release-assets \
+              --channel "${RELEASE_CHANNEL}"
+          else
+            echo "::error::BLOODPAD_UPDATE_SIGNING_KEY secret is required on tagged v* releases"
+            exit 1
+          fi
+
       - name: Generate and verify SHA256SUMS.txt
         working-directory: release-assets
         run: |
           set -euo pipefail
-          LC_ALL=C sha256sum -- bloodpad-* > SHA256SUMS.txt
+          LC_ALL=C sha256sum -- bloodpad-* latest.json > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
 

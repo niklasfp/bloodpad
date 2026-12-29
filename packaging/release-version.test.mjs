@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -12,6 +13,7 @@ import {
   releaseChannel,
   stampModelMetadata,
   validateReleaseVersion,
+  validateUpdatePublicKeys,
 } from "./release-version.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -129,13 +131,25 @@ Package {
 pub const APP_VERSION: str = "0.1.0"
 pub const BUILD_GIT_SHA: str = "dev"
 pub const BUILD_TOOLCHAIN: str = "blood 0.0.25"
+pub const EMBEDDED_UPDATE_PUBLIC_KEYS: str = ""
 `;
-  const stamped = stampModelMetadata(model, "0.1.0-rc.1", "a1b2c3d");
+  const key1 = Buffer.alloc(32, 0x11).toString("base64");
+  const key2 = Buffer.alloc(32, 0x22).toString("base64");
+  const keysCsv = `2026-main:${key1},2026-next:${key2}`;
+  const stamped = stampModelMetadata(model, "0.1.0-rc.1", "a1b2c3d", keysCsv);
   assert.deepEqual(parseModelFields(stamped), {
     appVersion: "0.1.0-rc.1",
     buildGitSha: "a1b2c3d",
     buildToolchain: "blood 0.0.25",
+    embeddedUpdatePublicKeys: keysCsv,
   });
+
+  assert.equal(validateUpdatePublicKeys(keysCsv), keysCsv);
+  assert.throws(() => validateUpdatePublicKeys(""));
+  assert.throws(() => validateUpdatePublicKeys("bad key id:AAAA"));
+  assert.throws(() => validateUpdatePublicKeys(`dup:${key1},dup:${key2}`));
+  assert.throws(() => validateUpdatePublicKeys("short:AAAA"));
+  assert.throws(() => validateUpdatePublicKeys("bad:not-valid-base64!!!"));
 });
 
 test("repository package.blood and src/app/model.blood stay in single-source-of-truth sync", () => {
@@ -152,4 +166,31 @@ test("repository package.blood and src/app/model.blood stay in single-source-of-
     tagOrVersion: `v${mf.version}`,
   });
   assert.equal(meta.version, mf.version);
+});
+
+test("CLI --require-update-keys fails closed when missing and succeeds when valid", () => {
+  const script = path.join(REPO_ROOT, "packaging", "release-version.mjs");
+  const mf = parseManifestFields(fs.readFileSync(path.join(REPO_ROOT, "package.blood"), "utf8"));
+  assert.throws(() => {
+    execFileSync(
+      process.execPath,
+      [script, "verify", "--tag", `v${mf.version}`, "--require-update-keys"],
+      { encoding: "utf8", stdio: "pipe" },
+    );
+  });
+  const key = Buffer.alloc(32, 0x33).toString("base64");
+  const out = execFileSync(
+    process.execPath,
+    [
+      script,
+      "verify",
+      "--tag",
+      `v${mf.version}`,
+      "--update-public-keys",
+      `ci-k1:${key}`,
+      "--require-update-keys",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.match(out, new RegExp(`update_public_keys=ci-k1:${key.replace(/[+/=]/g, "\\$&")}`));
 });

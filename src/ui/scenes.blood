@@ -6,7 +6,7 @@ namespace bloodpad.gui
 // =============================================================================
 
 pub fn list_scenes() -> str {
-    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\ncode-folding\nsplit-view\nsummary-modal\ntier3-sidebars\nmacro-modal\nhome-page\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\nsettings-modal\nsettings-typography\nfile-menu\nnarrow-1024\n"
+    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\ncode-folding\nsplit-view\nsummary-modal\ntier3-sidebars\nmacro-modal\nhome-page\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\nsettings-modal\nsettings-typography\nsettings-updates\nsettings-updates-available\nsettings-updates-staged\nabout-modal\nabout-update-available\nupdate-restart-modal\nfile-menu\nnarrow-1024\n"
 }
 
 /// Captures one settled Retina 2x offscreen GPU screenshot (with `.Tick` animation settle).
@@ -192,9 +192,79 @@ pub fn render_single_scene(
         bloodpad.state.reduce(mut state, .SetGoToInput { text: "42:12" })
     } else if scene_name == "settings-modal" {
         bloodpad.state.reduce(mut state, .OpenSettings)
+    } else if scene_name == "settings-updates" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        bloodpad.state.reduce(mut state, .OpenSettings)
+        bloodpad.state.reduce(mut state, .SelectSettingsCategory { cat: .Updates })
+    } else if scene_name == "settings-updates-available" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        state.update_status = .UpdateAvailable {
+            tag: "v0.2.0"
+            version: "0.2.0"
+            channel: .Stable
+            sequence: 1767100000u64
+            notes_url: "https://github.com/niklasfp/bloodpad/releases/tag/v0.2.0"
+            key_id: "2026-main"
+            can_self_update: false
+            asset: .None
+        }
+        bloodpad.state.reduce(mut state, .OpenSettings)
+        bloodpad.state.reduce(mut state, .SelectSettingsCategory { cat: .Updates })
+    } else if scene_name == "settings-updates-staged" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        state.update_capability = .LinuxUserInstall {
+            install_root: "/home/user/.local/lib/bloodpad"
+            bin_link: "/home/user/.local/bin/bloodpad"
+            xdg_data_dir: "/home/user/.local/share"
+        }
+        state.update_status = .StagedReady {
+            staged: bloodpad.updates.StagedUpdate {
+                tag: "v0.2.0"
+                version: "0.2.0"
+                channel: .Stable
+                sequence: 1767100000u64
+                notes_url: "https://github.com/niklasfp/bloodpad/releases/tag/v0.2.0"
+                staged_dir: "/home/user/.local/lib/bloodpad/staging/0.2.0-unpacked"
+                install_root: "/home/user/.local/lib/bloodpad"
+                bin_link: "/home/user/.local/bin/bloodpad"
+                xdg_data_dir: "/home/user/.local/share"
+            }
+        }
+        bloodpad.state.reduce(mut state, .OpenSettings)
+        bloodpad.state.reduce(mut state, .SelectSettingsCategory { cat: .Updates })
     } else if scene_name == "about-modal" {
         bloodpad.state.reduce(mut state, .SetTheme { id: .PlasticBlood })
         bloodpad.state.reduce(mut state, .OpenAbout)
+    } else if scene_name == "about-update-available" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        state.update_status = .UpdateAvailable {
+            tag: "v0.2.0"
+            version: "0.2.0"
+            channel: .Stable
+            sequence: 1767100000u64
+            notes_url: "https://github.com/niklasfp/bloodpad/releases/tag/v0.2.0"
+            key_id: "2026-main"
+            can_self_update: false
+            asset: .None
+        }
+        bloodpad.state.reduce(mut state, .OpenAbout)
+    } else if scene_name == "update-restart-modal" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        bloodpad.state.reduce(mut state, .InsertText { text: "// unsaved edit\n" })
+        state.update_status = .StagedReady {
+            staged: bloodpad.updates.StagedUpdate {
+                tag: "v0.2.0"
+                version: "0.2.0"
+                channel: .Stable
+                sequence: 1767100000u64
+                notes_url: "https://github.com/niklasfp/bloodpad/releases/tag/v0.2.0"
+                staged_dir: "/home/user/.local/lib/bloodpad/staging/0.2.0-unpacked"
+                install_root: "/home/user/.local/lib/bloodpad"
+                bin_link: "/home/user/.local/bin/bloodpad"
+                xdg_data_dir: "/home/user/.local/share"
+            }
+        }
+        bloodpad.state.reduce(mut state, .RequestRestartToUpdate)
     } else if scene_name == "command-palette" {
         bloodpad.state.reduce(mut state, .SetTheme { id: .BorealAurora })
         bloodpad.state.reduce(mut state, .OpenCommandPalette)

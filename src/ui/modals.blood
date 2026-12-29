@@ -263,6 +263,7 @@ priv fn draw_settings_modal(
                 draw_settings_nav_item(mut v, p, "sn_kb", "keyboard", "Keybindings", .Keybindings, s.settings_cat)
                 draw_settings_nav_item(mut v, p, "sn_lf", "externaldrive.fill", "Large Files", .LargeFiles, s.settings_cat)
                 draw_settings_nav_item(mut v, p, "sn_tm", "chevron.left.forwardslash.chevron.right", "Syntax & Languages", .Syntax, s.settings_cat)
+                draw_settings_nav_item(mut v, p, "sn_upd", "arrow.down.circle.fill", "Updates", .Updates, s.settings_cat)
             }
             v.rect("st_vsep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
 
@@ -837,6 +838,148 @@ priv fn draw_settings_modal(
                                 }
                             }
                         }
+                        .Updates => {
+                            let is_auto = s.settings.update_check_mode is .Auto
+                            let is_busy = (s.update_status is .Checking { .. }) || (s.update_status is .Staging { .. })
+                            let has_keys = bloodpad.model.has_embedded_update_keys()
+                            let can_check = has_keys && !is_busy
+                            let trust_label = if !has_keys {
+                                "Local source / dev build (no embedded release trust root — auto-checks suppressed)"
+                            } else {
+                                "Ed25519 signed manifest trust root embedded"
+                            }
+                            let upd_btn_st = v.style(ui.Style {
+                                bg: .Some(p.accent)
+                                hover_bg: .Some(p.accent.with_alpha(0.88))
+                                radius: 6.0
+                                pad: ui.Insets.xy(12.0, 6.0)
+                            })
+                            let upd_btn_txt = v.style(ui.Style { font: font_semibold(11.5), color: .Some(p.on_accent) })
+                            let sec_btn_st = v.style(ui.Style {
+                                bg: .Some(p.toolbar_bg)
+                                hover_bg: .Some(p.tab_hover_bg)
+                                border_w: 1.0
+                                border: .Some(p.border_strong)
+                                radius: 6.0
+                                pad: ui.Insets.xy(12.0, 6.0)
+                            })
+                            let sec_btn_txt = v.style(ui.Style { font: font_medium(11.5), color: .Some(p.ink) })
+                            let pill_ok_st = v.style(ui.Style {
+                                bg: .Some(p.accent_soft)
+                                border_w: 1.0
+                                border: .Some(p.accent.with_alpha(0.45))
+                                corners: .Capsule
+                                pad: ui.Insets.xy(8.0, 2.0)
+                            })
+                            let pill_ok_txt = v.style(ui.Style { font: font_mono(10.5), color: .Some(p.accent) })
+
+                            v.text("su_hdr", "Signed Release Updates", sec_hdr_st)
+                            v.text("su_sub", "Privacy-first by default: BloodPad makes zero network calls on startup unless automatic checks are enabled.", sub_st)
+
+                            draw_setting_toggle_row(
+                                mut v,
+                                p,
+                                "su_auto",
+                                "Automatic Update Checks on Startup",
+                                "Checks for Ed25519-signed releases off the UI thread at launch. Always disabled in headless, CI, and local dev builds.",
+                                is_auto,
+                                .ToggleAutoUpdateCheck,
+                            )
+
+                            v.col("su_ch_box", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: opt_box_st }) { mut v =>
+                                v.row("su_ch_row", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 10.0 }) { mut v =>
+                                    v.col("su_ch_tx", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                        v.text("su_ch_t", "Release Channel", opt_lbl_st)
+                                        v.text("su_ch_d", "Stable tracks tagged vX.Y.Z releases; Prerelease also discovers alpha, beta, and rc builds.", sub_st)
+                                    }
+                                    v.row("su_ch_pills", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                        draw_text_pill(mut v, p, "su_ch_stable", "Stable", s.settings.update_channel is .Stable, .SetUpdateChannel { channel: .Stable })
+                                        draw_text_pill(mut v, p, "su_ch_pre", "Prerelease", s.settings.update_channel is .Prerelease, .SetUpdateChannel { channel: .Prerelease })
+                                    }
+                                }
+                            }
+
+                            v.col("su_stat_box", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: opt_box_st }) { mut v =>
+                                v.row("su_stat_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 8.0 }) { mut v =>
+                                    v.text("su_stat_t", "Update Status", opt_lbl_st)
+                                    v.row("su_ver_p", ui.Box { w: .Hug, h: .Hug, align: .Center, style: pill_ok_st }) { mut v =>
+                                        v.text("su_ver_pt", "v${bloodpad.model.APP_VERSION} · ${s.settings.update_channel.label()}", pill_ok_txt)
+                                    }
+                                }
+                                v.text("su_cap", s.update_capability.summary(), sub_st)
+                                v.text("su_trust", trust_label, sub_st)
+                                v.rect("su_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+
+                                match s.update_status {
+                                    .Idle => {
+                                        v.text("su_st_idle", "Ready — click Check for Updates to query the signed release manifest.", sub_st)
+                                    }
+                                    .Checking { channel } => {
+                                        v.text("su_st_chk", "Checking ${channel.label()} channel for Ed25519-signed releases…", opt_lbl_st)
+                                    }
+                                    .UpToDate { latest_version, channel, key_id } => {
+                                        v.text("su_st_ok", "You are up to date (v${latest_version} verified on ${channel.label()} · key ${key_id}).", opt_lbl_st)
+                                    }
+                                    .UpdateAvailable { tag, channel, key_id, .. } => {
+                                        let key_note = if key_id.is_empty() { "" } else { " · key ${key_id}" }
+                                        v.text("su_st_av", "Update available: BloodPad ${tag} (${channel.label()}${key_note})", opt_lbl_st)
+                                        v.text("su_st_avd", "Verified Ed25519 manifest & anti-rollback sequence. Open the verified GitHub Release page to download.", sub_st)
+                                    }
+                                    .Staging { update } => {
+                                        v.text("su_st_stg", "Downloading, SHA-256 verifying, and probing BloodPad ${update.tag} (${update.channel.label()})…", opt_lbl_st)
+                                    }
+                                    .StagedReady { staged } => {
+                                        v.text("su_st_rdy", "BloodPad ${staged.tag} verified & staged (${staged.channel.label()})", opt_lbl_st)
+                                        v.text("su_st_rdyd", "Binary probe passed. Restart to atomically swap into ${staged.install_root}.", sub_st)
+                                    }
+                                    .NoStableRelease { detail, .. } => {
+                                        v.text("su_st_none", detail, sub_st)
+                                    }
+                                    .Error { message } => {
+                                        v.text("su_st_err", "Update check error: $message", v.style(ui.Style { font: font_sans(11.5), color: .Some(p.dirty_dot) }))
+                                    }
+                                }
+
+                                let has_primary_cta = (s.update_status is .UpdateAvailable { .. }) || (s.update_status is .StagedReady { .. })
+                                v.row("su_chk_row", ui.Box { w: .Fill, h: .Hug, justify: .Start, align: .Center, gap: 8.0 }) { mut v =>
+                                    match s.update_status {
+                                        .UpdateAvailable { notes_url, can_self_update, .. } => {
+                                            if can_self_update {
+                                                v.row("su_stage_btn", ui.Box { w: .Hug, h: .Hug, align: .Center, style: upd_btn_st }) { mut v =>
+                                                    v.on_click(.RequestStageLinuxUpdate)
+                                                    v.text("su_stage_btn_t", "Download & Stage Update", upd_btn_txt)
+                                                }
+                                                v.row("su_open_rel", ui.Box { w: .Hug, h: .Hug, align: .Center, style: sec_btn_st }) { mut v =>
+                                                    v.on_click(.RequestOpenReleaseUrl { url: notes_url.clone() })
+                                                    v.text("su_open_rel_t", "Open Release Page", sec_btn_txt)
+                                                }
+                                            } else {
+                                                v.row("su_open_rel", ui.Box { w: .Hug, h: .Hug, align: .Center, style: upd_btn_st }) { mut v =>
+                                                    v.on_click(.RequestOpenReleaseUrl { url: notes_url.clone() })
+                                                    v.text("su_open_rel_t", "Open Release Page", upd_btn_txt)
+                                                }
+                                            }
+                                        }
+                                        .StagedReady { staged } => {
+                                            v.row("su_restart_btn", ui.Box { w: .Hug, h: .Hug, align: .Center, style: upd_btn_st }) { mut v =>
+                                                v.on_click(.RequestRestartToUpdate)
+                                                v.text("su_restart_btn_t", "Restart to Update", upd_btn_txt)
+                                            }
+                                            v.row("su_rdy_notes", ui.Box { w: .Hug, h: .Hug, align: .Center, style: sec_btn_st }) { mut v =>
+                                                v.on_click(.RequestOpenReleaseUrl { url: staged.notes_url.clone() })
+                                                v.text("su_rdy_notes_t", "Release Notes", sec_btn_txt)
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    let chk_label = if is_busy { "Checking…" } else if !has_keys { "Release Builds Only" } else { "Check for Updates" }
+                                    v.row("su_chk_btn", ui.Box { w: .Hug, h: .Hug, align: .Center, style: if !can_check || has_primary_cta { sec_btn_st } else { upd_btn_st } }) { mut v =>
+                                        if can_check { v.on_click(.RequestUpdateCheck) }
+                                        v.text("su_chk_btn_t", chk_label, if !can_check || has_primary_cta { sec_btn_txt } else { upd_btn_txt })
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1267,10 +1410,108 @@ priv fn draw_modal(
                         v.text("ab_th", "Theme     : ${s.theme.label()}", mono_st)
                     }
                     v.text("ab_eng", "Piece Table + 64 KiB Paged LRU large-file engine · Pluggable VS Code & GitHub Linguist syntax engine · Hardware-accelerated Metal/Vulkan/D3D12 UI.", sub_st)
-                    v.row("ab_foot", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+                    let ab_upd_line = match s.update_status {
+                        .Idle => "Updates: ${s.settings.update_channel.label()} channel (${s.settings.update_check_mode.as_str()} checks)"
+                        .Checking { channel } => "Checking ${channel.label()} channel for signed updates…"
+                        .UpToDate { latest_version, channel, .. } => "Up to date — v${latest_version} verified (${channel.label()})"
+                        .UpdateAvailable { tag, .. } => "Update available: BloodPad ${tag} (Ed25519 verified)"
+                        .Staging { update } => "Downloading & verifying BloodPad ${update.tag}…"
+                        .StagedReady { staged } => "BloodPad ${staged.tag} staged & ready to restart"
+                        .NoStableRelease { detail, .. } => detail
+                        .Error { message } => "Update check failed: $message"
+                    }
+                    let ab_busy = (s.update_status is .Checking { .. }) || (s.update_status is .Staging { .. })
+                    let ab_can_check = bloodpad.model.has_embedded_update_keys() && !ab_busy
+                    v.col("ab_upd_box", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: info_box_st }) { mut v =>
+                        v.text("ab_upd_st", ab_upd_line, v.style(ui.Style { font: font_medium(11.5), color: .Some(p.ink) }))
+                        v.text("ab_upd_cap", s.update_capability.summary(), sub_st)
+                    }
+                    v.row("ab_foot", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 8.0 }) { mut v =>
+                        v.row("ab_foot_l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            if ab_can_check || ab_busy {
+                                draw_tb_btn(mut v, p, "ab_chk", "arrow.down.circle.fill", if ab_busy { "Checking…" } else { "Check for Updates" }, false, if ab_busy { .Noop } else { .RequestUpdateCheck })
+                            }
+                            match s.update_status {
+                                .UpdateAvailable { notes_url, can_self_update, .. } => {
+                                    if can_self_update {
+                                        draw_tb_btn(mut v, p, "ab_stage", "arrow.down.circle.fill", "Download & Stage", false, .RequestStageLinuxUpdate)
+                                    } else {
+                                        draw_tb_btn(mut v, p, "ab_open_rel", "arrow.up.right.square", "Open Release", false, .RequestOpenReleaseUrl { url: notes_url.clone() })
+                                    }
+                                }
+                                .StagedReady { .. } => {
+                                    v.row("ab_restart", ui.Box { w: .Hug, h: .Hug, align: .Center, style: acc_btn_st }) { mut v =>
+                                        v.on_click(.RequestRestartToUpdate)
+                                        v.text("ab_restart_t", "Restart to Update", acc_btn_txt)
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         v.row("ab_ok", ui.Box { w: .Hug, h: .Hug, align: .Center, style: acc_btn_st }) { mut v =>
                             v.on_click(.CancelModal)
                             v.text("ab_ok_t", "Close", acc_btn_txt)
+                        }
+                    }
+                }
+            }
+            .UpdateRestartConfirm => {
+                let dirty_names: Vec<str> = []
+                for ti in 0u64..s.tabs.len() {
+                    if s.tabs[ti].buf.dirty {
+                        dirty_names.push(s.tabs[ti].title.clone())
+                    }
+                }
+                let tag_s = match s.update_status {
+                    .StagedReady { staged } => staged.tag.clone()
+                    _ => "new release"
+                }
+                let warn_btn_st = v.style(ui.Style {
+                    bg: .Some(p.toolbar_bg)
+                    hover_bg: .Some(p.tab_hover_bg)
+                    border_w: 1.0
+                    border: .Some(p.border_strong)
+                    radius: 6.0
+                    pad: ui.Insets.xy(12.0, 6.0)
+                })
+                let warn_btn_txt = v.style(ui.Style { font: font_medium(12.0), color: .Some(p.ink) })
+                let info_box_st = v.style(ui.Style {
+                    bg: .Some(p.toolbar_bg.with_alpha(0.58))
+                    border_w: 1.0
+                    border: .Some(p.hairline)
+                    radius: 7.0
+                    pad: ui.Insets.xy(12.0, 8.0)
+                })
+                v.col("upd_restart_card", ui.Box { w: .Fixed { pt: 460.0 }, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+                    v.on_click(.Noop)
+                    v.row("ur_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                        v.row("ur_hl", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            sf_icon(mut v, "ur_ic", "arrow.down.circle.fill", 16.0, p.accent)
+                            v.text("ur_title", "Restart to Apply BloodPad ${tag_s}?", title_st)
+                        }
+                        draw_tb_btn(mut v, p, "ur_x", "xmark", "", false, .CancelModal)
+                    }
+                    v.text("ur_sub", "You have ${dirty_names.len()} tab(s) with unsaved changes. Save them before BloodPad atomically swaps to ${tag_s} and restarts.", sub_st)
+                    if !dirty_names.is_empty() {
+                        v.col("ur_list", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: info_box_st }) { mut v =>
+                            let lim = if dirty_names.len() > 6u64 { 6u64 } else { dirty_names.len() }
+                            for di in 0u64..lim {
+                                v.text("ur_d_$di", "• ${dirty_names[di]}", mono_st)
+                            }
+                            if dirty_names.len() > lim {
+                                v.text("ur_d_more", "… and ${dirty_names.len() - lim} more", sub_st)
+                            }
+                        }
+                    }
+                    v.row("ur_btns", ui.Box { w: .Fill, h: .Hug, justify: .End, gap: 8.0 }) { mut v =>
+                        draw_tb_btn(mut v, p, "ur_cancel", "xmark", "Cancel", false, .CancelModal)
+                        v.row("ur_nosave", ui.Box { w: .Hug, h: .Hug, align: .Center, style: warn_btn_st }) { mut v =>
+                            v.on_click(.ConfirmRestartToUpdate { save_dirty_first: false })
+                            v.text("ur_nosave_t", "Restart Without Saving", warn_btn_txt)
+                        }
+                        v.row("ur_save", ui.Box { w: .Hug, h: .Hug, align: .Center, style: acc_btn_st }) { mut v =>
+                            v.on_click(.ConfirmRestartToUpdate { save_dirty_first: true })
+                            v.text("ur_save_t", "Save All & Restart", acc_btn_txt)
                         }
                     }
                 }

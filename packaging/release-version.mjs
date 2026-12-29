@@ -47,10 +47,54 @@ export function parseManifestFields(manifestSrc) {
   return { version, toolchain };
 }
 
+export const KEY_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+
+export function validateUpdatePublicKeys(csv) {
+  if (typeof csv !== "string") {
+    throw new Error("BLOODPAD_UPDATE_PUBLIC_KEYS must be a string");
+  }
+  const trimmed = csv.trim();
+  if (!trimmed) {
+    throw new Error("BLOODPAD_UPDATE_PUBLIC_KEYS is empty");
+  }
+  if (/[\r\n"]/.test(trimmed)) {
+    throw new Error("BLOODPAD_UPDATE_PUBLIC_KEYS contains invalid characters");
+  }
+  const seenIds = new Set();
+  const normalized = [];
+  const entries = trimmed.split(",");
+  for (let i = 0; i < entries.length; i += 1) {
+    const item = entries[i].trim();
+    if (!item) {
+      throw new Error("Empty entry in BLOODPAD_UPDATE_PUBLIC_KEYS");
+    }
+    const colon = item.indexOf(":");
+    const keyId = colon === -1 ? `k${i + 1}` : item.slice(0, colon).trim();
+    const b64 = colon === -1 ? item : item.slice(colon + 1).trim();
+    if (!KEY_ID_RE.test(keyId)) {
+      throw new Error(`Invalid update public key_id '${keyId}'`);
+    }
+    if (seenIds.has(keyId)) {
+      throw new Error(`Duplicate update public key_id '${keyId}'`);
+    }
+    seenIds.add(keyId);
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64) || b64.length % 4 !== 0) {
+      throw new Error(`Malformed base64 for update public key '${keyId}'`);
+    }
+    const buf = Buffer.from(b64, "base64");
+    if (buf.length !== 32 || buf.toString("base64") !== b64) {
+      throw new Error(`Update public key '${keyId}' must decode canonically to 32 bytes`);
+    }
+    normalized.push(colon === -1 ? b64 : `${keyId}:${b64}`);
+  }
+  return normalized.join(",");
+}
+
 export function parseModelFields(modelSrc) {
   let appVersion = "";
   let buildGitSha = "";
   let buildToolchain = "";
+  let embeddedUpdatePublicKeys = "";
   for (const rawLine of modelSrc.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (line.startsWith("//")) continue;
@@ -66,8 +110,12 @@ export function parseModelFields(modelSrc) {
       const m = line.match(/^pub const BUILD_TOOLCHAIN:\s*str\s*=\s*"([^"]+)"/);
       if (m) buildToolchain = m[1];
     }
+    if (!embeddedUpdatePublicKeys) {
+      const m = line.match(/^pub const EMBEDDED_UPDATE_PUBLIC_KEYS:\s*str\s*=\s*"([^"]*)"/);
+      if (m) embeddedUpdatePublicKeys = m[1];
+    }
   }
-  return { appVersion, buildGitSha, buildToolchain };
+  return { appVersion, buildGitSha, buildToolchain, embeddedUpdatePublicKeys };
 }
 
 export function validateReleaseVersion({
@@ -133,16 +181,18 @@ export function validateReleaseVersion({
   };
 }
 
-export function stampModelMetadata(modelSrc, version, gitSha = "") {
+export function stampModelMetadata(modelSrc, version, gitSha = "", updatePublicKeys = "") {
   if (!isValidReleaseSemver(version)) {
     throw new Error(`Refusing to stamp invalid SemVer version '${version}'`);
   }
   if (gitSha && /[\r\n"]/.test(gitSha)) {
     throw new Error(`Refusing to stamp invalid git SHA '${gitSha}'`);
   }
+  const normalizedKeys = updatePublicKeys ? validateUpdatePublicKeys(updatePublicKeys) : "";
 
   let verReplaced = false;
   let shaReplaced = false;
+  let keysReplaced = false;
   const eol = modelSrc.includes("\r\n") ? "\r\n" : "\n";
   const hasTrailingNewline = modelSrc.endsWith("\n");
   const lines = modelSrc.split(/\r?\n/);
@@ -163,6 +213,14 @@ export function stampModelMetadata(modelSrc, version, gitSha = "") {
       shaReplaced = true;
       return `pub const BUILD_GIT_SHA: str = "${gitSha}"`;
     }
+    if (
+      normalizedKeys &&
+      !keysReplaced &&
+      /^pub const EMBEDDED_UPDATE_PUBLIC_KEYS:\s*str\s*=\s*"[^"]*"/.test(line)
+    ) {
+      keysReplaced = true;
+      return `pub const EMBEDDED_UPDATE_PUBLIC_KEYS: str = "${normalizedKeys}"`;
+    }
     return line;
   });
 
@@ -171,6 +229,11 @@ export function stampModelMetadata(modelSrc, version, gitSha = "") {
   }
   if (gitSha && !shaReplaced) {
     throw new Error("Could not find `pub const BUILD_GIT_SHA: str = ...` in src/app/model.blood");
+  }
+  if (normalizedKeys && !keysReplaced) {
+    throw new Error(
+      "Could not find `pub const EMBEDDED_UPDATE_PUBLIC_KEYS: str = ...` in src/app/model.blood",
+    );
   }
 
   return out.join(eol) + (hasTrailingNewline ? eol : "");
@@ -183,6 +246,8 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === "-h" || arg === "--help") {
       opts.help = true;
+    } else if (arg === "--require-update-keys") {
+      opts["require-update-keys"] = true;
     } else if (arg.startsWith("--")) {
       const key = arg.slice(2);
       const val = argv[i + 1];
@@ -200,8 +265,8 @@ function parseArgs(argv) {
 
 function usage() {
   return `Usage:
-  node packaging/release-version.mjs verify [--tag <vX.Y.Z>] [--dry-run-version <X.Y.Z>] [--github-output <FILE>] [--repo <DIR>]
-  node packaging/release-version.mjs stamp --version <X.Y.Z> [--sha <SHORT_SHA>] [--repo <DIR>]
+  node packaging/release-version.mjs verify [--tag <vX.Y.Z>] [--dry-run-version <X.Y.Z>] [--update-public-keys <CSV>] [--require-update-keys] [--github-output <FILE>] [--repo <DIR>]
+  node packaging/release-version.mjs stamp --version <X.Y.Z> [--sha <SHORT_SHA>] [--update-public-keys <CSV>] [--require-update-keys] [--repo <DIR>]
 `;
 }
 
@@ -242,6 +307,16 @@ function main(argv) {
       tagOrVersion,
     });
 
+    const rawKeys = (opts["update-public-keys"] || "").trim();
+    let validatedKeys = "";
+    if (rawKeys) {
+      validatedKeys = validateUpdatePublicKeys(rawKeys);
+    } else if (opts["require-update-keys"]) {
+      throw new Error(
+        "BLOODPAD_UPDATE_PUBLIC_KEYS repository variable is required and must be valid on tagged v* releases",
+      );
+    }
+
     const lines = [
       `tag=${meta.tag}`,
       `version=${meta.version}`,
@@ -249,6 +324,7 @@ function main(argv) {
       `channel=${meta.channel}`,
       `prerelease=${meta.prerelease}`,
       `toolchain=${meta.toolchain}`,
+      `update_public_keys=${validatedKeys}`,
     ];
     process.stdout.write(`${lines.join("\n")}\n`);
 
@@ -258,6 +334,7 @@ function main(argv) {
         `version=${meta.version}`,
         `channel=${meta.channel}`,
         `toolchain=${meta.toolchain}`,
+        `update_public_keys=${validatedKeys}`,
       ];
       fs.appendFileSync(opts["github-output"], `${ghLines.join("\n")}\n`, "utf8");
     }
@@ -276,7 +353,14 @@ function main(argv) {
       tagOrVersion: opts.version,
     });
     const sha = opts.sha || "";
-    const stamped = stampModelMetadata(modelSrc, meta.version, sha);
+    const rawKeys = (opts["update-public-keys"] || "").trim();
+    if (!rawKeys && opts["require-update-keys"]) {
+      throw new Error(
+        "BLOODPAD_UPDATE_PUBLIC_KEYS is required when stamping a tagged v* release",
+      );
+    }
+    const validatedKeys = rawKeys ? validateUpdatePublicKeys(rawKeys) : "";
+    const stamped = stampModelMetadata(modelSrc, meta.version, sha, validatedKeys);
     const verified = parseModelFields(stamped);
     if (verified.appVersion !== meta.version) {
       throw new Error(`Post-stamp check failed for APP_VERSION (${verified.appVersion})`);
@@ -284,9 +368,12 @@ function main(argv) {
     if (sha && verified.buildGitSha !== sha) {
       throw new Error(`Post-stamp check failed for BUILD_GIT_SHA (${verified.buildGitSha})`);
     }
+    if (validatedKeys && verified.embeddedUpdatePublicKeys !== validatedKeys) {
+      throw new Error("Post-stamp check failed for EMBEDDED_UPDATE_PUBLIC_KEYS");
+    }
     fs.writeFileSync(modelPath, stamped, "utf8");
     process.stdout.write(
-      `Stamped ${path.relative(repoDir, modelPath)}: version=${meta.version} (${meta.channel})${sha ? `, sha=${sha}` : ""}\n`,
+      `Stamped ${path.relative(repoDir, modelPath)}: version=${meta.version} (${meta.channel})${sha ? `, sha=${sha}` : ""}${validatedKeys ? `, keys=${validatedKeys.split(",").length}` : ""}\n`,
     );
     return 0;
   }

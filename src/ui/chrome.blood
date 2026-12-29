@@ -572,6 +572,8 @@ priv fn draw_menu_overlay(
                     draw_menu_item_when(mut v, p, "mf_close_all", "Close All Tabs", "", false, has_doc, .CloseAllTabs)
                     draw_menu_divider(mut v, p, "mf_d4")
                     draw_menu_item(mut v, p, "mf_prefs", "Settings…", "${mk},", false, .OpenSettings)
+                    let can_upd_chk = bloodpad.model.has_embedded_update_keys() && !(s.update_status is .Checking { .. }) && !(s.update_status is .Staging { .. })
+                    draw_menu_item_when(mut v, p, "mf_upd", "Check for Updates…", "", false, can_upd_chk, .RequestUpdateCheck)
                     draw_menu_item(mut v, p, "mf_about", "About BloodPad", "", false, .OpenAbout)
                 }
                 .Edit => {

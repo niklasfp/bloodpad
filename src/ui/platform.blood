@@ -179,9 +179,11 @@ pub fn is_menu_tag_enabled(s: bloodpad.model.EditorState, tag: u32) -> bool {
     let has_folds = can_fold && !s.tabs[s.active_tab].fold_ranges.is_empty()
     let has_folded = can_fold && !s.tabs[s.active_tab].folded_starts.is_empty()
     let has_ws = !s.workspace.root_path.is_empty()
+    let can_check_updates = bloodpad.model.has_embedded_update_keys() && !(s.update_status is .Checking { .. }) && !(s.update_status is .Staging { .. })
     match tag {
         // App-level & global preferences — always enabled
         1u32 | 2u32 | 10u32 | 11u32 | 21u32 | 22u32 | 79u32 | 80u32 | 81u32 | 82u32 | 83u32 | 84u32 | 85u32 | 86u32 | 87u32 | 88u32 | 90u32 | 119u32 | 120u32 | 148u32 | 150u32 | 171u32 | 180u32 => true
+        3u32 => can_check_updates
         t if t >= 100u32 && t <= 112u32 => true
         t if t >= 500u32 && t <= 519u32 => true
         // Context-conditional global & tab-count actions
@@ -240,6 +242,7 @@ pub fn map_macos_menu_cmd(cmd: u32, s: bloodpad.model.EditorState) -> Option<blo
     match cmd {
         1u32 => .Some(.OpenSettings)
         2u32 => .Some(.OpenAbout)
+        3u32 => .Some(.RequestUpdateCheck)
         10u32 => .Some(.NewTab)
         11u32 => .Some(.RequestOpenFile)
         12u32 => .Some(.ReopenClosedTab)

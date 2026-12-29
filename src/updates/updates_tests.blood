@@ -1,0 +1,1029 @@
+/// Unit, state, and offline loopback end-to-end integration tests for BloodPad's signed updates
+/// core (`latest.json`), anti-rollback (`updates.json`), opt-in UI state, and Linux self-updater.
+namespace bloodpad.updates
+
+priv fn sha256_hex_bytes(data: [u8]) -> str {
+    hex_encode_32(std.crypto.sha256(data))
+}
+
+priv struct TarEntry {
+    path: str
+    is_dir: bool
+    mode: u32
+    data: Vec<u8>
+}
+
+priv fn write_octal(mut hdr: Vec<u8>, off: u64, width: u64, val: u64) {
+    let v = val
+    let end = off + width
+    if width >= 2u64 {
+        hdr[end - 1u64] = 0u8
+        let i = end - 1u64
+        while i > off {
+            i -= 1u64
+            hdr[i] = ('0' + (v & 7u64).to_u8())
+            v = v >> 3u64
+        }
+    }
+}
+
+priv fn encode_tar_zst(entries: Vec<TarEntry>) -> Vec<u8> {
+    let tar_buf: Vec<u8> = Vec.with_capacity(4096u64)
+    for ei in 0u64..entries.len() {
+        let e = entries[ei]
+        let hdr = Vec.filled<u8>(512u64, 0u8)
+        let name_b = std.bytes.of_str(e.path)
+        let n_lim = if name_b.len() < 100u64 { name_b.len() } else { 100u64 }
+        for i in 0u64..n_lim { hdr[i] = name_b[i] }
+        write_octal(mut hdr, 100u64, 8u64, e.mode.to_u64())
+        write_octal(mut hdr, 108u64, 8u64, 0u64)
+        write_octal(mut hdr, 116u64, 8u64, 0u64)
+        let sz = if e.is_dir { 0u64 } else { e.data.len() }
+        write_octal(mut hdr, 124u64, 12u64, sz)
+        write_octal(mut hdr, 136u64, 12u64, 1700000000u64)
+        for i in 148u64..156u64 { hdr[i] = ' ' }
+        hdr[156u64] = if e.is_dir { '5' } else { '0' }
+        hdr[257u64] = 'u'; hdr[258u64] = 's'; hdr[259u64] = 't'; hdr[260u64] = 'a'; hdr[261u64] = 'r'; hdr[262u64] = 0u8
+        hdr[263u64] = '0'; hdr[264u64] = '0'
+        let csum: u64 = 0u64
+        for i in 0u64..512u64 { csum += hdr[i].to_u64() }
+        write_octal(mut hdr, 148u64, 7u64, csum)
+        hdr[155u64] = ' '
+        for i in 0u64..512u64 { tar_buf.push(hdr[i]) }
+        if !e.is_dir && sz > 0u64 {
+            for i in 0u64..sz { tar_buf.push(e.data[i]) }
+            let rem = sz % 512u64
+            if rem != 0u64 {
+                for _ in 0u64..(512u64 - rem) { tar_buf.push(0u8) }
+            }
+        }
+    }
+    for _ in 0u64..1024u64 { tar_buf.push(0u8) }
+    std.compress.zstd.compress(tar_buf.view_of())
+}
+
+priv fn hex_to_bytes32(hex: str) -> [u8; 32] {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    let _ = try { b.push_hex_decoded(hex)? } catch { std.Malformed { .. } => 0u64 }
+    let v = b.view_of()
+    let out: [u8; 32] = [0u8; 32]
+    let lim = if v.len() < 32u64 { v.len() } else { 32u64 }
+    for i in 0u64..lim { out[i] = v[i] }
+    out
+}
+
+priv fn make_test_seed(byte_val: u8) -> [u8; 32] {
+    let s: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { s[i] = byte_val }
+    s
+}
+
+priv fn make_signed_manifest(
+    version: str,
+    sequence: u64,
+    release_base: str,
+    seed: [u8; 32],
+    key_id: str,
+    linux_zst_size: u64,
+    linux_zst_sha: str,
+) -> ReleaseManifest {
+    let tag = "v${version}"
+    let sv = match parse_semver(version) {
+        .Ok(v) => v
+        .Err(_) => SemVer { major: 0u64, minor: 0u64, patch: 0u64, pre_kind: 0u8, pre_num: 0u64, pre_tail: "" }
+    }
+    let ch = if sv.is_prerelease() { "prerelease" } else { "stable" }
+    let fn_zst = "bloodpad-${tag}-x86_64-unknown-linux-gnu.tar.zst"
+    let fn_mac = "bloodpad-${tag}-aarch64-apple-darwin.zip"
+    let dummy_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let m = ReleaseManifest {
+        schema: MANIFEST_SCHEMA
+        app_id: APP_ID
+        tag: tag.clone()
+        version: version.clone()
+        channel: ch
+        sequence
+        notes_url: "${release_base}/tag/${tag}"
+        assets: [
+            ManifestAsset {
+                target: "x86_64-unknown-linux-gnu"
+                kind: "linux-unpacked-tar-zst"
+                filename: fn_zst.clone()
+                url: "${release_base}/download/${tag}/${fn_zst}"
+                size: linux_zst_size
+                sha256: linux_zst_sha.clone()
+            },
+            ManifestAsset {
+                target: "aarch64-apple-darwin"
+                kind: "macos-app-zip"
+                filename: fn_mac.clone()
+                url: "${release_base}/download/${tag}/${fn_mac}"
+                size: 4096u64
+                sha256: dummy_sha
+            },
+        ]
+        signatures: []
+    }
+    sign_manifest_append(mut m, seed, key_id)
+    m
+}
+
+/// Minimal single-threaded loopback HTTP/1.1 fixture server handling `max_requests` sequential
+/// connections on `listener` and matching paths against `routes`.
+priv struct LoopbackRoute {
+    path: str
+    status: u64
+    content_type: str
+    body: Vec<u8>
+}
+
+priv fn serve_loopback_routes(
+    listener: std.os.Fd,
+    routes: Vec<LoopbackRoute>,
+    max_requests: u64,
+) needs { std.sys.Net, std.sys.Fs } {
+    for _ in 0u64..max_requests {
+        let conn = try {
+            std.sys.Net.accept(listener)?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        defer std.sys.Fs.close_quiet(move conn)
+
+        let req_buf = std.bytes.Bytes.with_capacity(2048u64)
+        let _ = try { std.sys.Net.recv_upto(conn, mut req_buf, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        let req_text = bloodpad.buffer.bytes_to_utf8_lossy(req_buf.view_of())
+        let req_path = "/"
+        let lines = req_text.lines()
+        if lines.len() > 0u64 {
+            let parts = lines[0].split(" ")
+            if parts.len() >= 2u64 {
+                req_path = parts[1].clone()
+            }
+        }
+
+        let matched_idx: Option<u64> = .None
+        for ri in 0u64..routes.len() {
+            if routes[ri].path == req_path {
+                matched_idx = .Some(ri)
+                break
+            }
+        }
+
+        let resp = std.bytes.Bytes.with_capacity(512u64)
+        match matched_idx {
+            .Some(idx) => {
+                let r = routes[idx]
+                let reason = if r.status == 200u64 { "OK" } else if r.status == 404u64 { "Not Found" } else { "Error" }
+                resp.push_str("HTTP/1.1 ${r.status} ${reason}\r\n")
+                resp.push_str("Content-Type: ${r.content_type}\r\n")
+                resp.push_str("Content-Length: ${r.body.len()}\r\n")
+                resp.push_str("Connection: close\r\n\r\n")
+                resp.push_bytes(r.body.view_of())
+            }
+            .None => {
+                resp.push_str("HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found")
+            }
+        }
+        let _ = try { std.sys.Net.send(conn, resp.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+// =============================================================================
+// 1. Cryptographic Vectors (RFC 8032 Ed25519 & NIST SHA-256) + Base64
+// =============================================================================
+
+test "rfc8032 ed25519 and nist sha256 test vectors" {
+    // NIST SHA-256("abc")
+    let abc_sha = sha256_hex_bytes(std.bytes.of_str("abc").view_of())
+    assert(abc_sha == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+    // RFC 8032 Section 7.1 TEST 1 (empty message)
+    let seed1 = hex_to_bytes32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    let exp_pub1 = hex_to_bytes32("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    let got_pub1 = std.crypto.ed25519_public(seed1)
+    assert(std.crypto.ed_key_equal(got_pub1, exp_pub1))
+
+    let empty_msg: Vec<u8> = []
+    let sig1 = std.crypto.ed25519_sign_bytes(seed1, empty_msg.view_of())
+    let exp_sig1_b = std.bytes.Bytes.with_capacity(64u64)
+    let _ = try {
+        exp_sig1_b.push_hex_decoded("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")?
+    } catch {
+        std.Malformed { .. } => 0u64
+    }
+    let exp_v = exp_sig1_b.view_of()
+    assert(exp_v.len() == 64u64)
+    for i in 0u64..64u64 { assert(sig1[i] == exp_v[i]) }
+    assert(std.crypto.ed25519_verify_bytes(exp_pub1, empty_msg.view_of(), exp_v) is .Valid)
+
+    // Strict Base64 roundtrip & rejection
+    let raw_in = std.bytes.of_str("BloodPad-Ed25519!")
+    let enc = base64_encode(raw_in.view_of())
+    assert(base64_decode(enc) is .Ok(_))
+    assert(base64_decode("not!valid") is .Err(_))
+    assert(base64_decode("AA=A") is .Err(_))
+    assert(base64_decode("AB==") is .Err(_))
+}
+
+// =============================================================================
+// 2. SemVer Precedence, Canonical Manifest Signing, Key Rotation & Fail-Closed
+// =============================================================================
+
+test "semver precedence and channel parsing" {
+    assert(is_newer_version("0.1.0-alpha", "0.1.0-alpha.1") is .Ok(true))
+    assert(is_newer_version("0.1.0-alpha.1", "0.1.0-beta.1") is .Ok(true))
+    assert(is_newer_version("0.1.0-beta.1", "0.1.0-rc.1") is .Ok(true))
+    assert(is_newer_version("0.1.0-rc.1", "0.1.0") is .Ok(true))
+    assert(is_newer_version("0.1.0", "0.1.0") is .Ok(false))
+    assert(is_newer_version("0.2.0", "0.1.9") is .Ok(false))
+    assert(is_newer_version("0.1.0", "0.2.0-rc.1") is .Ok(true))
+    assert(parse_semver("0.1.0-nightly") is .Err(_))
+    assert(parse_semver("0.1") is .Err(_))
+}
+
+test "manifest signature verification, key rotation, and fail-closed rejection" {
+    let seed_old = make_test_seed(0x11u8)
+    let seed_new = make_test_seed(0x22u8)
+    let seed_rogue = make_test_seed(0x99u8)
+    let pk_old = std.crypto.ed25519_public(seed_old)
+    let pk_new = std.crypto.ed25519_public(seed_new)
+    let keys_csv = "${format_public_key_entry("2025-old", pk_old)},${format_public_key_entry("2026-new", pk_new)}"
+    let keys: Vec<TrustedPublicKey> = match parse_public_keys(keys_csv) {
+        .Ok(k) => k
+        .Err(_) => { assert(false); [] }
+    }
+    assert(keys.len() == 2u64)
+
+    // Malformed / duplicate public keys fail closed
+    assert(parse_public_keys("") is .Err(_))
+    assert(parse_public_keys("bad id:AAAA") is .Err(_))
+    assert(parse_public_keys("${format_public_key_entry("dup", pk_old)},${format_public_key_entry("dup", pk_new)}") is .Err(_))
+
+    // Valid manifest signed with rotated new key passes
+    let dummy_sha = sha256_hex_bytes(std.bytes.of_str("archive-bytes").view_of())
+    let m = make_signed_manifest("0.2.0", 1767100000u64, GITHUB_RELEASE_BASE, seed_new, "2026-new", 1024u64, dummy_sha)
+    let vr = verify_manifest(m, keys.view_of(), VerifyOptions { expected_channel: .Some(.Stable) })
+    assert(vr is .Ok(kid) && kid == "2026-new")
+
+    // Reordering assets keeps canonical payload identical
+    let reordered = ReleaseManifest {
+        schema: m.schema
+        app_id: m.app_id.clone()
+        tag: m.tag.clone()
+        version: m.version.clone()
+        channel: m.channel.clone()
+        sequence: m.sequence
+        notes_url: m.notes_url.clone()
+        assets: [
+            ManifestAsset { target: m.assets[1].target.clone(), kind: m.assets[1].kind.clone(), filename: m.assets[1].filename.clone(), url: m.assets[1].url.clone(), size: m.assets[1].size, sha256: m.assets[1].sha256.clone() },
+            ManifestAsset { target: m.assets[0].target.clone(), kind: m.assets[0].kind.clone(), filename: m.assets[0].filename.clone(), url: m.assets[0].url.clone(), size: m.assets[0].size, sha256: m.assets[0].sha256.clone() },
+        ]
+        signatures: [ManifestSignature { key_id: m.signatures[0].key_id.clone(), sig: m.signatures[0].sig.clone() }]
+    }
+    assert(verify_manifest(reordered, keys.view_of(), VerifyOptions { expected_channel: .Some(.Stable) }) is .Ok(_))
+
+    // Tampered SHA-256 rejected
+    let bad_sha = decode_manifest_json(encode_manifest_json(m))
+    if move bad_sha is .Ok(bm) {
+        bm.assets[0].sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+        assert(verify_manifest(bm, keys.view_of(), VerifyOptions {}) is .Err(_))
+    } else {
+        assert(false)
+    }
+
+    // Tampered URL host rejected (even if signed by trusted key!)
+    let bad_url_m = make_signed_manifest("0.2.0", 1767100000u64, "https://evil.example/releases", seed_new, "2026-new", 1024u64, dummy_sha)
+    assert(verify_manifest(bad_url_m, keys.view_of(), VerifyOptions {}) is .Err(_))
+
+    // Rogue signing key rejected
+    let rogue_m = make_signed_manifest("0.2.0", 1767100000u64, GITHUB_RELEASE_BASE, seed_rogue, "2026-new", 1024u64, dummy_sha)
+    assert(verify_manifest(rogue_m, keys.view_of(), VerifyOptions {}) is .Err(_))
+
+    // Prerelease manifest rejected on stable channel, allowed on prerelease channel
+    let pre_m = make_signed_manifest("0.2.0-rc.1", 1767100001u64, GITHUB_RELEASE_BASE, seed_old, "2025-old", 1024u64, dummy_sha)
+    assert(verify_manifest(pre_m, keys.view_of(), VerifyOptions { expected_channel: .Some(.Stable) }) is .Err(_))
+    assert(verify_manifest(pre_m, keys.view_of(), VerifyOptions { expected_channel: .Some(.Prerelease) }) is .Ok(kid) && kid == "2025-old")
+}
+
+// =============================================================================
+// 3. Monotonic Anti-Rollback State (`updates.json`)
+// =============================================================================
+
+test "anti-rollback persists monotonic sequence per channel+target and fails closed" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bloodpad-arb-")? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        let state_file = std.path.join(tmp.path(), "updates.json")
+        assert(check_and_record_anti_rollback(state_file, .Stable, "x86_64-unknown-linux-gnu", 1000u64, "0.2.0") is .Ok(()))
+        // Equal sequence allowed (idempotent re-check)
+        assert(check_and_record_anti_rollback(state_file, .Stable, "x86_64-unknown-linux-gnu", 1000u64, "0.2.0") is .Ok(()))
+        // Rollback rejected!
+        assert(check_and_record_anti_rollback(state_file, .Stable, "x86_64-unknown-linux-gnu", 999u64, "0.1.9") is .Err(_))
+        // Different channel is tracked independently
+        assert(check_and_record_anti_rollback(state_file, .Prerelease, "x86_64-unknown-linux-gnu", 500u64, "0.2.0-rc.1") is .Ok(()))
+        // Advancing sequence works
+        assert(check_and_record_anti_rollback(state_file, .Stable, "x86_64-unknown-linux-gnu", 1050u64, "0.2.1") is .Ok(()))
+        assert(check_and_record_anti_rollback(state_file, .Stable, "x86_64-unknown-linux-gnu", 1000u64, "0.2.0") is .Err(_))
+
+        // Corrupt updates.json fails closed
+        let _ = try { std.sys.Fs.write_atomic(state_file, std.bytes.of_str("{not json").view_of())?; true } catch { std.sys.IoError { .. } => false }
+        assert(check_and_record_anti_rollback(state_file, .Stable, "x86_64-unknown-linux-gnu", 2000u64, "0.3.0") is .Err(_))
+    }
+}
+
+// =============================================================================
+// 4. Offline Loopback Integration Tests (Stable, Prerelease, Rollback, Tamper)
+// =============================================================================
+
+test "offline loopback update check: stable, prerelease selection, rollback, and tamper rejection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bloodpad-loopback-")? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        let seed = make_test_seed(0x42u8)
+        let pk = std.crypto.ed25519_public(seed)
+        let pubkeys_csv = format_public_key_entry("loopback-k1", pk)
+        let dummy_sha = sha256_hex_bytes(std.bytes.of_str("payload").view_of())
+
+        let listener = try {
+            std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        } catch {
+            std.sys.IoError { .. } => { assert(false); return }
+        }
+        let port = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError { .. } => 0u16 }
+        assert(port > 0u16)
+        let base_url = "http://127.0.0.1:${port}/releases"
+
+        let m_stable_new = make_signed_manifest("0.2.0", 2000u64, base_url, seed, "loopback-k1", 512u64, dummy_sha)
+        let old_base_url = "http://127.0.0.1:${port}/releases-old"
+        let m_stable_old = make_signed_manifest("0.1.9", 1500u64, old_base_url, seed, "loopback-k1", 512u64, dummy_sha)
+        let m_pre = make_signed_manifest("0.3.0-rc.1", 3000u64, base_url, seed, "loopback-k1", 512u64, dummy_sha)
+        let tamper_json = encode_manifest_json(m_stable_new).replace("0.2.0", "0.2.9")
+
+        // Releases API JSON includes a draft (ignored), a prerelease with unpinned manifest (ignored), and valid v0.3.0-rc.1
+        let api_json = """
+[
+  {"tag_name":"v0.9.0-rc.1","draft":true,"prerelease":true,"assets":[{"name":"latest.json","browser_download_url":"${base_url}/download/v0.9.0-rc.1/latest.json"}]},
+  {"tag_name":"v0.4.0-alpha.1","draft":false,"prerelease":true,"assets":[{"name":"latest.json","browser_download_url":"https://evil.example/latest.json"}]},
+  {"tag_name":"v0.3.0-rc.1","draft":false,"prerelease":true,"assets":[{"name":"latest.json","browser_download_url":"${base_url}/download/v0.3.0-rc.1/latest.json"}]}
+]
+"""
+
+        let routes: Vec<LoopbackRoute> = [
+            LoopbackRoute {
+                path: "/releases/latest/download/latest.json"
+                status: 200u64
+                content_type: "application/json"
+                body: std.bytes.of_str(encode_manifest_json(m_stable_new))
+            },
+            LoopbackRoute {
+                path: "/releases-old/latest/download/latest.json"
+                status: 200u64
+                content_type: "application/json"
+                body: std.bytes.of_str(encode_manifest_json(m_stable_old))
+            },
+            LoopbackRoute {
+                path: "/releases-tamper/latest/download/latest.json"
+                status: 200u64
+                content_type: "application/json"
+                body: std.bytes.of_str(tamper_json)
+            },
+            LoopbackRoute {
+                path: "/releases-empty/latest/download/latest.json"
+                status: 404u64
+                content_type: "text/plain"
+                body: std.bytes.of_str("not found")
+            },
+            LoopbackRoute {
+                path: "/api/releases"
+                status: 200u64
+                content_type: "application/json"
+                body: std.bytes.of_str(api_json)
+            },
+            LoopbackRoute {
+                path: "/releases/download/v0.3.0-rc.1/latest.json"
+                status: 200u64
+                content_type: "application/json"
+                body: std.bytes.of_str(encode_manifest_json(m_pre))
+            },
+        ]
+
+        let state_file = std.path.join(tmp.path(), "updates.json")
+        scope {
+            let srv = fork {
+                serve_loopback_routes(listener, routes, 7u64)
+            }
+            defer {
+                let _ = std.tasks.Task.join_ok(move srv)
+                std.sys.Fs.close_quiet(move listener)
+            }
+
+            // 1. Stable check succeeds and records high-water seq 2000
+            let r1 = check_for_updates(FetchConfig {
+                channel: .Stable
+                current_version: "0.1.0"
+                target: "x86_64-unknown-linux-gnu"
+                public_keys_csv: pubkeys_csv.clone()
+                state_path: state_file.clone()
+                release_base_url: base_url.clone()
+                allow_insecure_loopback: true
+            })
+            assert(r1 is .UpdateAvailable { update } && update.version == "0.2.0" && update.sequence == 2000u64)
+
+            // 2. Rollback to older validly-signed sequence 1500 fails closed via anti-rollback state!
+            let r_rollback = check_for_updates(FetchConfig {
+                channel: .Stable
+                current_version: "0.1.0"
+                target: "x86_64-unknown-linux-gnu"
+                public_keys_csv: pubkeys_csv.clone()
+                state_path: state_file.clone()
+                release_base_url: old_base_url.clone()
+                allow_insecure_loopback: true
+            })
+            assert(r_rollback is .Error { message } && message.contains("Rollback rejected"))
+
+            // 3. Tampered manifest over loopback fails closed!
+            let r_tamper = check_for_updates(FetchConfig {
+                channel: .Stable
+                current_version: "0.1.0"
+                target: "x86_64-unknown-linux-gnu"
+                public_keys_csv: pubkeys_csv.clone()
+                state_path: state_file.clone()
+                release_base_url: "http://127.0.0.1:${port}/releases-tamper"
+                allow_insecure_loopback: true
+            })
+            assert(r_tamper is .Error { .. })
+
+            // 4. 404 on stable channel reports NoStableRelease
+            let r_none = check_for_updates(FetchConfig {
+                channel: .Stable
+                current_version: "0.1.0"
+                target: "x86_64-unknown-linux-gnu"
+                public_keys_csv: pubkeys_csv.clone()
+                state_path: state_file.clone()
+                release_base_url: "http://127.0.0.1:${port}/releases-empty"
+                allow_insecure_loopback: true
+            })
+            assert(r_none is .NoStableRelease { .. })
+
+            // 3. Prerelease channel skips draft & unpinned prerelease, selects v0.3.0-rc.1 (2 requests: API + manifest)
+            let r_pre = check_for_updates(FetchConfig {
+                channel: .Prerelease
+                current_version: "0.2.0"
+                target: "x86_64-unknown-linux-gnu"
+                public_keys_csv: pubkeys_csv.clone()
+                state_path: state_file.clone()
+                release_base_url: base_url.clone()
+                api_releases_url: "http://127.0.0.1:${port}/api/releases"
+                allow_insecure_loopback: true
+            })
+            assert(r_pre is .UpdateAvailable { update } && update.version == "0.3.0-rc.1" && update.channel is .Prerelease)
+
+            // 4. UpToDate when already on 0.2.0 on stable channel
+            let r_same = check_for_updates(FetchConfig {
+                channel: .Stable
+                current_version: "0.2.0"
+                target: "x86_64-unknown-linux-gnu"
+                public_keys_csv: pubkeys_csv.clone()
+                state_path: state_file.clone()
+                release_base_url: base_url.clone()
+                allow_insecure_loopback: true
+            })
+            assert(r_same is .UpToDate { latest_version, .. } && latest_version == "0.2.0")
+        }
+    }
+}
+
+// =============================================================================
+// 5. Linux User Install (`--install-linux` / `--uninstall-linux`), `.tar.zst` Safety,
+//    Loopback Staging, Binary Probe Rejection, and Atomic Swap
+// =============================================================================
+
+test "per-os install capability matrix and tar path safety" {
+    assert(detect_install_capability_for(InstallProbeEnv { is_macos: true }) is .MacOsAdHocBundle)
+    assert(detect_install_capability_for(InstallProbeEnv { is_windows: true }) is .WindowsPortableZip)
+    assert(detect_install_capability_for(InstallProbeEnv {
+        is_linux: true
+        exe_path: "/home/alice/.local/lib/bloodpad/releases/0.1.0/bin/bloodpad"
+        home_dir: "/home/alice"
+    }) is .LinuxUserInstall { .. })
+    assert(detect_install_capability_for(InstallProbeEnv {
+        is_linux: true
+        exe_path: "/home/alice/.local/lib/bloodpad/releases/0.1.0/bin/bloodpad"
+        home_dir: "/home/alice"
+        flatpak_id: "io.bloodpad.App"
+    }) is .LinuxManagedOrReadOnly { .. })
+    assert(detect_install_capability_for(InstallProbeEnv {
+        is_linux: true
+        exe_path: "/usr/bin/bloodpad"
+        home_dir: "/home/alice"
+    }) is .LinuxManagedOrReadOnly { .. })
+    assert(detect_install_capability_for(InstallProbeEnv {
+        is_linux: true
+        exe_path: "/nix/store/abc-bloodpad/bin/bloodpad"
+        home_dir: "/home/alice"
+    }) is .LinuxManagedOrReadOnly { .. })
+
+    assert(sanitize_tar_entry_path("./bin/bloodpad") is .Ok(p) && p == "bin/bloodpad")
+    assert(sanitize_tar_entry_path("../evil") is .Err(_))
+    assert(sanitize_tar_entry_path("/etc/passwd") is .Err(_))
+    assert(sanitize_tar_entry_path("a\\b") is .Err(_))
+}
+
+test "linux user install, uninstall, loopback tar.zst staging, probe rejection, and atomic swap" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bloodpad-linux-upd-")? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        let fake_home = std.path.join(tmp.path(), "home")
+        let src_bundle = std.path.join(tmp.path(), "bundle")
+        let src_bin = std.path.join(src_bundle, "bloodpad")
+        let v1_script = "#!/bin/sh\necho \"BloodPad 0.1.0 (dev0001, blood 0.0.25)\"\n"
+        let _ = try { std.sys.Fs.make_dir_all(src_bundle)?; true } catch { std.sys.IoError { .. } => false }
+        let fd1 = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(src_bin), .Truncate, 493u32)? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        let _ = try { std.sys.Fs.write_all(fd1, std.bytes.of_str(v1_script).view_of())?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.close_quiet(move fd1)
+
+        // 1. Install v0.1.0 into fake_home/.local/lib/bloodpad
+        let inst = install_linux_user_bundle(LinuxInstallParams {
+            home_dir: fake_home.clone()
+            source_exe: src_bin.clone()
+            source_root: src_bundle.clone()
+            version: "0.1.0"
+        })
+        assert(inst is .Ok(_))
+        let install_root = std.path.join(std.path.join(std.path.join(fake_home, ".local"), "lib"), "bloodpad")
+        let bin_link = std.path.join(std.path.join(std.path.join(fake_home, ".local"), "bin"), "bloodpad")
+        let xdg_dir = std.path.join(std.path.join(fake_home, ".local"), "share")
+        let desktop_p = std.path.join(std.path.join(xdg_dir, "applications"), "bloodpad.desktop")
+        assert((try { std.sys.Fs.exists(desktop_p)? } catch { std.sys.IoError { .. } => false }))
+        let resolved_v1 = try { std.sys.Fs.resolve(bin_link)? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        assert(probe_staged_binary(resolved_v1, "0.1.0", .Stable) is .Ok(()))
+
+        // 2. Build good v0.2.0 .tar.zst and bad-probe (reports 0.1.9) .tar.zst
+        let v2_good_script = "#!/bin/sh\necho \"BloodPad 0.2.0 (rel0002, blood 0.0.25)\"\n"
+        let v2_bad_script = "#!/bin/sh\necho \"BloodPad 0.1.9 (wrong, blood 0.0.25)\"\n"
+        let good_zst = encode_tar_zst([
+            TarEntry { path: "bin", is_dir: true, mode: 493u32, data: [] },
+            TarEntry { path: "bin/bloodpad", is_dir: false, mode: 493u32, data: std.bytes.of_str(v2_good_script) },
+        ])
+        let bad_zst = encode_tar_zst([
+            TarEntry { path: "bin", is_dir: true, mode: 493u32, data: [] },
+            TarEntry { path: "bin/bloodpad", is_dir: false, mode: 493u32, data: std.bytes.of_str(v2_bad_script) },
+        ])
+        let good_sha = sha256_hex_bytes(good_zst.view_of())
+        let bad_sha = sha256_hex_bytes(bad_zst.view_of())
+
+        let listener = try {
+            std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        } catch {
+            std.sys.IoError { .. } => { assert(false); return }
+        }
+        let port = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError { .. } => 0u16 }
+        let base_url = "http://127.0.0.1:${port}/releases"
+
+        let routes: Vec<LoopbackRoute> = [
+            LoopbackRoute {
+                path: "/releases/download/v0.2.0/bloodpad-v0.2.0-x86_64-unknown-linux-gnu.tar.zst"
+                status: 200u64
+                content_type: "application/zstd"
+                body: good_zst.clone()
+            },
+            LoopbackRoute {
+                path: "/releases/download/v0.2.0-bad/bloodpad-v0.2.0-x86_64-unknown-linux-gnu.tar.zst"
+                status: 200u64
+                content_type: "application/zstd"
+                body: bad_zst.clone()
+            },
+        ]
+
+        scope {
+            let srv = fork {
+                serve_loopback_routes(listener, routes, 3u64)
+            }
+            defer {
+                let _ = std.tasks.Task.join_ok(move srv)
+                std.sys.Fs.close_quiet(move listener)
+            }
+
+            // 2a. SHA-256 mismatch rejected
+            let upd_bad_sha = AvailableUpdate {
+                tag: "v0.2.0"
+                version: "0.2.0"
+                channel: .Stable
+                sequence: 2000u64
+                notes_url: "${base_url}/tag/v0.2.0"
+                verified_key_id: "k1"
+                asset: .Some(ManifestAsset {
+                    target: "x86_64-unknown-linux-gnu"
+                    kind: "linux-unpacked-tar-zst"
+                    filename: "bloodpad-v0.2.0-x86_64-unknown-linux-gnu.tar.zst"
+                    url: "${base_url}/download/v0.2.0/bloodpad-v0.2.0-x86_64-unknown-linux-gnu.tar.zst"
+                    size: good_zst.len()
+                    sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+                })
+            }
+            let no_cancel = std.sync.Atomic.new(false)
+            assert(stage_linux_update_cancellable(upd_bad_sha, install_root, bin_link, xdg_dir, true, no_cancel) is .Err(_))
+
+            // 2b. Staged binary probe mismatch rejected (never promoted!)
+            let upd_bad_probe = AvailableUpdate {
+                tag: "v0.2.0"
+                version: "0.2.0"
+                channel: .Stable
+                sequence: 2000u64
+                notes_url: "${base_url}/tag/v0.2.0"
+                verified_key_id: "k1"
+                asset: .Some(ManifestAsset {
+                    target: "x86_64-unknown-linux-gnu"
+                    kind: "linux-unpacked-tar-zst"
+                    filename: "bloodpad-v0.2.0-x86_64-unknown-linux-gnu.tar.zst"
+                    url: "${base_url}/download/v0.2.0-bad/bloodpad-v0.2.0-x86_64-unknown-linux-gnu.tar.zst"
+                    size: bad_zst.len()
+                    sha256: bad_sha
+                })
+            }
+            assert(stage_linux_update_cancellable(upd_bad_probe, install_root, bin_link, xdg_dir, true, no_cancel) is .Err(_))
+
+            // 2c. Valid archive stages, passes probe, and atomically swaps `current` to 0.2.0!
+            let upd_good = AvailableUpdate {
+                tag: "v0.2.0"
+                version: "0.2.0"
+                channel: .Stable
+                sequence: 2000u64
+                notes_url: "${base_url}/tag/v0.2.0"
+                verified_key_id: "k1"
+                asset: .Some(ManifestAsset {
+                    target: "x86_64-unknown-linux-gnu"
+                    kind: "linux-unpacked-tar-zst"
+                    filename: "bloodpad-v0.2.0-x86_64-unknown-linux-gnu.tar.zst"
+                    url: "${base_url}/download/v0.2.0/bloodpad-v0.2.0-x86_64-unknown-linux-gnu.tar.zst"
+                    size: good_zst.len()
+                    sha256: good_sha
+                })
+            }
+            let staged_res = stage_linux_update_cancellable(upd_good, install_root, bin_link, xdg_dir, true, no_cancel)
+            let .Ok(staged) = move staged_res else { assert(false); return }
+            let swapped = apply_staged_linux_update(staged)
+            assert(swapped is .Ok(_))
+            let resolved_v2 = try { std.sys.Fs.resolve(bin_link)? } catch { std.sys.IoError { .. } => { assert(false); return } }
+            assert(probe_staged_binary(resolved_v2, "0.2.0", .Stable) is .Ok(()))
+        }
+
+        // 3. Uninstall removes install_root, symlink, and desktop entry cleanly
+        assert(uninstall_linux_user_bundle(fake_home) is .Ok(_))
+        assert(!(try { std.sys.Fs.exists(install_root)? } catch { std.sys.IoError { .. } => true }))
+        assert(!(try { std.sys.Fs.exists(bin_link)? } catch { std.sys.IoError { .. } => true }))
+        assert(!(try { std.sys.Fs.exists(desktop_p)? } catch { std.sys.IoError { .. } => true }))
+    }
+}
+
+// =============================================================================
+// 6. Opt-In Config Defaults, Suppression Policy, Channel Switch & Restart Consent State
+// =============================================================================
+
+test "privacy-first defaults, auto-check suppression, stale channel invalidation, and restart consent" {
+    let s = bloodpad.state.initial_state()
+    // Manual default -> zero startup network calls
+    assert(s.settings.update_check_mode is .Manual)
+    assert(s.settings.update_channel is .Stable)
+
+    // Config JSON roundtrip preserves update settings
+    bloodpad.state.reduce(mut s, .ToggleAutoUpdateCheck)
+    bloodpad.state.reduce(mut s, .SetUpdateChannel { channel: .Prerelease })
+    let ps = bloodpad.config.snapshot_from_state(s)
+    assert(ps.update_check == "auto")
+    assert(ps.update_channel == "prerelease")
+    let json = bloodpad.config.encode_json(ps)
+    let dec = bloodpad.config.decode_json(json)
+    let .Ok(ps2) = move dec else { assert(false); return }
+    let s2 = bloodpad.state.initial_state()
+    bloodpad.config.apply_to_state(mut s2, ps2)
+    assert(s2.settings.update_check_mode is .Auto)
+    assert(s2.settings.update_channel is .Prerelease)
+
+    // Suppression matrix
+    assert(!should_run_auto_update_check(AutoCheckPolicy { mode: .Manual, embedded_keys: "k:abc", git_sha: "a1b2c3d", is_headless: false, is_ci: false }))
+    assert(!should_run_auto_update_check(AutoCheckPolicy { mode: .Auto, embedded_keys: "k:abc", git_sha: "a1b2c3d", is_headless: true, is_ci: false }))
+    assert(!should_run_auto_update_check(AutoCheckPolicy { mode: .Auto, embedded_keys: "k:abc", git_sha: "a1b2c3d", is_headless: false, is_ci: true }))
+    assert(!should_run_auto_update_check(AutoCheckPolicy { mode: .Auto, embedded_keys: "", git_sha: "a1b2c3d", is_headless: false, is_ci: false }))
+    assert(!should_run_auto_update_check(AutoCheckPolicy { mode: .Auto, embedded_keys: "k:abc", git_sha: "dev", is_headless: false, is_ci: false }))
+    assert(should_run_auto_update_check(AutoCheckPolicy { mode: .Auto, embedded_keys: "k:abc", git_sha: "a1b2c3d", is_headless: false, is_ci: false }))
+
+    // Switching channel invalidates stale in-flight response from previous channel
+    let st = bloodpad.state.initial_state()
+    bloodpad.state.reduce(mut st, .RequestUpdateCheck)
+    let old_gen = st.update_request_gen
+    assert(st.update_status is .Checking { channel: .Stable })
+    bloodpad.state.reduce(mut st, .SetUpdateChannel { channel: .Prerelease })
+    assert(st.update_request_gen > old_gen)
+    assert(st.update_status is .Idle)
+    bloodpad.state.reduce(mut st, .ApplyUpdateCheckResult {
+        gen: old_gen
+        channel: .Stable
+        outcome: .UpToDate { current_version: "0.1.0", latest_version: "0.1.0", channel: .Stable, sequence: 100u64, verified_key_id: "k1" }
+    })
+    assert(st.update_status is .Idle)
+
+    // Staged update survives tab switches & triggers dirty-document quit consent on restart
+    st.update_status = .StagedReady {
+        staged: StagedUpdate {
+            tag: "v0.2.0"
+            version: "0.2.0"
+            channel: .Stable
+            sequence: 2000u64
+            notes_url: "${GITHUB_RELEASE_BASE}/tag/v0.2.0"
+            staged_dir: "/tmp/staged"
+            install_root: "/tmp/root"
+            bin_link: "/tmp/bin/bloodpad"
+            xdg_data_dir: "/tmp/share"
+        }
+    }
+    bloodpad.state.reduce(mut st, .SelectTab { idx: 1u64 })
+    bloodpad.state.reduce(mut st, .NewTab)
+    assert(st.update_status is .StagedReady { .. })
+
+    // Command Palette hides Check for Updates in dev builds without embedded keys,
+    // and exposes context-aware Restart to Apply Update ONLY when StagedReady!
+    let pal = bloodpad.state.filter_palette_commands(st, "update")
+    let saw_chk = false
+    let saw_rst = false
+    for pi in 0u64..pal.len() {
+        if pal[pi].label == "Check for Updates" { saw_chk = true }
+        if pal[pi].label.starts_with("Restart to Apply Update") { saw_rst = true }
+    }
+    assert(!saw_chk && saw_rst)
+
+    // Channel switch while StagedReady invalidates staged build and queues cleanup
+    let st_ch = bloodpad.state.initial_state()
+    st_ch.update_status = .StagedReady {
+        staged: StagedUpdate {
+            tag: "v0.2.0"
+            version: "0.2.0"
+            channel: .Stable
+            sequence: 2000u64
+            notes_url: "${GITHUB_RELEASE_BASE}/tag/v0.2.0"
+            staged_dir: "/tmp/old-staged"
+            install_root: "/tmp/root"
+            bin_link: "/tmp/bin/bloodpad"
+            xdg_data_dir: "/tmp/share"
+        }
+    }
+    bloodpad.state.reduce(mut st_ch, .SetUpdateChannel { channel: .Prerelease })
+    assert(st_ch.update_status is .Idle)
+    assert(st_ch.pending_io is .CleanupStagedDir { path } && path == "/tmp/old-staged")
+
+    // Settings Cancel after tentative channel switch restores channel & invalidates status
+    let st_set = bloodpad.state.initial_state()
+    bloodpad.state.reduce(mut st_set, .OpenSettings)
+    bloodpad.state.reduce(mut st_set, .SetUpdateChannel { channel: .Prerelease })
+    st_set.update_status = .NoStableRelease { channel: .Prerelease, detail: "none" }
+    bloodpad.state.reduce(mut st_set, .CancelModal)
+    assert(st_set.settings.update_channel is .Stable)
+    assert(st_set.update_status is .Idle)
+
+    // Stage failure preserves asset & can_self_update so retry works; stale stage cleans up dir
+    let st_stg = bloodpad.state.initial_state()
+    st_stg.update_capability = .LinuxUserInstall {
+        install_root: "/tmp/r"
+        bin_link: "/tmp/b/bloodpad"
+        xdg_data_dir: "/tmp/s"
+    }
+    let test_asset = ManifestAsset {
+        target: "x86_64-unknown-linux-gnu"
+        kind: "linux-unpacked-tar-zst"
+        filename: "bloodpad-v0.2.0-x86_64-unknown-linux-gnu.tar.zst"
+        url: "${GITHUB_RELEASE_BASE}/download/v0.2.0/bloodpad-v0.2.0-x86_64-unknown-linux-gnu.tar.zst"
+        size: 1234u64
+        sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    }
+    bloodpad.state.reduce(mut st_stg, .RequestUpdateCheck)
+    let g1 = st_stg.update_request_gen
+    bloodpad.state.reduce(mut st_stg, .ApplyUpdateCheckResult {
+        gen: g1
+        channel: .Stable
+        outcome: .UpdateAvailable {
+            update: AvailableUpdate {
+                tag: "v0.2.0"
+                version: "0.2.0"
+                channel: .Stable
+                sequence: 2000u64
+                notes_url: "${GITHUB_RELEASE_BASE}/tag/v0.2.0"
+                verified_key_id: "k1"
+                asset: .Some(test_asset)
+            }
+        }
+    })
+    assert(st_stg.update_status is .UpdateAvailable { can_self_update: true, asset: .Some(_), .. })
+    bloodpad.state.reduce(mut st_stg, .RequestStageLinuxUpdate)
+    let g2 = st_stg.update_request_gen
+    assert(st_stg.update_status is .Staging { .. })
+    bloodpad.state.reduce(mut st_stg, .ApplyUpdateStageResult { gen: g2, res: Result.Err("network dropped") })
+    assert(st_stg.update_status is .UpdateAvailable { can_self_update: true, asset: .Some(_), .. })
+    // Stale stage success queues cleanup
+    bloodpad.state.reduce(mut st_stg, .ApplyUpdateStageResult {
+        gen: 99999u64
+        res: Result.Ok(StagedUpdate {
+            tag: "v0.2.0"
+            version: "0.2.0"
+            channel: .Stable
+            sequence: 2000u64
+            notes_url: "${GITHUB_RELEASE_BASE}/tag/v0.2.0"
+            staged_dir: "/tmp/abandoned-stage"
+            install_root: "/tmp/r"
+            bin_link: "/tmp/b/bloodpad"
+            xdg_data_dir: "/tmp/s"
+        })
+    })
+    assert(st_stg.pending_io is .CleanupStagedDir { path } && path == "/tmp/abandoned-stage")
+
+    // Transactional Restart from inside unconfirmed Settings reverts unconfirmed edits
+    let st_tx = bloodpad.state.initial_state()
+    st_tx.update_status = .StagedReady {
+        staged: StagedUpdate {
+            tag: "v0.2.0"
+            version: "0.2.0"
+            channel: .Stable
+            sequence: 2000u64
+            notes_url: "${GITHUB_RELEASE_BASE}/tag/v0.2.0"
+            staged_dir: "/tmp/staged"
+            install_root: "/tmp/root"
+            bin_link: "/tmp/bin/bloodpad"
+            xdg_data_dir: "/tmp/share"
+        }
+    }
+    bloodpad.state.reduce(mut st_tx, .OpenSettings)
+    bloodpad.state.reduce(mut st_tx, .SetTheme { id: .BloodCrimson })
+    bloodpad.state.reduce(mut st_tx, .InsertText { text: "dirty" })
+    bloodpad.state.reduce(mut st_tx, .RequestRestartToUpdate)
+    assert(st_tx.modal is .UpdateRestartConfirm)
+    assert(st_tx.theme is .ObsidianDark)
+    assert(!st_tx.settings_dirty)
+
+    // Clean tabs restart immediately; dirty tab opens UpdateRestartConfirm consent modal
+    bloodpad.state.reduce(mut st, .RequestRestartToUpdate)
+    assert(st.modal is .None)
+    assert(st.pending_io is .ApplyStagedUpdateAndRestart { .. })
+    st.pending_io = .None
+    bloodpad.state.reduce(mut st, .InsertText { text: "unsaved change" })
+    bloodpad.state.reduce(mut st, .RequestRestartToUpdate)
+    assert(st.modal is .UpdateRestartConfirm)
+    bloodpad.state.reduce(mut st, .CancelModal)
+    assert(st.modal is .None)
+    assert(st.update_status is .StagedReady { .. })
+}
+
+test "cli sign-manifest ephemeral dry-run produces verifiable manifest" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bloodpad-sign-")? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        let a1 = std.path.join(tmp.path(), "bloodpad-v0.2.0-x86_64-unknown-linux-gnu.tar.zst")
+        let a2 = std.path.join(tmp.path(), "bloodpad-v0.2.0-aarch64-apple-darwin.zip")
+        let _ = try { std.sys.Fs.write_atomic(a1, std.bytes.of_str("zst-archive").view_of())?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.write_atomic(a2, std.bytes.of_str("mac-archive").view_of())?; true } catch { std.sys.IoError { .. } => false }
+
+        let res = build_and_sign_manifest_from_dir(SignManifestOptions {
+            tag: "v0.2.0"
+            assets_dir: tmp.path().clone()
+            ephemeral_dry_run: true
+        })
+        let .Ok((manifest, pubkeys_csv)) = move res else { assert(false); return }
+        assert(manifest.assets.len() == 2u64)
+        let keys: Vec<TrustedPublicKey> = match parse_public_keys(pubkeys_csv) {
+            .Ok(k) => k
+            .Err(_) => { assert(false); [] }
+        }
+        assert(verify_manifest(manifest, keys.view_of(), VerifyOptions { expected_channel: .Some(.Stable) }) is .Ok(_))
+    }
+}
+
+test "canonical payload strictness, key_id matching, restart save plan, and tar security rejections" {
+    // Unlabeled key matches any signature key_id; explicit key_id rejects mismatched key_id
+    let seed1 = make_test_seed(0x31u8)
+    let seed2 = make_test_seed(0x32u8)
+    let pk1 = std.crypto.ed25519_public(seed1)
+    let raw_pk1: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0u64..32u64 { raw_pk1.push(pk1[i]) }
+    let unlabeled_csv = base64_encode(raw_pk1.view_of())
+    let unlabeled_keys: Vec<TrustedPublicKey> = match parse_public_keys(unlabeled_csv) {
+        .Ok(k) => k
+        .Err(_) => { assert(false); [] }
+    }
+    let dummy_sha = sha256_hex_bytes(std.bytes.of_str("x").view_of())
+    let m1 = make_signed_manifest("0.2.0", 500u64, GITHUB_RELEASE_BASE, seed1, "any-id", 128u64, dummy_sha)
+    assert(verify_manifest(m1, unlabeled_keys.view_of(), VerifyOptions {}) is .Ok(_))
+
+    // Explicit key_id rejects wrong key_id even with matching key bytes
+    let explicit_keys: Vec<TrustedPublicKey> = match parse_public_keys(format_public_key_entry("expected-id", pk1)) {
+        .Ok(k) => k
+        .Err(_) => { assert(false); [] }
+    }
+    assert(verify_manifest(m1, explicit_keys.view_of(), VerifyOptions {}) is .Err(_))
+
+    // Multiple signatures: 1st invalid (rogue key) + 2nd valid -> accepted!
+    let multi = make_signed_manifest("0.2.0", 500u64, GITHUB_RELEASE_BASE, seed2, "expected-id", 128u64, dummy_sha)
+    sign_manifest_append(mut multi, seed1, "expected-id")
+    assert(verify_manifest(multi, explicit_keys.view_of(), VerifyOptions {}) is .Ok(kid) && kid == "expected-id")
+
+    // Delimiter injection in target/kind and non-canonical channel/version rejected
+    let bad_tok = make_signed_manifest("0.2.0", 500u64, GITHUB_RELEASE_BASE, seed1, "expected-id", 128u64, dummy_sha)
+    bad_tok.assets[0].target = "linux|injected"
+    bad_tok.signatures.clear()
+    sign_manifest_append(mut bad_tok, seed1, "expected-id")
+    assert(verify_manifest(bad_tok, explicit_keys.view_of(), VerifyOptions {}) is .Err(_))
+
+    let bad_ch = make_signed_manifest("0.2.0", 500u64, GITHUB_RELEASE_BASE, seed1, "expected-id", 128u64, dummy_sha)
+    bad_ch.channel = "Stable"
+    bad_ch.signatures.clear()
+    sign_manifest_append(mut bad_ch, seed1, "expected-id")
+    assert(verify_manifest(bad_ch, explicit_keys.view_of(), VerifyOptions {}) is .Err(_))
+
+    // Pure restart-save precondition matrix
+    assert(evaluate_restart_save_plan(RestartSavePlan { save_dirty_first: false, has_untitled_dirty: true, remember_session: false, file_save_failed_path: "/a", session_saved_ok: false }) is .Proceed)
+    assert(evaluate_restart_save_plan(RestartSavePlan { save_dirty_first: true, has_untitled_dirty: false, remember_session: true, file_save_failed_path: "/fail.txt", session_saved_ok: true }) is .Abort { .. })
+    assert(evaluate_restart_save_plan(RestartSavePlan { save_dirty_first: true, has_untitled_dirty: true, remember_session: false, file_save_failed_path: "", session_saved_ok: false }) is .Abort { .. })
+    assert(evaluate_restart_save_plan(RestartSavePlan { save_dirty_first: true, has_untitled_dirty: true, remember_session: true, file_save_failed_path: "", session_saved_ok: false }) is .Abort { .. })
+    assert(evaluate_restart_save_plan(RestartSavePlan { save_dirty_first: true, has_untitled_dirty: true, remember_session: true, file_save_failed_path: "", session_saved_ok: true }) is .Proceed)
+
+    // Tar extractor rejects symlink entries, bad checksums, and size caps
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bloodpad-tar-sec-")? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        // Build a malicious symlink tar header (typeflag = '2')
+        let sym_tar = Vec.filled<u8>(1536u64, 0u8)
+        let nm = std.bytes.of_str("bin/link")
+        for i in 0u64..nm.len() { sym_tar[i] = nm[i] }
+        write_octal(mut sym_tar, 100u64, 8u64, 493u64)
+        write_octal(mut sym_tar, 124u64, 12u64, 0u64)
+        for i in 148u64..156u64 { sym_tar[i] = ' ' }
+        sym_tar[156u64] = '2'
+        let csum: u64 = 0u64
+        for i in 0u64..512u64 { csum += sym_tar[i].to_u64() }
+        write_octal(mut sym_tar, 148u64, 7u64, csum)
+        sym_tar[155u64] = ' '
+        let sym_zst = std.compress.zstd.compress(sym_tar.view_of())
+        let sym_path = std.path.join(tmp.path(), "sym.tar.zst")
+        let _ = try { std.sys.Fs.write_atomic(sym_path, sym_zst.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        assert(extract_tar_zst_safe(sym_path, std.path.join(tmp.path(), "out-sym"), 65536u64) is .Err(_))
+
+        // Corrupt checksum rejected
+        sym_tar[156u64] = '0'
+        let bad_csum_zst = std.compress.zstd.compress(sym_tar.view_of())
+        let bad_csum_path = std.path.join(tmp.path(), "bad-csum.tar.zst")
+        let _ = try { std.sys.Fs.write_atomic(bad_csum_path, bad_csum_zst.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        assert(extract_tar_zst_safe(bad_csum_path, std.path.join(tmp.path(), "out-csum"), 65536u64) is .Err(_))
+
+        // Max unpacked byte cap enforced
+        let big_zst = encode_tar_zst([
+            TarEntry { path: "bin/blob", is_dir: false, mode: 420u32, data: Vec.filled<u8>(4096u64, 65u8) },
+        ])
+        let big_path = std.path.join(tmp.path(), "big.tar.zst")
+        let _ = try { std.sys.Fs.write_atomic(big_path, big_zst.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        assert(extract_tar_zst_safe(big_path, std.path.join(tmp.path(), "out-big"), 1024u64) is .Err(_))
+    }
+}
+
+test "headless ui.Scene drives Settings Updates category and UpdateRestartConfirm modal Esc" {
+    let scene = ui.Scene.new<bloodpad.model.Msg>(1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let state = bloodpad.state.initial_state()
+    bloodpad.state.reduce(mut state, .OpenSettings)
+    bloodpad.state.reduce(mut state, .SelectSettingsCategory { cat: .Updates })
+
+    // Render Settings -> Updates and verify auto-update switch and channel pills lay out cleanly
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    let auto_sw = ui.key("root").child("modal_backdrop").child("settings_card").child("st_body").child("st_pane_wrap").child("st_scroll").child("st_pane").child("su_auto").child("su_auto_sw")
+    assert(scene.rect_of(auto_sw) is .Some(_))
+
+    // Open UpdateRestartConfirm modal, press Escape via ui.Tape, confirm modal closes & staged update survives
+    state.update_status = .StagedReady {
+        staged: StagedUpdate {
+            tag: "v0.2.0"
+            version: "0.2.0"
+            channel: .Stable
+            sequence: 2000u64
+            notes_url: "${GITHUB_RELEASE_BASE}/tag/v0.2.0"
+            staged_dir: "/tmp/staged"
+            install_root: "/tmp/root"
+            bin_link: "/tmp/bin/bloodpad"
+            xdg_data_dir: "/tmp/share"
+        }
+    }
+    bloodpad.state.reduce(mut state, .InsertText { text: "edit" })
+    bloodpad.state.reduce(mut state, .RequestRestartToUpdate)
+    assert(state.modal is .UpdateRestartConfirm)
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    let modal_id = ui.key("root").child("modal_backdrop")
+    let tape = ui.Tape { steps: [
+        .Focus { id: modal_id },
+        .Key { key: .Escape, mods: ui.Mods {} },
+    ] }
+    let _ = tape.run_with(mut scene, mut state, mut sh, ui.OutlineText {}, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert(state.modal is .None)
+    assert(state.update_status is .StagedReady { .. })
+}

@@ -1,6 +1,88 @@
 /// Live desktop event loop (`run_desktop`), `on_msg`, and deferred `PendingIo` execution.
 namespace bloodpad.gui
 
+/// Background update worker job executed off the UI thread by the single-owner update actor.
+priv enum UpdateBgJob {
+    Check {
+        gen: u64
+        channel: bloodpad.updates.UpdateChannel
+        state_path: str
+        tmp_dir: str
+    }
+    StageLinux {
+        gen: u64
+        update: bloodpad.updates.AvailableUpdate
+        install_root: str
+        bin_link: str
+        xdg_data_dir: str
+    }
+}
+
+/// Completed background update event delivered back to the UI thread via `std.sync.Channel`.
+priv enum UpdateBgEvent {
+    CheckDone {
+        gen: u64
+        channel: bloodpad.updates.UpdateChannel
+        outcome: bloodpad.updates.CheckOutcome
+    }
+    StageDone {
+        gen: u64
+        res: Result<bloodpad.updates.StagedUpdate, str>
+    }
+}
+
+/// Runs the single-owner background update actor loop off the UI thread inside `scope { fork { ... } }`.
+/// Honors cooperative `cancel` so app shutdown aborts any active `curl` request within ~100 ms.
+priv fn run_update_worker_loop(
+    job_ch: std.sync.Channel<UpdateBgJob>,
+    evt_ch: std.sync.Channel<UpdateBgEvent>,
+    cancel: std.sync.Atomic<bool>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    loop {
+        if cancel.load(.Acquire) { break }
+        let job = try {
+            job_ch.recv()?
+        } catch {
+            std.sync.ChannelClosed => break
+        }
+        if cancel.load(.Acquire) { break }
+        let ev: UpdateBgEvent = match move job {
+            .Check { gen, channel, state_path, tmp_dir } => {
+                let cfg = bloodpad.updates.FetchConfig { channel }
+                let outcome = bloodpad.updates.check_for_updates_with_paths(cfg, state_path, tmp_dir, cancel)
+                UpdateBgEvent.CheckDone { gen, channel, outcome }
+            }
+            .StageLinux { gen, update, install_root, bin_link, xdg_data_dir } => {
+                let res = bloodpad.updates.stage_linux_update_cancellable(
+                    update,
+                    install_root,
+                    bin_link,
+                    xdg_data_dir,
+                    false,
+                    cancel,
+                )
+                UpdateBgEvent.StageDone { gen, res }
+            }
+        }
+        let _ = evt_ch.send(move ev)
+    }
+}
+
+/// Coalesces any superseded queued jobs in `job_ch` before enqueuing the latest job so the queue
+/// never backs up with stale requests, returning `false` if the worker channel is closed/unavailable.
+priv fn enqueue_coalesced_update_job(
+    job_ch: std.sync.Channel<UpdateBgJob>,
+    move job: UpdateBgJob,
+) -> bool {
+    loop {
+        match job_ch.try_recv() {
+            .Ok(_) => continue
+            .Err(_) => break
+        }
+    }
+    job_ch.try_send(move job) is .Ok(())
+}
+
 /// Pure reducer hook passed to `ui.Scene.input_with` / `ui.Tape`.
 pub fn on_msg(
     mut s: bloodpad.model.EditorState,
@@ -11,9 +93,15 @@ pub fn on_msg(
     move cmds
 }
 
-/// Executes any deferred `PendingIo` action (native Open/Save/Grammar dialogs, Linguist fetch, 50MB demo generator, clipboard).
-priv fn process_pending_io(mut s: bloodpad.model.EditorState, mut sh: ui.Window)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, ui.desktop.Host }
+/// Executes any deferred `PendingIo` action (native Open/Save/Grammar dialogs, Linguist fetch,
+/// background update checks/staging, verified release link opening, and atomic Linux restart).
+priv fn process_pending_io(
+    mut s: bloodpad.model.EditorState,
+    mut sh: ui.Window,
+    mut scene: ui.Scene<bloodpad.model.Msg>,
+    job_ch: std.sync.Channel<UpdateBgJob>,
+)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost, ui.desktop.Host }
 {
     let pending = std.mem.replace(mut s.pending_io, .None)
     match move pending {
@@ -78,7 +166,7 @@ priv fn process_pending_io(mut s: bloodpad.model.EditorState, mut sh: ui.Window)
             let existing_path = s.tabs[s.active_tab].path.clone()
             if existing_path.is_empty() {
                 s.pending_io = .SaveActiveTabAs
-                process_pending_io(mut s, mut sh)
+                process_pending_io(mut s, mut sh, mut scene, job_ch)
                 return
             }
             if s.settings.trim_trailing_on_save && !s.tabs[s.active_tab].buf.is_paged() {
@@ -564,6 +652,139 @@ priv fn process_pending_io(mut s: bloodpad.model.EditorState, mut sh: ui.Window)
             let list = bloodpad.macro_lua.list_saved_macros()
             bloodpad.state.reduce(mut s, .ApplySavedMacros { macros: move list })
         }
+        .CheckForUpdates { gen, channel } => {
+            let state_path = bloodpad.updates.anti_rollback_path() ?? ""
+            let tmp_dir = bloodpad.config.temp_dir_path()
+            if !enqueue_coalesced_update_job(job_ch, .Check { gen, channel, state_path, tmp_dir }) {
+                bloodpad.state.reduce(mut s, .ApplyUpdateCheckResult {
+                    gen
+                    channel
+                    outcome: .Error { message: "Background update worker is unavailable" }
+                })
+            }
+        }
+        .StageLinuxUpdate { gen, update, install_root, bin_link, xdg_data_dir } => {
+            if !enqueue_coalesced_update_job(job_ch, .StageLinux {
+                gen
+                update: move update
+                install_root
+                bin_link
+                xdg_data_dir
+            }) {
+                bloodpad.state.reduce(mut s, .ApplyUpdateStageResult {
+                    gen
+                    res: Result.Err("Background update worker is unavailable")
+                })
+            }
+        }
+        .CleanupStagedDir { path } => {
+            if !path.is_empty() {
+                let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+            }
+        }
+        .OpenReleaseUrl { url } => {
+            let open_res: Result<bool, str> = try {
+                ui.desktop.open_url(url)?
+                Result.Ok(true)
+            } catch {
+                e => Result.Err("Could not open browser for release URL: $e")
+            }
+            if open_res is .Err(err) {
+                bloodpad.state.reduce(mut s, .SetToast { text: err })
+            }
+        }
+        .ApplyStagedUpdateAndRestart { staged, save_dirty_first } => {
+            let has_untitled_dirty = false
+            let failed_save_path = ""
+            if save_dirty_first {
+                for ti in 0u64..s.tabs.len() {
+                    if !s.tabs[ti].buf.dirty { continue }
+                    let tp = s.tabs[ti].path.clone()
+                    if tp.is_empty() {
+                        has_untitled_dirty = true
+                        continue
+                    }
+                    let ok = try {
+                        s.tabs[ti].buf.save_atomic(tp)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if !ok {
+                        failed_save_path = tp
+                        break
+                    }
+                    s.tabs[ti].buf.dirty = false
+                    s.tabs[ti].disk_stamp = bloodpad.watch.stat_file(tp)
+                    s.tabs[ti].external_changed = false
+                }
+            }
+            let sess_saved = if s.settings.remember_session {
+                bloodpad.config.save_session(s)
+            } else {
+                false
+            }
+            match bloodpad.updates.evaluate_restart_save_plan(bloodpad.updates.RestartSavePlan {
+                save_dirty_first
+                has_untitled_dirty
+                remember_session: s.settings.remember_session
+                file_save_failed_path: failed_save_path
+                session_saved_ok: sess_saved
+            }) {
+                .Abort { reason } => {
+                    bloodpad.state.reduce(mut s, .SetToast { text: reason })
+                    return
+                }
+                .Proceed => {}
+            }
+            match bloodpad.updates.apply_staged_linux_update(staged) {
+                .Ok(launch_bin) => {
+                    let cmd = std.sys.Command {
+                        program: launch_bin.clone()
+                        args: []
+                        cwd: ""
+                        stdout: .Null
+                        stderr: .Null
+                        timeout_ns: 0u64
+                    }
+                    // Explicit detached null-stdio spawn so closing parent pipes never kills
+                    // the relaunched GUI process with SIGPIPE on its first stderr log line.
+                    let detach_opts = std.sys.SpawnOptions {
+                        stdin: .Null
+                        stdout: .Null
+                        stderr: .Null
+                        own_group: true
+                        reset_sigpipe: false
+                        detached: true
+                    }
+                    let launched = try {
+                        let child = std.sys.spawn_io(cmd, detach_opts)?
+                        let det = std.sys.IoChild.detach(move child)
+                        match move det {
+                            .Ok(_) => true
+                            .Err(err) => {
+                                let std.sys.IoDetachError { child: leaked, .. } = move err
+                                std.sys.IoChild.abort(move leaked)
+                                false
+                            }
+                        }
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if launched {
+                        scene.quit = true
+                    } else {
+                        s.update_status = .Idle
+                        bloodpad.state.reduce(mut s, .SetToast { text: "Update installed at $launch_bin — please relaunch BloodPad" })
+                    }
+                }
+                .Err(err) => {
+                    // Clear StagedReady because the staged directory may have been moved/cleaned.
+                    s.update_status = .Error { message: "Update swap failed: $err" }
+                    bloodpad.state.reduce(mut s, .SetToast { text: "Update swap failed: $err" })
+                }
+            }
+        }
     }
 }
 
@@ -607,7 +828,8 @@ priv fn apply_live_msg(
     palette_input_id: ui.Id,
     find_input_id: ui.Id,
     mut pending_focus: Option<ui.Id>,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, ui.desktop.Host, MacMenuSys } {
+    job_ch: std.sync.Channel<UpdateBgJob>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost, ui.desktop.Host, MacMenuSys } {
     let sink = ui.dispatch_prepare(mut scene)
     let prev_theme = state.theme
     let prev_modal = state.modal
@@ -685,7 +907,7 @@ priv fn apply_live_msg(
             let bfk = scene.step_host_with(state, mut sh) { st, mut v => draw(st, mut v) }
             let _ = sh.present(mut scene, bfk, true)
         }
-        process_pending_io(mut state, mut sh)
+        process_pending_io(mut state, mut sh, mut scene, job_ch)
         state.busy_status = ""
     }
     if state.grammars.len() != prev_grammars_n {
@@ -748,7 +970,7 @@ priv fn apply_live_msg(
                 sink.focus(ms_id)
                 pending_focus = .Some(ms_id)
             }
-            .Settings | .LanguagePicker | .ScopeInspector | .About | .EncodingPicker | .DocumentSummary => {
+            .Settings | .LanguagePicker | .ScopeInspector | .About | .EncodingPicker | .DocumentSummary | .UpdateRestartConfirm => {
                 sink.focus(modal_id)
                 pending_focus = .Some(modal_id)
             }
@@ -847,7 +1069,7 @@ priv fn resolve_window_cursor(
 
 /// Runs the native interactive desktop GPU application.
 pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) -> u8
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, ui.desktop.Host, MacMenuSys, bloodpad.perf_report.SysTelemetry }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, MacMenuSys, bloodpad.perf_report.SysTelemetry }
 {
     let boot_ns = std.perf.now_ns()
     let state = if open_paths.len() > 0u64 {
@@ -896,6 +1118,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
     }
 
     bloodpad.config.load_into_state(mut state)
+    state.update_capability = bloodpad.updates.detect_install_capability()
     state.catalog = bloodpad.linguist.load_catalog()
     state.macro_saved = bloodpad.macro_lua.list_saved_macros()
     let _ = bloodpad.config.load_pluggable_grammars(mut state)
@@ -938,6 +1161,10 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
     let dev_win: Option<ui.Window> = .None
     let dev_scene = ui.Scene.new<bloodpad.model.Msg>(376.0, 680.0)
     let dev_ev_buf = Vec.filled<ui.engine.HostEvent>(16u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
+    let job_ch = std.sync.Channel.new<UpdateBgJob>(8u64)
+    let evt_ch = std.sync.Channel.new<UpdateBgEvent>(8u64)
+    defer std.sync.Channel.release(move job_ch)
+    defer std.sync.Channel.release(move evt_ch)
     let live_pool = ui.LiveRelayoutPool.empty()
     defer live_pool.close()
     defer {
@@ -945,6 +1172,17 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
         if move closing_dw is .Some(dw) {
             dw.close()
         }
+    }
+
+    // Privacy-first opt-in startup update check (strictly disabled on manual default, CI, headless, or dev builds).
+    if bloodpad.updates.should_run_auto_update_check(bloodpad.updates.AutoCheckPolicy {
+        mode: state.settings.update_check_mode
+        embedded_keys: bloodpad.model.EMBEDDED_UPDATE_PUBLIC_KEYS
+        git_sha: bloodpad.model.BUILD_GIT_SHA
+        is_headless: false
+        is_ci: bloodpad.updates.is_ci_environment()
+    }) {
+        apply_live_msg(mut state, mut sh, mut scene, .RequestUpdateCheck, code_id, modal_id, goto_input_id, palette_input_id, find_input_id, mut pending_focus, job_ch)
     }
 
     let ev_buf = Vec.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
@@ -979,6 +1217,18 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
     let prev_sess_bms: u64 = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].bookmarks.len() } else { 0u64 }
     let prev_sess_gram: u64 = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].grammar_idx } else { 0u64 }
     let session_discarded = false
+
+    let upd_cancel = std.sync.Atomic.new(false)
+    scope {
+        let upd_task = fork {
+            run_update_worker_loop(job_ch, evt_ch, upd_cancel)
+        }
+        defer {
+            upd_cancel.store(true, .Release)
+            std.sync.Channel.close(job_ch)
+            std.sync.Channel.close(evt_ch)
+            let _ = std.tasks.Task.join_ok(move upd_task)
+        }
 
     loop {
         let is_gpu_anim = state.theme.is_gpu_fancy()
@@ -1232,7 +1482,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
                         pump = move next_p
                     }
                     .On { msg } => {
-                        apply_live_msg(mut state, mut sh, mut scene, move msg, code_id, modal_id, goto_input_id, palette_input_id, find_input_id, mut pending_focus)
+                        apply_live_msg(mut state, mut sh, mut scene, move msg, code_id, modal_id, goto_input_id, palette_input_id, find_input_id, mut pending_focus, job_ch)
                         pump = .Draw
                     }
                 }
@@ -1307,7 +1557,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
                 if cmd == 0u32 { break }
                 if is_menu_tag_enabled(state, cmd) {
                     if map_macos_menu_cmd(cmd, state) is .Some(m) {
-                        apply_live_msg(mut state, mut sh, mut scene, move m, code_id, modal_id, goto_input_id, palette_input_id, find_input_id, mut pending_focus)
+                        apply_live_msg(mut state, mut sh, mut scene, move m, code_id, modal_id, goto_input_id, palette_input_id, find_input_id, mut pending_focus, job_ch)
                     }
                 }
             }
@@ -1356,7 +1606,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
                         }
                         .On { msg } => {
                             let is_force = msg is .DevForceRepaint
-                            apply_live_msg(mut state, mut sh, mut scene, move msg, code_id, modal_id, goto_input_id, palette_input_id, find_input_id, mut pending_focus)
+                            apply_live_msg(mut state, mut sh, mut scene, move msg, code_id, modal_id, goto_input_id, palette_input_id, find_input_id, mut pending_focus, job_ch)
                             if is_force { scene.invalidate() }
                             dev_scene.invalidate()
                             dpump = .Draw
@@ -1375,6 +1625,21 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
                 sync_macos_menu_checks(state)
             } else {
                 dev_win = .Some(move dw)
+            }
+        }
+
+        // Poll single-owner background update actor non-blockingly and repaint cleanly on arrival.
+        loop {
+            match evt_ch.try_recv() {
+                .Ok(.CheckDone { gen, channel, outcome }) => {
+                    apply_live_msg(mut state, mut sh, mut scene, .ApplyUpdateCheckResult { gen, channel, outcome }, code_id, modal_id, goto_input_id, palette_input_id, find_input_id, mut pending_focus, job_ch)
+                    scene.invalidate()
+                }
+                .Ok(.StageDone { gen, res }) => {
+                    apply_live_msg(mut state, mut sh, mut scene, .ApplyUpdateStageResult { gen, res }, code_id, modal_id, goto_input_id, palette_input_id, find_input_id, mut pending_focus, job_ch)
+                    scene.invalidate()
+                }
+                .Err(_) => break
             }
         }
 
@@ -1458,6 +1723,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
                 prev_sess_gram = cur_gram
             }
         }
+    }
     }
     if state.settings.remember_session && !session_discarded {
         let _ = bloodpad.config.save_session(state)

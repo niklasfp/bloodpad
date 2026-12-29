@@ -385,6 +385,7 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     // 1. BloodPad (Application menu)
     id app_menu = bp_make_menu("BloodPad");
     bp_add_item(app_menu, "About BloodPad", "", 0UL, 2u);
+    bp_add_item(app_menu, "Check for Updates\xe2\x80\xa6", "", 0UL, 3u);
     bp_add_sep(app_menu);
     bp_add_item(app_menu, "Settings\xe2\x80\xa6", ",", BP_MOD_COMMAND, 1u);
     bp_add_sep(app_menu);

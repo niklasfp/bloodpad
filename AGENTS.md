@@ -37,6 +37,7 @@ Single Blood package (`package.blood` at repo root with `src: "src"`, `toolchain
 - `src/ui/` — Desktop GPU presentation, themes, GPU FX, DevTools side window, platform bridge, chrome, editor view, modals, event loop & headless scenes (`theme`, `gpu_fx`, `devtools`, `platform`, `chrome`, `editor_view`, `modals`, `runtime`, `scenes`, plus `ui_tests.blood` & `e2e_tests.blood`).
 - `src/perf/` — Built-in pure-Blood performance report & hardware-isolated history (`report.blood`, plus `report_tests.blood`).
 - `src/sync/` — Pure-Blood toolchain & API drift detector and PR-driven upgrade engine (`sync.blood`, plus `sync_tests.blood`; exposed via `--sync-blood`, `--sync-check`, `--sync-apply`, `--sync-verify`, `--sync-pr`).
+- `src/updates/` — Signed release manifest (`latest.json`) Ed25519 core, bounded HTTPS fetcher, monotonic anti-rollback (`updates.json`), Linux user installer & atomic `.tar.zst` self-updater (`manifest.blood`, `fetcher.blood`, `linux_self_update.blood`, `cli.blood`, plus `updates_tests.blood`).
 - `src/native/` — Thin platform C FFI shim (`macos_menu.c`).
 - `packaging/` — Cross-platform release/packaging metadata & TS/MJS/shell support scripts (`release-version.mjs`, `release-version.test.mjs`, `macos/Info.plist`, `macos/package.sh`, `linux/bloodpad.desktop`).
 

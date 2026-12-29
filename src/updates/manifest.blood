@@ -1,0 +1,995 @@
+/// Cryptographic release-manifest (`latest.json`, schema v1), SemVer comparison,
+/// Ed25519 signing/verification with key rotation, and monotonic anti-rollback state (`updates.json`).
+namespace bloodpad.updates
+
+pub const MANIFEST_SCHEMA: u64 = 1u64
+pub const ANTI_ROLLBACK_SCHEMA: u64 = 1u64
+pub const APP_ID: str = "bloodpad"
+pub const GITHUB_OWNER: str = "niklasfp"
+pub const GITHUB_REPO: str = "bloodpad"
+pub const GITHUB_RELEASE_BASE: str = "https://github.com/niklasfp/bloodpad/releases"
+pub const GITHUB_API_RELEASES_URL: str = "https://api.github.com/repos/niklasfp/bloodpad/releases?per_page=15"
+pub const MAX_MANIFEST_BYTES: u64 = 262_144u64
+pub const MAX_API_BYTES: u64 = 1_048_576u64
+pub const MAX_ARCHIVE_BYTES: u64 = 268_435_456u64
+
+/// Update check preference persisted in `settings.json` (`"manual"` default — zero startup network I/O).
+@derive(Copy, Eq, Hash, Show)
+pub enum UpdateCheckMode {
+    Manual
+    Auto
+}
+
+pub fn UpdateCheckMode.as_str(m: UpdateCheckMode) -> str {
+    match m {
+        .Manual => "manual"
+        .Auto => "auto"
+    }
+}
+
+pub fn UpdateCheckMode.from_str(s: str) -> UpdateCheckMode {
+    if s.trim().lower() == "auto" { .Auto } else { .Manual }
+}
+
+/// Release channel preference (`"stable"` default).
+@derive(Copy, Eq, Hash, Show)
+pub enum UpdateChannel {
+    Stable
+    Prerelease
+}
+
+pub fn UpdateChannel.as_str(c: UpdateChannel) -> str {
+    match c {
+        .Stable => "stable"
+        .Prerelease => "prerelease"
+    }
+}
+
+pub fn UpdateChannel.label(c: UpdateChannel) -> str {
+    match c {
+        .Stable => "Stable"
+        .Prerelease => "Prerelease"
+    }
+}
+
+pub fn UpdateChannel.parse(s: str) -> Result<UpdateChannel, str> {
+    let t = s.trim().lower()
+    if t == "stable" { return Result.Ok(.Stable) }
+    if t == "prerelease" { return Result.Ok(.Prerelease) }
+    Result.Err("Invalid update channel '$s' (expected 'stable' or 'prerelease')")
+}
+
+pub fn UpdateChannel.from_str_lossy(s: str) -> UpdateChannel {
+    if s.trim().lower() == "prerelease" { .Prerelease } else { .Stable }
+}
+
+/// Parsed BloodPad release SemVer (`X.Y.Z` or `X.Y.Z-(alpha|beta|rc)[.N]`).
+@derive(Eq, Show)
+pub struct SemVer {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+    /// `0` = stable release, `1` = alpha, `2` = beta, `3` = rc.
+    pub pre_kind: u8
+    pub pre_num: u64
+    pub pre_tail: str
+}
+
+/// Returns `true` when `s` is a valid non-empty decimal integer without leading `+`/`-`.
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// Parses a BloodPad SemVer string (with or without leading `v`).
+pub fn parse_semver(raw: str) -> Result<SemVer, str> {
+    let s = raw.trim()
+    if s.is_empty() { return Result.Err("Empty version string") }
+    if s.contains("\n") || s.contains("\r") { return Result.Err("Invalid newline in version") }
+    let body = if s.byte(0u64) == 'v' {
+        let v: view str = s[1u64..s.len()]
+        v.to_owned()
+    } else {
+        s.clone()
+    }
+
+    let dash_opt: Option<u64> = try { .Some(body.find("-")?) } catch { NotFound => .None }
+    let core = match dash_opt {
+        .Some(d) => {
+            let cv: view str = body[0u64..d]
+            cv.to_owned()
+        }
+        .None => body.clone()
+    }
+    let pre = match dash_opt {
+        .Some(d) => {
+            let pv: view str = body[(d + 1u64)..body.len()]
+            pv.to_owned()
+        }
+        .None => ""
+    }
+
+    let parts = core.split(".")
+    if parts.len() != 3u64 {
+        return Result.Err("Invalid SemVer core '$core' (expected X.Y.Z)")
+    }
+    if !is_ascii_digits(parts[0]) || !is_ascii_digits(parts[1]) || !is_ascii_digits(parts[2]) {
+        return Result.Err("Invalid SemVer numeric component in '$core'")
+    }
+    let major = try { std.num.parse_u64(parts[0])? } catch { std.Malformed { .. } => return Result.Err("Invalid major"), std.Overflow { .. } => return Result.Err("Major overflow") }
+    let minor = try { std.num.parse_u64(parts[1])? } catch { std.Malformed { .. } => return Result.Err("Invalid minor"), std.Overflow { .. } => return Result.Err("Minor overflow") }
+    let patch = try { std.num.parse_u64(parts[2])? } catch { std.Malformed { .. } => return Result.Err("Invalid patch"), std.Overflow { .. } => return Result.Err("Patch overflow") }
+
+    if pre.is_empty() {
+        if dash_opt is .Some(_) {
+            return Result.Err("Empty prerelease suffix in '$raw'")
+        }
+        return Result.Ok(SemVer { major, minor, patch, pre_kind: 0u8, pre_num: 0u64, pre_tail: "" })
+    }
+
+    let pre_kind: u8 = 0u8
+    let rest = ""
+    if pre.starts_with("alpha") {
+        pre_kind = 1u8
+        let rv: view str = pre[5u64..pre.len()]
+        rest = rv.to_owned()
+    } else if pre.starts_with("beta") {
+        pre_kind = 2u8
+        let rv: view str = pre[4u64..pre.len()]
+        rest = rv.to_owned()
+    } else if pre.starts_with("rc") {
+        pre_kind = 3u8
+        let rv: view str = pre[2u64..pre.len()]
+        rest = rv.to_owned()
+    } else {
+        return Result.Err("Unsupported prerelease tag '$pre' (expected alpha, beta, or rc)")
+    }
+
+    let pre_num: u64 = 0u64
+    let pre_tail = ""
+    if !rest.is_empty() {
+        let trimmed_rest = if rest.byte(0u64) == '.' || rest.byte(0u64) == '-' {
+            if rest.len() == 1u64 { return Result.Err("Trailing separator in prerelease '$pre'") }
+            let tv: view str = rest[1u64..rest.len()]
+            tv.to_owned()
+        } else {
+            rest.clone()
+        }
+        // Validate allowed prerelease characters
+        for i in 0u64..trimmed_rest.len() {
+            let b = trimmed_rest.byte(i)
+            let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '.' || b == '-'
+            if !ok {
+                return Result.Err("Invalid character in prerelease '$pre'")
+            }
+        }
+        // Extract leading numeric identifier if present
+        let n_end: u64 = 0u64
+        while n_end < trimmed_rest.len() && trimmed_rest.byte(n_end) >= '0' && trimmed_rest.byte(n_end) <= '9' {
+            n_end += 1u64
+        }
+        if n_end > 0u64 {
+            let nv: view str = trimmed_rest[0u64..n_end]
+            pre_num = try { std.num.parse_u64(nv.to_owned())? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => return Result.Err("Prerelease number overflow") }
+            if n_end < trimmed_rest.len() {
+                let tail_v: view str = trimmed_rest[n_end..trimmed_rest.len()]
+                pre_tail = tail_v.to_owned()
+            }
+        } else {
+            pre_tail = move trimmed_rest
+        }
+    }
+
+    Result.Ok(SemVer { major, minor, patch, pre_kind, pre_num, pre_tail })
+}
+
+pub fn SemVer.is_prerelease(v: SemVer) -> bool {
+    v.pre_kind != 0u8
+}
+
+/// Standard SemVer precedence ordering: `0.1.0-alpha < 0.1.0-alpha.1 < 0.1.0-beta.1 < 0.1.0-rc.1 < 0.1.0`.
+pub fn compare_semver(a: SemVer, b: SemVer) -> Ordering {
+    if a.major != b.major { return if a.major < b.major { .Less } else { .Greater } }
+    if a.minor != b.minor { return if a.minor < b.minor { .Less } else { .Greater } }
+    if a.patch != b.patch { return if a.patch < b.patch { .Less } else { .Greater } }
+    if a.pre_kind == 0u8 && b.pre_kind == 0u8 { return .Equal }
+    if a.pre_kind == 0u8 { return .Greater }
+    if b.pre_kind == 0u8 { return .Less }
+    if a.pre_kind != b.pre_kind { return if a.pre_kind < b.pre_kind { .Less } else { .Greater } }
+    if a.pre_num != b.pre_num { return if a.pre_num < b.pre_num { .Less } else { .Greater } }
+    if a.pre_tail == b.pre_tail { .Equal } else if a.pre_tail < b.pre_tail { .Less } else { .Greater }
+}
+
+/// Returns `true` when `candidate` is strictly newer than `current` under SemVer precedence.
+pub fn is_newer_version(current: str, candidate: str) -> Result<bool, str> {
+    let cur = parse_semver(current)?
+    let cand = parse_semver(candidate)?
+    Result.Ok(compare_semver(cand, cur) is .Greater)
+}
+
+/// Returns the canonical BloodPad target triple for the running host platform.
+pub fn current_target_triple() -> str {
+    if std.os.macos() {
+        "aarch64-apple-darwin"
+    } else if std.os.windows() {
+        "x86_64-pc-windows-msvc"
+    } else {
+        "x86_64-unknown-linux-gnu"
+    }
+}
+
+/// Canonical asset kind name for a target triple & archive filename.
+pub fn infer_asset_kind(target: str, filename: str) -> Result<str, str> {
+    if target == "aarch64-apple-darwin" && filename.ends_with(".zip") {
+        return Result.Ok("macos-app-zip")
+    }
+    if target == "x86_64-unknown-linux-gnu" && filename.ends_with(".tar.zst") {
+        return Result.Ok("linux-unpacked-tar-zst")
+    }
+    if target == "x86_64-unknown-linux-gnu" && filename.ends_with(".tar.gz") {
+        return Result.Ok("linux-tar-gz")
+    }
+    if target == "x86_64-pc-windows-msvc" && filename.ends_with(".zip") {
+        return Result.Ok("windows-zip")
+    }
+    Result.Err("Unsupported release asset '$filename' for target '$target'")
+}
+
+// =============================================================================
+// Base64 (RFC 4648 Standard) & Hex Utilities
+// =============================================================================
+
+priv fn b64_encode_char(idx: u8) -> u8 {
+    if idx < 26u8 { 'A' + idx }
+    else if idx < 52u8 { 'a' + (idx - 26u8) }
+    else if idx < 62u8 { '0' + (idx - 52u8) }
+    else if idx == 62u8 { '+' }
+    else { '/' }
+}
+
+priv fn b64_decode_char(b: u8) -> Option<u8> {
+    if b >= 'A' && b <= 'Z' { .Some(b - 'A') }
+    else if b >= 'a' && b <= 'z' { .Some(b - 'a' + 26u8) }
+    else if b >= '0' && b <= '9' { .Some(b - '0' + 52u8) }
+    else if b == '+' { .Some(62u8) }
+    else if b == '/' { .Some(63u8) }
+    else { .None }
+}
+
+/// Encodes `raw` into standard RFC 4648 Base64 with `=` padding.
+pub fn base64_encode(raw: [u8]) -> str {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = raw[i]
+        let has1 = i + 1u64 < n
+        let has2 = i + 2u64 < n
+        let b1: u8 = if has1 { raw[i + 1u64] } else { 0u8 }
+        let b2: u8 = if has2 { raw[i + 2u64] } else { 0u8 }
+
+        let c0: u8 = b0 >> 2u8
+        let c1: u8 = ((b0 & 0x03u8) << 4u8) | (b1 >> 4u8)
+        let c2: u8 = ((b1 & 0x0Fu8) << 2u8) | (b2 >> 6u8)
+        let c3: u8 = b2 & 0x3Fu8
+
+        out.push_byte(b64_encode_char(c0))
+        out.push_byte(b64_encode_char(c1))
+        out.push_byte(if has1 { b64_encode_char(c2) } else { '=' })
+        out.push_byte(if has2 { b64_encode_char(c3) } else { '=' })
+        i += 3u64
+    }
+    bloodpad.buffer.bytes_to_utf8_lossy(out.view_of())
+}
+
+/// Decodes strict RFC 4648 Base64 (rejecting non-canonical padding and invalid characters).
+pub fn base64_decode(s: str) -> Result<Vec<u8>, str> {
+    let t = s.trim()
+    let n = t.len()
+    if n == 0u64 || (n % 4u64) != 0u64 {
+        return Result.Err("Invalid base64 length")
+    }
+    let out: Vec<u8> = Vec.with_capacity((n / 4u64) * 3u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = t.byte(i)
+        let b1 = t.byte(i + 1u64)
+        let b2 = t.byte(i + 2u64)
+        let b3 = t.byte(i + 3u64)
+        let .Some(v0) = b64_decode_char(b0) else { return Result.Err("Invalid base64 character") }
+        let .Some(v1) = b64_decode_char(b1) else { return Result.Err("Invalid base64 character") }
+        let is_last = (i + 4u64) == n
+        if b2 == '=' {
+            if !is_last || b3 != '=' { return Result.Err("Invalid base64 padding") }
+            if (v1 & 0x0Fu8) != 0u8 { return Result.Err("Non-canonical base64 padding bits") }
+            out.push((v0 << 2u8) | (v1 >> 4u8))
+        } else if b3 == '=' {
+            if !is_last { return Result.Err("Invalid base64 padding") }
+            let .Some(v2) = b64_decode_char(b2) else { return Result.Err("Invalid base64 character") }
+            if (v2 & 0x03u8) != 0u8 { return Result.Err("Non-canonical base64 padding bits") }
+            out.push((v0 << 2u8) | (v1 >> 4u8))
+            out.push(((v1 & 0x0Fu8) << 4u8) | (v2 >> 2u8))
+        } else {
+            let .Some(v2) = b64_decode_char(b2) else { return Result.Err("Invalid base64 character") }
+            let .Some(v3) = b64_decode_char(b3) else { return Result.Err("Invalid base64 character") }
+            out.push((v0 << 2u8) | (v1 >> 4u8))
+            out.push(((v1 & 0x0Fu8) << 4u8) | (v2 >> 2u8))
+            out.push(((v2 & 0x03u8) << 6u8) | v3)
+        }
+        i += 4u64
+    }
+    Result.Ok(move out)
+}
+
+/// Encodes a 32-byte digest into 64 lowercase ASCII hex characters.
+pub fn hex_encode_32(digest: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let hex_chars = "0123456789abcdef"
+    for i in 0u64..32u64 {
+        let b = digest[i]
+        out.push_byte(hex_chars.byte((b >> 4u8).to_u64()))
+        out.push_byte(hex_chars.byte((b & 0x0Fu8).to_u64()))
+    }
+    bloodpad.buffer.bytes_to_utf8_lossy(out.view_of())
+}
+
+/// Returns `true` when `s` is exactly 64 lowercase ASCII hex characters.
+pub fn is_valid_sha256_hex(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Computes exact byte size and lowercase hex SHA-256 of a file using bounded 64 KiB streaming reads.
+pub fn sha256_file_streaming(path: str, max_bytes: u64) -> Result<(u64, str), str> needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        std.sys.IoError { .. } => return Result.Err("Could not open '$path' for SHA-256 hashing")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let hasher = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    let total: u64 = 0u64
+    loop {
+        chunk.clear()
+        let n = try {
+            std.sys.Fs.read_some(fd, mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => return Result.Err("Read error while hashing '$path'")
+        }
+        if n == 0u64 { break }
+        total += n
+        if total > max_bytes {
+            return Result.Err("File '$path' exceeds maximum allowed size (${max_bytes} bytes)")
+        }
+        hasher.update(chunk.view_of())
+    }
+    let digest = hasher.finish()
+    Result.Ok((total, hex_encode_32(digest)))
+}
+
+// =============================================================================
+// Trusted Public Keys & Key Rotation
+// =============================================================================
+
+/// One parsed Ed25519 public key from the embedded trust root (`BLOODPAD_UPDATE_PUBLIC_KEYS`).
+@derive(Eq)
+pub struct TrustedPublicKey {
+    pub key_id: str
+    pub explicit_id: bool
+    pub bytes: [u8; 32]
+    pub raw_b64: str
+}
+
+priv fn is_valid_key_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64u64 { return false }
+    for i in 0u64..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Converts a 32-byte `Vec<u8>` into `[u8; 32]`.
+pub fn vec_to_bytes32(v: Vec<u8>) -> Result<[u8; 32], str> {
+    if v.len() != 32u64 { return Result.Err("Expected exactly 32 bytes, got ${v.len()}") }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = v[i]
+    }
+    Result.Ok(out)
+}
+
+/// Parses a comma-separated list of active Ed25519 public keys (`key_id:base64` or `base64`).
+/// Fails closed on empty/malformed entries, duplicate key IDs, or non-32-byte keys.
+pub fn parse_public_keys(csv: str) -> Result<Vec<TrustedPublicKey>, str> {
+    let trimmed = csv.trim()
+    if trimmed.is_empty() {
+        return Result.Err("No trusted update public keys configured")
+    }
+    let parts = trimmed.split(",")
+    let out: Vec<TrustedPublicKey> = []
+    for i in 0u64..parts.len() {
+        let item = parts[i].trim()
+        if item.is_empty() {
+            return Result.Err("Empty key entry in BLOODPAD_UPDATE_PUBLIC_KEYS")
+        }
+        let colon_opt: Option<u64> = try { .Some(item.find(":")?) } catch { NotFound => .None }
+        let (key_id, explicit_id, b64) = match colon_opt {
+            .Some(c) => {
+                let id_v: view str = item[0u64..c]
+                let b64_v: view str = item[(c + 1u64)..item.len()]
+                (id_v.to_owned().trim(), true, b64_v.to_owned().trim())
+            }
+            .None => ("k${i + 1u64}", false, item.clone())
+        }
+        if !is_valid_key_id(key_id) {
+            return Result.Err("Malformed update key_id '$key_id'")
+        }
+        for prev in 0u64..out.len() {
+            if out[prev].key_id == key_id {
+                return Result.Err("Duplicate update public key_id '$key_id'")
+            }
+        }
+        let decoded = base64_decode(b64)?
+        if decoded.len() != 32u64 {
+            return Result.Err("Update public key '$key_id' must be 32 bytes (got ${decoded.len()})")
+        }
+        let bytes = vec_to_bytes32(decoded)?
+        out.push(TrustedPublicKey { key_id, explicit_id, bytes, raw_b64: b64 })
+    }
+    Result.Ok(move out)
+}
+
+/// Parses a single Ed25519 signing seed (`key_id:base64_32b` or `base64_32b`).
+pub fn parse_signing_key(raw: str) -> Result<(str, [u8; 32]), str> {
+    let item = raw.trim()
+    if item.is_empty() {
+        return Result.Err("Empty signing key")
+    }
+    let colon_opt: Option<u64> = try { .Some(item.find(":")?) } catch { NotFound => .None }
+    let (key_id, b64) = match colon_opt {
+        .Some(c) => {
+            let id_v: view str = item[0u64..c]
+            let b64_v: view str = item[(c + 1u64)..item.len()]
+            (id_v.to_owned().trim(), b64_v.to_owned().trim())
+        }
+        .None => ("primary", item.clone())
+    }
+    if !is_valid_key_id(key_id) {
+        return Result.Err("Malformed signing key_id '$key_id'")
+    }
+    let decoded = base64_decode(b64)?
+    if decoded.len() != 32u64 {
+        return Result.Err("Signing key seed must be 32 bytes (got ${decoded.len()})")
+    }
+    let seed = vec_to_bytes32(decoded)?
+    Result.Ok((key_id, seed))
+}
+
+/// Formats one public key as canonical `key_id:base64`.
+pub fn format_public_key_entry(key_id: str, pubkey: [u8; 32]) -> str {
+    let mut_buf: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0u64..32u64 { mut_buf.push(pubkey[i]) }
+    "${key_id}:${base64_encode(mut_buf.view_of())}"
+}
+
+// =============================================================================
+// Canonical Signed Manifest (`latest.json`, schema: 1)
+// =============================================================================
+
+/// Per-target release asset entry inside `latest.json`.
+@derive(std.Json, Eq, Show)
+pub struct ManifestAsset {
+    pub target: str = ""
+    pub kind: str = ""
+    pub filename: str = ""
+    pub url: str = ""
+    pub size: u64 = 0u64
+    pub sha256: str = ""
+}
+
+/// One detached Ed25519 signature over the canonical signing tuple.
+@derive(std.Json, Eq)
+pub struct ManifestSignature {
+    pub key_id: str = ""
+    pub sig: str = ""
+}
+
+/// Canonical Ed25519-signed release manifest (`latest.json`, `schema: 1`).
+@derive(std.Json, Eq)
+pub struct ReleaseManifest {
+    pub schema: u64 = 1u64
+    pub app_id: str = "bloodpad"
+    pub tag: str = ""
+    pub version: str = ""
+    pub channel: str = "stable"
+    pub sequence: u64 = 0u64
+    pub notes_url: str = ""
+    pub assets: Vec<ManifestAsset> = []
+    pub signatures: Vec<ManifestSignature> = []
+}
+
+/// Verification policy for `verify_manifest`.
+pub struct VerifyOptions {
+    pub expected_channel: Option<UpdateChannel> = .None
+    /// Pinned release URL base (production: `GITHUB_RELEASE_BASE`, tests may use loopback URL).
+    pub allowed_release_base: str = GITHUB_RELEASE_BASE
+    /// When `false` (default in production), strictly requires `https://` release URLs.
+    pub allow_insecure_loopback: bool = false
+}
+
+priv fn is_safe_asset_filename(name: str) -> bool {
+    if name.is_empty() || name.len() > 200u64 { return false }
+    if name.contains("/") || name.contains("\\") || name.contains("..") { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == '|' || b == '\n' || b == '\r' { return false }
+    }
+    true
+}
+
+priv fn compare_assets(a: ManifestAsset, b: ManifestAsset) -> Ordering {
+    if a.target != b.target { return if a.target < b.target { .Less } else { .Greater } }
+    if a.kind != b.kind { return if a.kind < b.kind { .Less } else { .Greater } }
+    if a.filename != b.filename { return if a.filename < b.filename { .Less } else { .Greater } }
+    .Equal
+}
+
+/// Builds the deterministic canonical signing payload (UTF-8 tuple format) covered by Ed25519 signatures.
+pub fn canonical_signing_payload(m: ReleaseManifest) -> Vec<u8> {
+    let sorted: Vec<ManifestAsset> = Vec.with_capacity(m.assets.len())
+    for i in 0u64..m.assets.len() {
+        let a = m.assets[i]
+        sorted.push(ManifestAsset {
+            target: a.target.clone()
+            kind: a.kind.clone()
+            filename: a.filename.clone()
+            url: a.url.clone()
+            size: a.size
+            sha256: a.sha256.clone()
+        })
+    }
+    sorted.sort_by { a, b => compare_assets(a, b) }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("bloodpad-update-manifest-v1\n")
+    out.push_str("schema=${m.schema}\n")
+    out.push_str("app_id=${m.app_id}\n")
+    out.push_str("tag=${m.tag}\n")
+    out.push_str("version=${m.version}\n")
+    out.push_str("channel=${m.channel}\n")
+    out.push_str("sequence=${m.sequence}\n")
+    out.push_str("notes_url=${m.notes_url}\n")
+    out.push_str("assets=${sorted.len()}\n")
+    for i in 0u64..sorted.len() {
+        let a = sorted[i]
+        out.push_str("asset=${a.target}|${a.kind}|${a.filename}|${a.url}|${a.size}|${a.sha256}\n")
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Signs `m` with `seed` (32-byte Ed25519 seed) and appends a `ManifestSignature` entry.
+pub fn sign_manifest_append(mut m: ReleaseManifest, seed: [u8; 32], key_id: str) {
+    let payload = canonical_signing_payload(m)
+    let sig_arr = std.crypto.ed25519_sign_bytes(seed, payload.view_of())
+    let sig_vec: Vec<u8> = Vec.with_capacity(64u64)
+    for i in 0u64..64u64 { sig_vec.push(sig_arr[i]) }
+    let sig_b64 = base64_encode(sig_vec.view_of())
+    m.signatures.push(ManifestSignature { key_id: key_id.clone(), sig: move sig_b64 })
+}
+
+/// Encodes a `ReleaseManifest` to canonical pretty-printed JSON.
+pub fn encode_manifest_json(m: ReleaseManifest) -> str {
+    let raw = std.json.encode(m)
+    let pretty_opt: Option<str> = try { .Some(std.json.format_pretty(raw)?) } catch { std.json.Bad { .. } => .None }
+    pretty_opt ?? raw
+}
+
+/// Decodes a `ReleaseManifest` from JSON text.
+pub fn decode_manifest_json(raw: str) -> Result<ReleaseManifest, str> {
+    if raw.len() > MAX_MANIFEST_BYTES {
+        return Result.Err("Manifest exceeds maximum allowed size (${MAX_MANIFEST_BYTES} bytes)")
+    }
+    try {
+        Result.Ok(std.json.decode<ReleaseManifest>(raw)?)
+    } catch {
+        std.json.Bad { .. } => Result.Err("Malformed release manifest JSON")
+    }
+}
+
+priv fn validate_release_base(base: str, allow_insecure_loopback: bool) -> Result<str, str> {
+    let b = base.trim()
+    if b.is_empty() { return Result.Err("Empty release base URL") }
+    if b.starts_with("https://") {
+        return Result.Ok(b)
+    }
+    if allow_insecure_loopback && (b.starts_with("http://127.0.0.1:") || b.starts_with("http://localhost:")) {
+        return Result.Ok(b)
+    }
+    Result.Err("Refusing non-HTTPS release base URL '$b'")
+}
+
+/// Validates a canonical `target` or `kind` token (`[A-Za-z0-9._-]`, 1..=64 chars; no `|` or whitespace).
+priv fn is_valid_manifest_token(s: str) -> bool {
+    if s.is_empty() || s.len() > 64u64 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Fail-closed verification of a `ReleaseManifest` against trusted Ed25519 public keys.
+/// Validates schema, app ID, canonical SemVer/tag/channel consistency, pinned release URLs,
+/// asset digests/sizes, and at least one valid Ed25519 signature matching a trusted key in `keys`.
+pub fn verify_manifest(
+    m: ReleaseManifest,
+    keys: [TrustedPublicKey],
+    opts: VerifyOptions,
+) -> Result<str, str> {
+    if keys.len() == 0u64 {
+        return Result.Err("No trusted Ed25519 public keys available for manifest verification")
+    }
+    if m.schema != MANIFEST_SCHEMA {
+        return Result.Err("Unsupported manifest schema ${m.schema} (expected ${MANIFEST_SCHEMA})")
+    }
+    if m.app_id != APP_ID {
+        return Result.Err("Manifest app_id '${m.app_id}' does not match '${APP_ID}'")
+    }
+    if m.sequence == 0u64 {
+        return Result.Err("Manifest sequence must be a positive UTC epoch")
+    }
+    if m.version != m.version.trim() || m.version.starts_with("v") {
+        return Result.Err("Manifest version '${m.version}' must be canonical SemVer without whitespace or leading 'v'")
+    }
+    let sv = parse_semver(m.version)?
+    let expected_tag = "v${m.version}"
+    if m.tag != expected_tag {
+        return Result.Err("Manifest tag '${m.tag}' does not match version '${m.version}'")
+    }
+    if m.channel != "stable" && m.channel != "prerelease" {
+        return Result.Err("Manifest channel '${m.channel}' must be exact canonical 'stable' or 'prerelease'")
+    }
+    let ch = UpdateChannel.parse(m.channel)?
+    if sv.is_prerelease() && (ch is .Stable) {
+        return Result.Err("Prerelease version '${m.version}' cannot be published on stable channel")
+    }
+    if !sv.is_prerelease() && (ch is .Prerelease) {
+        return Result.Err("Stable version '${m.version}' cannot claim prerelease channel")
+    }
+    if opts.expected_channel is .Some(exp_ch) {
+        if (exp_ch is .Stable) && !(ch is .Stable) {
+            return Result.Err("Rejected ${m.channel} manifest on stable channel")
+        }
+    }
+
+    let base = validate_release_base(opts.allowed_release_base, opts.allow_insecure_loopback)?
+    let expected_notes = "${base}/tag/${m.tag}"
+    if m.notes_url != expected_notes {
+        return Result.Err("Manifest notes_url '${m.notes_url}' does not match pinned '$expected_notes'")
+    }
+
+    if m.assets.is_empty() {
+        return Result.Err("Manifest contains no release assets")
+    }
+    let expected_dl_prefix = "${base}/download/${m.tag}/"
+    for i in 0u64..m.assets.len() {
+        let a = m.assets[i]
+        if !is_valid_manifest_token(a.target) || !is_valid_manifest_token(a.kind) {
+            return Result.Err("Asset #$i has invalid target or kind token")
+        }
+        if !is_safe_asset_filename(a.filename) {
+            return Result.Err("Asset filename '${a.filename}' is unsafe or invalid")
+        }
+        let expected_url = "${expected_dl_prefix}${a.filename}"
+        if a.url != expected_url {
+            return Result.Err("Asset URL '${a.url}' does not match pinned '$expected_url'")
+        }
+        if a.size == 0u64 || a.size > MAX_ARCHIVE_BYTES {
+            return Result.Err("Asset '${a.filename}' has invalid size ${a.size}")
+        }
+        if !is_valid_sha256_hex(a.sha256) {
+            return Result.Err("Asset '${a.filename}' has invalid SHA-256 digest")
+        }
+        for j in 0u64..i {
+            let prev = m.assets[j]
+            if prev.filename == a.filename {
+                return Result.Err("Duplicate asset filename '${a.filename}' in manifest")
+            }
+            if prev.target == a.target && prev.kind == a.kind {
+                return Result.Err("Duplicate asset (${a.target}, ${a.kind}) in manifest")
+            }
+        }
+    }
+
+    if m.signatures.is_empty() {
+        return Result.Err("Manifest has no Ed25519 signatures")
+    }
+
+    let payload = canonical_signing_payload(m)
+    for si in 0u64..m.signatures.len() {
+        let sig_entry = m.signatures[si]
+        if !is_valid_key_id(sig_entry.key_id) { continue }
+        let sig_res = base64_decode(sig_entry.sig)
+        let .Ok(sig_bytes) = move sig_res else { continue }
+        if sig_bytes.len() != 64u64 { continue }
+
+        for ki in 0u64..keys.len() {
+            let pk = keys[ki]
+            // Match by exact key_id when explicitly named; unlabeled keys verify any key_id.
+            let id_ok = !pk.explicit_id || pk.key_id == sig_entry.key_id
+            if !id_ok { continue }
+            let chk = std.crypto.ed25519_verify_bytes(pk.bytes, payload.view_of(), sig_bytes.view_of())
+            if chk is .Valid {
+                return Result.Ok(pk.key_id.clone())
+            }
+        }
+    }
+
+    Result.Err("Manifest signature verification failed against all trusted public keys")
+}
+
+/// Finds the preferred release asset in `m` for `(target, preferred_kind)`.
+pub fn find_manifest_asset(m: ReleaseManifest, target: str, preferred_kind: str) -> Option<ManifestAsset> {
+    for i in 0u64..m.assets.len() {
+        let a = m.assets[i]
+        if a.target == target && a.kind == preferred_kind {
+            return .Some(ManifestAsset {
+                target: a.target.clone()
+                kind: a.kind.clone()
+                filename: a.filename.clone()
+                url: a.url.clone()
+                size: a.size
+                sha256: a.sha256.clone()
+            })
+        }
+    }
+    for i in 0u64..m.assets.len() {
+        let a = m.assets[i]
+        if a.target == target {
+            return .Some(ManifestAsset {
+                target: a.target.clone()
+                kind: a.kind.clone()
+                filename: a.filename.clone()
+                url: a.url.clone()
+                size: a.size
+                sha256: a.sha256.clone()
+            })
+        }
+    }
+    .None
+}
+
+// =============================================================================
+// Monotonic Anti-Rollback State (`updates.json`)
+// =============================================================================
+
+/// High-water verified sequence record per `(channel, target)`.
+@derive(std.Json, Eq)
+pub struct HighWaterEntry {
+    pub channel: str = ""
+    pub target: str = ""
+    pub sequence: u64 = 0u64
+    pub version: str = ""
+}
+
+/// Persisted monotonic anti-rollback state (`updates.json`).
+@derive(std.Json, Eq)
+pub struct AntiRollbackState {
+    pub schema: u64 = 1u64
+    pub high_water: Vec<HighWaterEntry> = []
+}
+
+/// Resolves BloodPad's per-user state directory for `updates.json`.
+/// Respects `BLOODPAD_STATE_DIR` (useful for tests), then platform state locations.
+pub fn state_dir_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODPAD_STATE_DIR") is .Some(custom) {
+        if !custom.trim().is_empty() {
+            return .Some(custom.trim())
+        }
+    }
+    if std.os.windows() {
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(local) {
+            if !local.is_empty() { return .Some(std.path.join(local, "bloodpad")) }
+        }
+        return bloodpad.config.config_dir_path()
+    }
+    if std.os.macos() {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            if !home.is_empty() {
+                return .Some(std.path.join(std.path.join(std.path.join(home, "Library"), "Application Support"), "BloodPad"))
+            }
+        }
+        return bloodpad.config.config_dir_path()
+    }
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(xdg) {
+        if !xdg.is_empty() { return .Some(std.path.join(xdg, "bloodpad")) }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return .Some(std.path.join(std.path.join(std.path.join(home, ".local"), "state"), "bloodpad"))
+        }
+    }
+    bloodpad.config.config_dir_path()
+}
+
+/// Resolves the default `updates.json` anti-rollback state path.
+pub fn anti_rollback_path() -> Option<str> needs { std.sys.Env } {
+    match state_dir_path() {
+        .Some(dir) => .Some(std.path.join(dir, "updates.json"))
+        .None => .None
+    }
+}
+
+/// Loads `AntiRollbackState` from `path`. Returns an empty state if the file does not exist yet;
+/// fails closed if the file exists but cannot be read or parsed.
+pub fn load_anti_rollback(path: str) -> Result<AntiRollbackState, str> needs { std.sys.Fs } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => return Result.Err("Could not inspect anti-rollback state '$path'")
+    }
+    if !exists {
+        return Result.Ok(AntiRollbackState {})
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return Result.Err("Could not read anti-rollback state '$path'")
+        std.Malformed { .. } => return Result.Err("Anti-rollback state '$path' is not valid UTF-8")
+    }
+    let st = try {
+        std.json.decode<AntiRollbackState>(raw)?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("Anti-rollback state '$path' is corrupted JSON (remove or restore '$path' to recover)")
+    }
+    if st.schema != ANTI_ROLLBACK_SCHEMA {
+        return Result.Err("Unsupported anti-rollback state schema ${st.schema}")
+    }
+    Result.Ok(move st)
+}
+
+/// Atomically persists `AntiRollbackState` to `path` (creating parent directories if needed).
+/// Fails closed if the state cannot be durably written.
+pub fn save_anti_rollback(path: str, st: AntiRollbackState) -> Result<(), str> needs { std.sys.Fs } {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { NotFound => .None }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch {
+                std.sys.IoError { .. } => return Result.Err("Could not create state directory '$dir' for anti-rollback persistence")
+            }
+        }
+    }
+    let raw = std.json.encode(st)
+    let pretty_opt: Option<str> = try { .Some(std.json.format_pretty(raw)?) } catch { std.json.Bad { .. } => .None }
+    let json = pretty_opt ?? raw
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(json).view_of())?
+        Result.Ok(())
+    } catch {
+        std.sys.IoError { .. } => Result.Err("Failed to persist anti-rollback state to '$path'")
+    }
+}
+
+/// Verifies `sequence` is monotonic for `(channel, target)` and atomically advances the persisted
+/// high-water mark in `state_path` under an exclusive advisory lock so concurrent instances cannot
+/// race and lower the high-water mark. Refuses rollbacks (`sequence < high_water`) and fails closed
+/// if the updated state cannot be saved.
+pub fn check_and_record_anti_rollback(
+    state_path: str,
+    channel: UpdateChannel,
+    target: str,
+    sequence: u64,
+    version: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if sequence == 0u64 {
+        return Result.Err("Manifest sequence 0 is invalid")
+    }
+    let parent_opt: Option<str> = try { .Some(std.path.parent(state_path)?) } catch { NotFound => .None }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch {
+                std.sys.IoError { .. } => return Result.Err("Could not create state directory '$dir' for anti-rollback persistence")
+            }
+        }
+    }
+    let lock_path = "${state_path}.lock"
+    let lock = try {
+        std.sys.Fs.lock_path(lock_path, .Exclusive)?
+    } catch {
+        std.sys.IoError { .. } => return Result.Err("Could not acquire anti-rollback lock '$lock_path'")
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+
+    let st = load_anti_rollback(state_path)?
+    let ch_s = channel.as_str()
+    let found_idx: Option<u64> = .None
+    for i in 0u64..st.high_water.len() {
+        if st.high_water[i].channel == ch_s && st.high_water[i].target == target {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    match found_idx {
+        .Some(idx) => {
+            let prev = st.high_water[idx].sequence
+            if sequence < prev {
+                return Result.Err("Rollback rejected for ${ch_s}/${target}: manifest sequence ${sequence} is older than previously verified ${prev}")
+            }
+            if sequence > prev {
+                st.high_water[idx].sequence = sequence
+                st.high_water[idx].version = version.clone()
+                save_anti_rollback(state_path, st)?
+            }
+        }
+        .None => {
+            st.high_water.push(HighWaterEntry {
+                channel: ch_s
+                target: target.clone()
+                sequence
+                version: version.clone()
+            })
+            save_anti_rollback(state_path, st)?
+        }
+    }
+    Result.Ok(())
+}
+
+// =============================================================================
+// Auto-Check Suppression Policy (Privacy-First Defaults)
+// =============================================================================
+
+/// Inputs for deciding whether automatic startup update checks are permitted.
+pub struct AutoCheckPolicy {
+    pub mode: UpdateCheckMode = UpdateCheckMode.Manual
+    pub embedded_keys: str = ""
+    pub git_sha: str = "dev"
+    pub is_headless: bool = false
+    pub is_ci: bool = false
+}
+
+/// Evaluates whether automatic startup update checks are permitted.
+/// Strictly disabled when:
+/// - `mode` is `Manual` (default — zero startup network calls)
+/// - running headless (`--snap`, `--audit`, `blood test`)
+/// - running under CI (`CI`, `GITHUB_ACTIONS`, `BUILDKITE`, `GITLAB_CI`, `CIRCLECI`, `TRAVIS`, `TF_BUILD`)
+/// - local debug/source build (`embedded_keys` is empty or `git_sha == "dev"`)
+pub fn should_run_auto_update_check(policy: AutoCheckPolicy) -> bool {
+    if !(policy.mode is .Auto) { return false }
+    if policy.is_headless { return false }
+    if policy.is_ci { return false }
+    if policy.embedded_keys.trim().is_empty() { return false }
+    if policy.git_sha.trim().is_empty() || policy.git_sha == "dev" { return false }
+    true
+}
+
+/// Detects common CI environment variables (`CI`, `GITHUB_ACTIONS`, etc.).
+pub fn is_ci_environment() -> bool needs { std.sys.Env } {
+    let vars: Vec<str> = ["CI", "GITHUB_ACTIONS", "BUILDKITE", "GITLAB_CI", "CIRCLECI", "TRAVIS", "TF_BUILD"]
+    for i in 0u64..vars.len() {
+        if std.sys.Env.var(vars[i]) is .Some(val) {
+            let t = val.trim().lower()
+            if !t.is_empty() && t != "0" && t != "false" {
+                return true
+            }
+        }
+    }
+    false
+}
