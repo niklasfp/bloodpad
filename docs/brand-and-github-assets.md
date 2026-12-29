@@ -25,7 +25,7 @@ Preview all brand assets, color tokens, and copyable `<picture>` embeds in [`web
 - **Dark & Light Mode README Images (`<picture>`)**
   - Uses GitHub's recommended `<picture>` syntax with `<source media="(prefers-color-scheme: dark)">` and `<source media="(prefers-color-scheme: light)">`:
     - Top brand lockup: `assets/brand/logo-dark.svg` ↔ `assets/brand/logo-light.svg`
-    - Hero advertising banner: `assets/hero-banner-dark.png` ↔ `assets/hero-banner-light.png`
+    - Product-first README hero: `assets/hero-banner-dark.png` ↔ `assets/hero-banner-light.png`
 
 ## Publishing the Website (`website/`)
 

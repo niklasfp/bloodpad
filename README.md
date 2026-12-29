@@ -17,7 +17,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/hero-banner-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="assets/hero-banner-light.png">
-  <img alt="BloodPad — Native GPU Code Editor (Obsidian Dark & Classic Light)" src="assets/hero-banner-dark.png" width="100%">
+  <img alt="BloodPad — Native GPU Code Editor showing Obsidian Dark & Plastic Blood (50 MiB Paged 64K) in dark mode, Classic Light & Solar Silk in light mode" src="assets/hero-banner-dark.png" width="100%">
 </picture>
 
 </div>
