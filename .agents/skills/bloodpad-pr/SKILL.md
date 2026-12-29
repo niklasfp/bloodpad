@@ -12,12 +12,11 @@ Follow this workflow whenever creating or updating a pull request in `niklasfp/b
 
 ## 1. Run the Verification Gate First
 
-Always stop any running `/tmp/bloodpad-live` process, then pass the full Blood gate:
+Pass the full Blood verification gate before opening or updating a PR:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-pkill -f '/tmp/bloodpad-live' 2>/dev/null || true
-blood check && blood lint && blood test && blood build --release -o /tmp/bloodpad-live
+blood check && blood lint && blood test && blood build --release -o /tmp/bloodpad
 ```
 
 Require `0` lint findings and `100%` passing tests before pushing.
@@ -41,11 +40,12 @@ Every PR in this repository **must** carry at least one appropriate GitHub label
 
 Whenever a PR modifies user-visible UI (`src/ui/`, themes, GPU FX, DevTools, modals, menus, `src/native/macos_menu.c`, fonts, layouts, etc.):
 
-1. **Capture Retina 2× GPU screenshots into `/tmp/`** using the built release binary (see `.agents/skills/blood-ui-audit/SKILL.md`):
+1. **Capture Retina 2× GPU screenshots into a temp directory** (e.g. `/tmp/`) using the built release binary or `blood run --release` (see `.agents/skills/blood-ui-audit/SKILL.md`):
    ```sh
-   /tmp/bloodpad-live --list-scenes
-   /tmp/bloodpad-live --snap /tmp/pr-obsidian.png --scene obsidian-blood
-   /tmp/bloodpad-live --snap /tmp/pr-settings.png --scene settings-modal
+   blood build --release -o /tmp/bloodpad
+   /tmp/bloodpad --list-scenes
+   /tmp/bloodpad --snap /tmp/pr-obsidian.png --scene obsidian-blood
+   /tmp/bloodpad --snap /tmp/pr-settings.png --scene settings-modal
    ```
    Use `--audit /tmp/bloodpad-audit` when multiple scenes are affected.
 2. **Visually inspect every PNG** (`read_file`) to confirm there is no clipping, overlap, stale frame, or broken contrast.

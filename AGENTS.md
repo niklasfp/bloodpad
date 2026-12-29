@@ -16,8 +16,7 @@
    - **Autofocus:** Never put `fade_enter: true` on `modal_backdrop`. Trigger focus via the post-step `pending_focus: Option<ui.Id>` → `scene.input_with(mut state, .Focus { id }, draw, on_msg)` handoff in `run_desktop`.
    - **Field Key Precedence:** Bind `v.on_key` directly after `v.field(...)` for `Enter`, `Escape`, `Up`, `Down`.
    - **Resize & Repaint:** Always call `scene.invalidate()` on viewport/row/col/resize changes.
-   - **Visual Audit:** Verify UI changes visually via `/tmp/bloodpad-live --snap /tmp/<name>.png --scene <name>` and inspect rendered Retina 2× PNGs. Keep scratch PNGs in `/tmp/`; attach PR visual reviews via GitHub PR Artifacts (`gh pr-artifact publish`).
-   - **Kill Before Rebuild:** Always stop any running `/tmp/bloodpad-live` before overwriting it.
+   - **Visual Audit:** Verify UI changes visually via `blood run --release -- --snap /tmp/<name>.png --scene <name>` (or a built release binary) and inspect rendered Retina 2× PNGs. Keep scratch PNGs outside the repo (e.g. `/tmp/`); attach PR visual reviews via GitHub PR Artifacts (`gh pr-artifact publish`).
 
 ## Blood Skills & Reference Docs
 
@@ -46,13 +45,13 @@ Single Blood package (`package.blood` at repo root with `src: "src"`, `toolchain
   1. `blood check`
   2. `blood lint` (require `0` findings)
   3. `blood test` (100% passing)
-  4. `blood build --release -o /tmp/bloodpad-live`
-- **Performance report:** Refresh `perf-report.html` / `perf-history.json` via `/tmp/bloodpad-live --perf-report perf-report.html` on the Apple M2 Pro baseline machine when benchmarking milestones.
+  4. `blood build --release` (or `-o /tmp/bloodpad`)
+- **Performance report:** Refresh `perf-report.html` / `perf-history.json` via `blood run --release -- --perf-report perf-report.html` when benchmarking milestones.
 
 ## Pull Requests & Git Conventions
 
 - **Always label every PR** with appropriate GitHub labels (e.g., `bug`, `enhancement`, `refactor`, `ui`, `documentation`, `accessibility`, `performance`).
-- **UI PR Screenshots via PR Artifacts Only:** Whenever a PR changes UI (`src/ui/`, themes, GPU FX, DevTools, chrome, modals, menus, or `src/native/macos_menu.c`), capture Retina 2× screenshots into `/tmp/` via `/tmp/bloodpad-live --snap /tmp/<name>.png --scene <name>`, visually inspect them, and attach them to the PR using **GitHub PR Artifacts** (`gh pr-artifact publish <PR_NUMBER> /tmp/pr-visual-review.md --name "Visual Review" --attach /tmp/<shot>.png`). **Never commit** PR review screenshots to the repository (see [`.agents/skills/bloodpad-pr/SKILL.md`](.agents/skills/bloodpad-pr/SKILL.md)).
+- **UI PR Screenshots via PR Artifacts Only:** Whenever a PR changes UI (`src/ui/`, themes, GPU FX, DevTools, chrome, modals, menus, or `src/native/macos_menu.c`), capture Retina 2× screenshots to a temp directory via `blood run --release -- --snap /tmp/<name>.png --scene <name>`, visually inspect them, and attach them to the PR using **GitHub PR Artifacts** (`gh pr-artifact publish <PR_NUMBER> /tmp/pr-visual-review.md --name "Visual Review" --attach /tmp/<shot>.png`). **Never commit** PR review screenshots to the repository (see [`.agents/skills/bloodpad-pr/SKILL.md`](.agents/skills/bloodpad-pr/SKILL.md)).
 - Never commit `.blood/`, `.blood-db/`, compiled binaries, or `.env` files.
 - Commit `package.lock` whenever dependencies change.
 - Pre-alpha notice: Blood is `0.x` pre-alpha with no backward-compatibility guarantees before 1.0, and its cryptography/TLS packages are unaudited.
