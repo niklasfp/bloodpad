@@ -1124,7 +1124,13 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
     let _ = bloodpad.config.load_pluggable_grammars(mut state)
     if open_paths.len() == 0u64 && state.settings.remember_session {
         if bloodpad.config.restore_session(mut state) {
-            state.status_toast = "Restored session (${state.tabs.len()} tab(s))"
+            if state.tabs.len() > 0u64 {
+                state.status_toast = "Restored session (${state.tabs.len()} tab(s))"
+            } else if !state.workspace.root_name.is_empty() {
+                state.status_toast = "Restored workspace: ${state.workspace.root_name}"
+            } else {
+                state.status_toast = "Ready · ${state.grammars.len()} languages loaded"
+            }
         }
     }
     if !theme_override.is_empty() {
@@ -1206,17 +1212,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
     let first_present_done = false
     let last_ext_poll_ns = anim_start_ns
     let last_tail_poll_ns = anim_start_ns
-    let last_session_save_ns = anim_start_ns
-    let prev_sess_tabs: u64 = state.tabs.len()
-    let prev_sess_active: u64 = state.active_tab
-    let prev_sess_tab_id: u64 = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].id } else { 0u64 }
-    let prev_sess_dirty: bool = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].buf.dirty } else { false }
-    let prev_sess_rev: u64 = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].buf.rev } else { 0u64 }
-    let prev_sess_cur: u64 = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].cursor } else { 0u64 }
-    let prev_sess_scr: u64 = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].scroll_line } else { 0u64 }
-    let prev_sess_bms: u64 = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].bookmarks.len() } else { 0u64 }
-    let prev_sess_gram: u64 = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].grammar_idx } else { 0u64 }
-    let session_discarded = false
+    let sess_sync = bloodpad.config.SessionSyncState.capture(state, anim_start_ns)
 
     let upd_cancel = std.sync.Atomic.new(false)
     scope {
@@ -1670,62 +1666,12 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
             if any_ext_upd { scene.invalidate() }
         }
 
-        // Session persistence: save immediately on tab open/close/switch/save, debounced 1.5s on edits/scroll.
-        if state.settings.remember_session && state.active_tab < state.tabs.len() {
-            let cur_tabs = state.tabs.len()
-            let cur_act = state.active_tab
-            let cur_tid = state.tabs[cur_act].id
-            let cur_dirty = state.tabs[cur_act].buf.dirty
-            let cur_rev = state.tabs[cur_act].buf.rev
-            let cur_cur = state.tabs[cur_act].cursor
-            let cur_scr = state.tabs[cur_act].scroll_line
-            let cur_bms = state.tabs[cur_act].bookmarks.len()
-            let cur_gram = state.tabs[cur_act].grammar_idx
-            let now_sess_ns = std.perf.now_ns()
-
-            if state.status_toast == "Session discarded — started fresh" {
-                session_discarded = true
-                prev_sess_tabs = cur_tabs
-                prev_sess_active = cur_act
-                prev_sess_tab_id = cur_tid
-                prev_sess_dirty = cur_dirty
-                prev_sess_rev = cur_rev
-                prev_sess_cur = cur_cur
-                prev_sess_scr = cur_scr
-                prev_sess_bms = cur_bms
-                prev_sess_gram = cur_gram
-                state.session_dirty = false
-            } else {
-                let structural = cur_tabs != prev_sess_tabs || cur_act != prev_sess_active || cur_tid != prev_sess_tab_id || cur_dirty != prev_sess_dirty || cur_gram != prev_sess_gram || cur_bms != prev_sess_bms
-                let edited = cur_rev != prev_sess_rev || cur_cur != prev_sess_cur || cur_scr != prev_sess_scr
-                if structural {
-                    session_discarded = false
-                    let _ = bloodpad.config.save_session(state)
-                    last_session_save_ns = now_sess_ns
-                    state.session_dirty = false
-                } else if edited {
-                    session_discarded = false
-                    state.session_dirty = true
-                }
-                if state.session_dirty && now_sess_ns > last_session_save_ns && (now_sess_ns - last_session_save_ns) >= 1_500_000_000u64 {
-                    let _ = bloodpad.config.save_session(state)
-                    last_session_save_ns = now_sess_ns
-                    state.session_dirty = false
-                }
-                prev_sess_tabs = cur_tabs
-                prev_sess_active = cur_act
-                prev_sess_tab_id = cur_tid
-                prev_sess_dirty = cur_dirty
-                prev_sess_rev = cur_rev
-                prev_sess_cur = cur_cur
-                prev_sess_scr = cur_scr
-                prev_sess_bms = cur_bms
-                prev_sess_gram = cur_gram
-            }
-        }
+        // Session persistence: save immediately on tab open/close/switch/save or workspace changes
+        // (including closing the last tab to 0-tab Home), and debounced 1.5s on edits/scroll.
+        let _ = sess_sync.step(mut state, std.perf.now_ns())
     }
     }
-    if state.settings.remember_session && !session_discarded {
+    if state.settings.remember_session && !sess_sync.discarded {
         let _ = bloodpad.config.save_session(state)
     }
     0u8

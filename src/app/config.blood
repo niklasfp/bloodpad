@@ -786,10 +786,10 @@ pub struct PersistedSession {
     pub workspace_open: bool = false
 }
 
-/// Saves the current open tabs, caret/scroll positions, bookmarks, grammar overrides,
-/// and unsaved/dirty in-memory scratch buffers into `base_dir/session.json` and `base_dir/backup/*.bak`.
+/// Saves the current open tabs (including an empty 0-tab Home state), caret/scroll positions,
+/// bookmarks, grammar overrides, workspace folder state, and unsaved/dirty in-memory scratch
+/// buffers into `base_dir/session.json` and `base_dir/backup/*.bak`.
 pub fn save_session_to_dir(s: bloodpad.model.EditorState, base_dir: str) -> bool needs { std.sys.Fs } {
-    if s.tabs.len() == 0u64 { return false }
     let backup_dir = std.path.join(base_dir, "backup")
     let _ = try { std.sys.Fs.make_dir_all(backup_dir)?; true } catch { std.sys.IoError { .. } => false }
 
@@ -858,7 +858,7 @@ pub fn save_session_to_dir(s: bloodpad.model.EditorState, base_dir: str) -> bool
     }
 
     let ps = PersistedSession {
-        active_tab: s.active_tab
+        active_tab: if s.tabs.len() > 0u64 && s.active_tab < s.tabs.len() { s.active_tab } else { 0u64 }
         next_tab_id: s.next_tab_id
         tabs: move persisted_tabs
         workspace_root: s.workspace.root_path.clone()
@@ -877,7 +877,7 @@ pub fn save_session_to_dir(s: bloodpad.model.EditorState, base_dir: str) -> bool
 }
 
 /// Restores a previously saved session from `base_dir/session.json` into `s`.
-/// Returns `true` if at least one tab was restored.
+/// Returns `true` when a valid saved session was restored, including a persisted 0-tab Home session.
 pub fn restore_session_from_dir(mut s: bloodpad.model.EditorState, base_dir: str) -> bool needs { std.sys.Fs } {
     let spath = std.path.join(base_dir, "session.json")
     let raw_opt: Option<str> = try {
@@ -893,7 +893,27 @@ pub fn restore_session_from_dir(mut s: bloodpad.model.EditorState, base_dir: str
         std.json.Bad { .. } => .None
     }
     let .Some(ps) = ps_opt else { return false }
-    if ps.tabs.len() == 0u64 { return false }
+    if ps.tabs.len() == 0u64 {
+        s.tabs.clear()
+        s.active_tab = 0u64
+        s.find_open = false
+        s.replace_open = false
+        s.inc_search_open = false
+        s.split_open = false
+        s.outline_symbols.clear()
+        s.next_tab_id = if ps.next_tab_id > 0u64 { ps.next_tab_id } else { 1u64 }
+        if !ps.workspace_root.is_empty() {
+            let ws = bloodpad.folder_tree.open_workspace(ps.workspace_root, false)
+            ws.open = ps.workspace_open
+            s.workspace = move ws
+            bloodpad.state.rebuild_workspace_rows(mut s)
+        } else {
+            s.workspace = bloodpad.folder_tree.WorkspaceState.empty()
+            s.workspace_visible_rows.clear()
+        }
+        s.session_dirty = false
+        return true
+    }
 
     let backup_dir = std.path.join(base_dir, "backup")
     let threshold = s.settings.paged_threshold_mb * 1_048_576u64
@@ -974,10 +994,129 @@ pub fn restore_session_from_dir(mut s: bloodpad.model.EditorState, base_dir: str
         ws.open = ps.workspace_open
         s.workspace = move ws
         bloodpad.state.rebuild_workspace_rows(mut s)
+    } else {
+        s.workspace = bloodpad.folder_tree.WorkspaceState.empty()
+        s.workspace_visible_rows.clear()
     }
     s.session_dirty = false
     bloodpad.state.refresh_active_highlights(mut s)
     true
+}
+
+/// Tracks live session state across frames so structural changes (tab open/close/switch/save,
+/// workspace changes, and closing the last tab to 0-tab Home) flush immediately while edits/scroll
+/// are debounced by 1.5 s.
+pub struct SessionSyncState {
+    pub last_save_ns: u64 = 0u64
+    pub prev_tabs: u64 = 0u64
+    pub prev_active: u64 = 0u64
+    pub prev_tab_id: u64 = 0u64
+    pub prev_dirty: bool = false
+    pub prev_rev: u64 = 0u64
+    pub prev_cur: u64 = 0u64
+    pub prev_scr: u64 = 0u64
+    pub prev_bms: u64 = 0u64
+    pub prev_gram: u64 = 0u64
+    pub prev_ws_root: str = ""
+    pub prev_ws_open: bool = false
+    pub discarded: bool = false
+}
+
+/// Captures an initial live session-sync snapshot from `s`.
+pub fn SessionSyncState.capture(s: bloodpad.model.EditorState, now_ns: u64) -> SessionSyncState {
+    let has_act = s.active_tab < s.tabs.len()
+    let act = if has_act { s.active_tab } else { 0u64 }
+    SessionSyncState {
+        last_save_ns: now_ns
+        prev_tabs: s.tabs.len()
+        prev_active: act
+        prev_tab_id: if has_act { s.tabs[act].id } else { 0u64 }
+        prev_dirty: if has_act { s.tabs[act].buf.dirty } else { false }
+        prev_rev: if has_act { s.tabs[act].buf.rev } else { 0u64 }
+        prev_cur: if has_act { s.tabs[act].cursor } else { 0u64 }
+        prev_scr: if has_act { s.tabs[act].scroll_line } else { 0u64 }
+        prev_bms: if has_act { s.tabs[act].bookmarks.len() } else { 0u64 }
+        prev_gram: if has_act { s.tabs[act].grammar_idx } else { 0u64 }
+        prev_ws_root: s.workspace.root_path.clone()
+        prev_ws_open: s.workspace.open
+        discarded: false
+    }
+}
+
+/// Evaluates whether the live editor state changed and persists `session.json` to `base_dir`
+/// immediately on structural changes (including 0-tab Home transitions) or after a 1.5 s edit debounce.
+/// Returns `true` if a session save was written during this step.
+pub fn SessionSyncState.step_in_dir(
+    mut sync: SessionSyncState,
+    mut s: bloodpad.model.EditorState,
+    base_dir: str,
+    now_ns: u64,
+) -> bool needs { std.sys.Fs } {
+    if !s.settings.remember_session { return false }
+    let cur_tabs = s.tabs.len()
+    let has_act = s.active_tab < cur_tabs
+    let cur_act = if has_act { s.active_tab } else { 0u64 }
+    let cur_tid = if has_act { s.tabs[cur_act].id } else { 0u64 }
+    let cur_dirty = if has_act { s.tabs[cur_act].buf.dirty } else { false }
+    let cur_rev = if has_act { s.tabs[cur_act].buf.rev } else { 0u64 }
+    let cur_cur = if has_act { s.tabs[cur_act].cursor } else { 0u64 }
+    let cur_scr = if has_act { s.tabs[cur_act].scroll_line } else { 0u64 }
+    let cur_bms = if has_act { s.tabs[cur_act].bookmarks.len() } else { 0u64 }
+    let cur_gram = if has_act { s.tabs[cur_act].grammar_idx } else { 0u64 }
+    let cur_ws_root = s.workspace.root_path.clone()
+    let cur_ws_open = s.workspace.open
+
+    let saved = false
+    if s.status_toast == "Session discarded — started fresh" {
+        sync.discarded = true
+        s.session_dirty = false
+    } else {
+        let structural = cur_tabs != sync.prev_tabs
+            || cur_act != sync.prev_active
+            || cur_tid != sync.prev_tab_id
+            || cur_dirty != sync.prev_dirty
+            || cur_gram != sync.prev_gram
+            || cur_bms != sync.prev_bms
+            || cur_ws_root != sync.prev_ws_root
+            || cur_ws_open != sync.prev_ws_open
+        let edited = cur_rev != sync.prev_rev || cur_cur != sync.prev_cur || cur_scr != sync.prev_scr
+        if structural {
+            sync.discarded = false
+            saved = save_session_to_dir(s, base_dir)
+            sync.last_save_ns = now_ns
+            s.session_dirty = false
+        } else if edited {
+            sync.discarded = false
+            s.session_dirty = true
+        }
+        if s.session_dirty && now_ns > sync.last_save_ns && (now_ns - sync.last_save_ns) >= 1_500_000_000u64 {
+            saved = save_session_to_dir(s, base_dir)
+            sync.last_save_ns = now_ns
+            s.session_dirty = false
+        }
+    }
+    sync.prev_tabs = cur_tabs
+    sync.prev_active = cur_act
+    sync.prev_tab_id = cur_tid
+    sync.prev_dirty = cur_dirty
+    sync.prev_rev = cur_rev
+    sync.prev_cur = cur_cur
+    sync.prev_scr = cur_scr
+    sync.prev_bms = cur_bms
+    sync.prev_gram = cur_gram
+    sync.prev_ws_root = move cur_ws_root
+    sync.prev_ws_open = cur_ws_open
+    saved
+}
+
+/// Evaluates live session persistence against the default cross-platform BloodPad config directory.
+pub fn SessionSyncState.step(
+    mut sync: SessionSyncState,
+    mut s: bloodpad.model.EditorState,
+    now_ns: u64,
+) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = config_dir_path() else { return false }
+    sync.step_in_dir(mut s, dir, now_ns)
 }
 
 /// Removes `session.json` and all scratchpad `.bak` files from `base_dir`.
