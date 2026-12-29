@@ -1,0 +1,551 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>BloodPad — The Native GPU Code Editor Built for 100 MiB Files</title>
+  <meta name="description" content="Notepad++-inspired speed and power tools, written in 100% pure Blood. 4.66 MiB single binary. 91 ms cold start. 371 FPS Retina Metal GPU. Zero Electron.">
+  <link rel="icon" type="image/svg+xml" href="../assets/brand/icon-adaptive.svg">
+
+  <!-- Open Graph / Twitter Card -->
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="BloodPad — The Native GPU Code Editor Built for 100 MiB Files">
+  <meta property="og:description" content="Notepad++-inspired speed and power tools, written in 100% pure Blood. 4.66 MiB single binary, 27.6 MiB RAM on 100 MiB files, 13 matte &amp; GPU-animated themes, sandboxed Lua 5.1 macros.">
+  <meta property="og:image" content="../assets/social-preview.png">
+  <meta property="og:url" content="https://github.com/niklasfp/bloodpad">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="BloodPad — Native GPU Code Editor in Pure Blood">
+  <meta name="twitter:description" content="4.66 MiB single binary. 91 ms cold start. 371 FPS Retina GPU. 27.6 MiB RAM for 100 MiB files. Zero Electron.">
+  <meta name="twitter:image" content="../assets/social-preview.png">
+
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <!-- Pure-CSS Theme Toggle State (Zero JavaScript) -->
+  <input type="checkbox" id="theme-toggle" aria-label="Toggle Light and Dark color theme">
+
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a class="brand-link" href="index.html" aria-label="BloodPad Home">
+        <img class="only-dark-inline" src="../assets/brand/icon-dark.svg" alt="" width="30" height="30">
+        <img class="only-light-inline" src="../assets/brand/icon-light.svg" alt="" width="30" height="30">
+        <span class="brand-wordmark">Blood<span>Pad</span></span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#features">Features</a>
+        <a href="#themes">Themes</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="docs.html">Docs</a>
+        <a href="brand.html">Brand</a>
+      </nav>
+
+      <div class="nav-actions">
+        <a class="nav-github" href="https://github.com/niklasfp/bloodpad" target="_blank" rel="noopener noreferrer">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+          <span>GitHub</span>
+        </a>
+
+        <label class="theme-switch" for="theme-toggle" title="Switch Light / Dark theme">
+          <span class="theme-switch-thumb" aria-hidden="true"></span>
+          <svg class="theme-switch-icon icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <svg class="theme-switch-icon icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>
+          <span class="sr-only">Toggle Light and Dark theme</span>
+        </label>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero Section -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-copy">
+          <div class="eyebrow">
+            <span class="eyebrow-dot" aria-hidden="true"></span>
+            Pure Blood 0.0.25 · Metal · Vulkan · D3D12
+          </div>
+          <h1>The native GPU code editor built for <span class="hero-accent">100 MiB files.</span></h1>
+          <p class="lead">
+            Notepad++-inspired speed and power tools, written in 100% pure Blood.
+            4.7 MiB single binary. Zero Electron.
+          </p>
+
+          <div class="btn-row hero-actions">
+            <a class="btn btn-primary" href="docs.html#getting-started">Get Started</a>
+            <a class="btn btn-secondary" href="https://github.com/niklasfp/bloodpad" target="_blank" rel="noopener noreferrer">View on GitHub</a>
+            <span class="cmd-pill" aria-label="Quick start command">
+              <span class="prompt">$</span>
+              <span>blood run</span>
+            </span>
+          </div>
+
+          <div class="hero-subnote">
+            <span>macOS · Linux · Windows</span>
+            <span>·</span>
+            <span>Piece Table + 64K Paged LRU</span>
+            <span>·</span>
+            <span>Sandboxed Lua 5.1 Macros</span>
+          </div>
+        </div>
+
+        <div class="hero-stage">
+          <figure class="window-frame" style="margin:0;">
+            <img class="only-dark-block" src="../assets/hero-dark.png" alt="BloodPad desktop code editor in Obsidian Dark theme showing unified titlebar, tabs, syntax-highlighted Blood source code, and status bar" width="2760" height="1720">
+            <img class="only-light-block" src="../assets/hero-light.png" alt="BloodPad desktop code editor in Classic Light theme showing TypeScript syntax highlighting, gutter bookmarks, and crisp light chrome" width="2760" height="1720">
+            <figcaption class="stage-caption">
+              <span>
+                <strong class="only-dark-inline">Obsidian Dark</strong>
+                <strong class="only-light-inline">Classic Light</strong>
+                — Retina 2× Native GPU Render (auto-adapts to your theme toggle)
+              </span>
+              <span class="badge-mono">Metal · Vulkan · Direct3D 12</span>
+            </figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <!-- Verified Telemetry Bar -->
+    <section class="telemetry-section" aria-label="Verified Performance Telemetry">
+      <div class="container">
+        <div class="telemetry-grid">
+          <div class="telemetry-card">
+            <div class="telemetry-value">91 ms</div>
+            <div class="telemetry-label">Cold Start TTFR</div>
+          </div>
+          <div class="telemetry-card">
+            <div class="telemetry-value">371 FPS</div>
+            <div class="telemetry-label">Retina Metal GPU</div>
+          </div>
+          <div class="telemetry-card">
+            <div class="telemetry-value">27.6 MiB</div>
+            <div class="telemetry-label">RAM for 100 MiB Files</div>
+          </div>
+          <div class="telemetry-card">
+            <div class="telemetry-value">4.66 MiB</div>
+            <div class="telemetry-label">Single Binary</div>
+          </div>
+          <div class="telemetry-card">
+            <div class="telemetry-value">13</div>
+            <div class="telemetry-label">Matte &amp; GPU Themes</div>
+          </div>
+          <div class="telemetry-card">
+            <div class="telemetry-value">37/37</div>
+            <div class="telemetry-label">Verified Tests</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Pure-CSS Interactive Showcase Tabs -->
+    <section class="section" id="themes">
+      <div class="container">
+        <div class="section-header centered">
+          <div class="eyebrow">Retina 2× Visual Tour</div>
+          <h2>From 0%-idle matte precision to 60 FPS GPU themes.</h2>
+          <p class="lead" style="margin-top:12px;">
+            Switch themes, split views, sidebars, and 50 MiB paged files below — powered by pure CSS with zero JavaScript.
+          </p>
+        </div>
+
+        <div class="showcase-tabs">
+          <input class="showcase-radio" type="radio" name="showcase" id="tab-obsidian" checked>
+          <input class="showcase-radio" type="radio" name="showcase" id="tab-classic-light">
+          <input class="showcase-radio" type="radio" name="showcase" id="tab-boreal">
+          <input class="showcase-radio" type="radio" name="showcase" id="tab-plastic">
+          <input class="showcase-radio" type="radio" name="showcase" id="tab-solar-silk">
+          <input class="showcase-radio" type="radio" name="showcase" id="tab-split">
+          <input class="showcase-radio" type="radio" name="showcase" id="tab-sidebars">
+          <input class="showcase-radio" type="radio" name="showcase" id="tab-large-50mb">
+
+          <div class="showcase-tablist" role="tablist" aria-label="BloodPad Screenshots">
+            <label class="showcase-tab" for="tab-obsidian">
+              <span class="tab-swatch" style="background:#1e222d;border:1px solid #61afef;"></span>
+              Obsidian Dark
+            </label>
+            <label class="showcase-tab" for="tab-classic-light">
+              <span class="tab-swatch" style="background:#f5f7fb;border:1px solid #1a66cc;"></span>
+              Classic Light
+            </label>
+            <label class="showcase-tab" for="tab-boreal">
+              <span class="tab-swatch" style="background:linear-gradient(135deg,#2dd4bf,#6366f1);"></span>
+              Boreal Aurora GPU
+            </label>
+            <label class="showcase-tab" for="tab-plastic">
+              <span class="tab-swatch" style="background:linear-gradient(135deg,#fb7185,#9f1239);"></span>
+              Plastic Blood GPU
+            </label>
+            <label class="showcase-tab" for="tab-solar-silk">
+              <span class="tab-swatch" style="background:linear-gradient(135deg,#fde68a,#bae6fd);"></span>
+              Solar Silk Light GPU
+            </label>
+            <label class="showcase-tab" for="tab-split">
+              <span class="tab-swatch" style="background:#61afef;"></span>
+              Split View &amp; Multi-Cursor
+            </label>
+            <label class="showcase-tab" for="tab-sidebars">
+              <span class="tab-swatch" style="background:#c678dd;"></span>
+              Sidebars &amp; Lua Macros
+            </label>
+            <label class="showcase-tab" for="tab-large-50mb">
+              <span class="tab-swatch" style="background:#98c379;"></span>
+              50 MiB Paged 64K Mode
+            </label>
+          </div>
+
+          <div class="showcase-stage">
+            <figure class="window-frame showcase-panel panel-obsidian" style="margin:0;">
+              <img src="../assets/gui-obsidian-blood.png" alt="BloodPad Obsidian Dark matte theme with unified titlebar and Blood syntax highlighting" loading="lazy">
+              <figcaption class="stage-caption">
+                <span><strong>Obsidian Dark (Default Matte)</strong> — Unified titlebar, Blood syntax (<code>source.blood</code>), and 0% idle GPU wakeups.</span>
+                <span class="badge-mono">371 FPS · --theme obsidian-dark</span>
+              </figcaption>
+            </figure>
+
+            <figure class="window-frame showcase-panel panel-classic-light" style="margin:0;">
+              <img src="../assets/gui-classic-light-ts.png" alt="BloodPad Classic Light theme with TypeScript syntax highlighting and gutter bookmarks" loading="lazy">
+              <figcaption class="stage-caption">
+                <span><strong>Classic Light (Matte)</strong> — High-contrast daylight palette with multi-line TypeScript syntax (<code>source.ts</code>) and bookmarks.</span>
+                <span class="badge-mono">--theme classic-light</span>
+              </figcaption>
+            </figure>
+
+            <figure class="window-frame showcase-panel panel-boreal" style="margin:0;">
+              <img src="../assets/gui-boreal-aurora.png" alt="BloodPad Boreal Aurora hardware-accelerated flowing Northern Lights GPU theme" loading="lazy">
+              <figcaption class="stage-caption">
+                <span><strong>Boreal Aurora (GPU Animated)</strong> — Flowing glacial Northern Lights over Arctic midnight via Gouraud vertex meshes.</span>
+                <span class="badge-mono badge-blue">158 FPS · --theme boreal-aurora</span>
+              </figcaption>
+            </figure>
+
+            <figure class="window-frame showcase-panel panel-plastic" style="margin:0;">
+              <img src="../assets/gui-plastic-blood.png" alt="BloodPad Plastic Blood glossy sculpted liquid crimson GPU animated theme" loading="lazy">
+              <figcaption class="stage-caption">
+                <span><strong>Plastic Blood (GPU Animated)</strong> — Signature glossy sculpted liquid crimson lacquer at 120 Hz+ frame pacing.</span>
+                <span class="badge-mono badge-crimson">166 FPS · --theme plastic-blood</span>
+              </figcaption>
+            </figure>
+
+            <figure class="window-frame showcase-panel panel-solar-silk" style="margin:0;">
+              <img src="../assets/gui-solar-silk.png" alt="BloodPad Solar Silk sunlit alabaster light GPU animated theme" loading="lazy">
+              <figcaption class="stage-caption">
+                <span><strong>Solar Silk (Light GPU Animated)</strong> — Sunlit alabaster paper with slow-flowing champagne and sky-prism silk.</span>
+                <span class="badge-mono">--theme solar-silk</span>
+              </figcaption>
+            </figure>
+
+            <figure class="window-frame showcase-panel panel-split" style="margin:0;">
+              <img src="../assets/gui-split-view.png" alt="BloodPad side-by-side 2-pane Split View with Multi-Cursor editing and Smart Word Highlighting" loading="lazy">
+              <figcaption class="stage-caption">
+                <span><strong>Side-by-Side Split View &amp; Multi-Cursor</strong> — Clone or move tabs, synchronized V+H scroll, <code>⌘D</code>, <code>⌥+Click</code>, and rectangular column selection.</span>
+                <span class="badge-mono">⌘\ · ⌘D · ⌥+Drag</span>
+              </figcaption>
+            </figure>
+
+            <figure class="window-frame showcase-panel panel-sidebars" style="margin:0;">
+              <img src="../assets/gui-tier3-sidebars.png" alt="BloodPad Folder as Workspace sidebar, Symbol Outline sidebar, Incremental Search bar, and live Lua macro recording" loading="lazy">
+              <figcaption class="stage-caption">
+                <span><strong>Workspace Tree, Symbol Outline &amp; Lua Macros</strong> — Lazy folder tree (<code>⌘B</code>), structural outline (<code>⇧⌘O</code>), incremental search, and live <code>● REC</code> Lua capture.</span>
+                <span class="badge-mono">pkg/lua 5.1 Sandbox</span>
+              </figcaption>
+            </figure>
+
+            <figure class="window-frame showcase-panel panel-large-50mb" style="margin:0;">
+              <img src="../assets/gui-monokai-large-50mb.png" alt="BloodPad Monokai Pro opening a real 50 MiB 406,006-line file in PAGED 64K mode jumped to line 250,000" loading="lazy">
+              <figcaption class="stage-caption">
+                <span><strong>50 MiB File (406,006 lines) in <code>PAGED 64K</code> Mode</strong> — Instant jump to line 250,000 with 248 FPS Retina scroll and bounded 2 MiB LRU page cache.</span>
+                <span class="badge-mono badge-crimson">26.3 MiB RAM · 248 FPS</span>
+              </figcaption>
+            </figure>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Feature Bento Grid -->
+    <section class="section" id="features">
+      <div class="container">
+        <div class="section-header">
+          <div class="eyebrow">Engineered for Speed &amp; Craft</div>
+          <h2>Power-user editing tools, built from scratch on a native GPU engine.</h2>
+          <p class="lead" style="margin-top:12px;">
+            One self-contained Blood executable with zero runtime bloat, formal state-space verification, and deep daily-driver ergonomics.
+          </p>
+        </div>
+
+        <div class="bento-grid">
+          <article class="bento-card span-7">
+            <div class="bento-icon">64K</div>
+            <h3>Piece Table + 64 KiB Paged Large-File Engine</h3>
+            <p>
+              O(1) Piece Table edits coalesce sequential typing at <strong>37 ns/op</strong> with byte-accurate undo/redo.
+              Files above 4 MiB stream lazily via <code>pread</code> through a bounded <strong>32 × 64 KiB (2 MiB) LRU cache</strong>
+              and sparse 512-line checkpoints — holding 100 MiB logs at a flat <strong>27.6 MiB</strong> footprint with streaming atomic saves and linear-time regex search.
+            </p>
+            <div class="bento-meta">
+              <span class="badge-mono badge-crimson">27.6 MiB @ 100 MiB</span>
+              <span class="badge-mono">37 ns/op typing</span>
+              <span class="badge-mono">Atomic Save</span>
+            </div>
+          </article>
+
+          <article class="bento-card span-5">
+            <div class="bento-icon blue">{ }</div>
+            <h3>18 Built-in + 679 Linguist Grammars</h3>
+            <p>
+              Linear-time SIMD/DFA <code>pkg/regex</code> Syntax Highlighter with <strong>0 skipped rules</strong> across 18 built-in languages.
+              Sync and install <strong>679+</strong> community grammars on demand from GitHub Linguist or drop custom grammars into <code>~/.config/bloodpad/grammars/</code>.
+            </p>
+            <div class="bento-meta">
+              <span class="badge-mono badge-blue">315K lines/s</span>
+              <span class="badge-mono">Scope Inspector</span>
+              <span class="badge-mono">CLI + UI Install</span>
+            </div>
+          </article>
+
+          <article class="bento-card span-5">
+            <div class="bento-icon">λ</div>
+            <h3>Sandboxed Lua 5.1 Macros (<code>pkg/lua</code>)</h3>
+            <p>
+              Record editing macros with <kbd>⇧⌘R</kbd> directly into readable, editable Lua 5.1 scripts and replay with single-step undo (<kbd>⇧⌘P</kbd>), N-times, or Until EOF.
+              Runs inside Blood's pure-Blood zero-FFI <code>caps: []</code> sandbox capped at 250k steps and 4 MiB RAM.
+            </p>
+            <div class="bento-meta">
+              <span class="badge-mono badge-crimson">Zero FFI · caps: []</span>
+              <span class="badge-mono">editor.* API</span>
+              <span class="badge-mono">~/.config/bloodpad/macros/</span>
+            </div>
+          </article>
+
+          <article class="bento-card span-7">
+            <div class="bento-icon blue">⌘K</div>
+            <h3>Platform-Native Chrome &amp; Command Palette</h3>
+            <p>
+              <strong>macOS:</strong> native AppKit <code>NSApp.mainMenu</code>, persistent Open Recent, Finder drag-and-drop, and a single-row unified titlebar.
+              <strong>Linux &amp; Windows:</strong> classic in-window menu bar with OS-native <code>Ctrl</code> bindings.
+              Every menu, context menu, and the fuzzy <kbd>⌘K</kbd>/<kbd>Ctrl+K</kbd> Command Palette is strictly context-aware.
+            </p>
+            <div class="bento-meta">
+              <span class="badge-mono">AppKit Native Menu</span>
+              <span class="badge-mono">Fuzzy ⌘K + :line</span>
+              <span class="badge-mono">Tab &amp; Editor Context Menus</span>
+            </div>
+          </article>
+
+          <article class="bento-card span-7">
+            <div class="bento-icon">✦</div>
+            <h3>Power Editing Tools Built In</h3>
+            <p>
+              Brace &amp; indentation <strong>Code Folding</strong> with O(log F) line mapping, side-by-side <strong>2-Pane Split View</strong> with Sync V+H scroll,
+              <strong>Multi-Cursor &amp; Column Selection</strong> (<kbd>⌘D</kbd>, <kbd>⌥+Click</kbd>, <kbd>⌥+Drag</kbd>),
+              <strong>Find in Files</strong> with collapsible drawer, <strong>5-Pen Highlighters</strong> (<kbd>⌘1</kbd>–<kbd>⌘5</kbd>),
+              encodings (UTF-8/16/Win-1252), <strong>Folder as Workspace</strong>, <strong>Symbol Outline</strong>, and <strong>Live Tail (<code>tail -f</code>)</strong>.
+            </p>
+            <div class="bento-meta">
+              <span class="badge-mono">Folding</span>
+              <span class="badge-mono">Split View</span>
+              <span class="badge-mono">Find in Files</span>
+              <span class="badge-mono">5-Pen Markers</span>
+              <span class="badge-mono">Live Tail</span>
+            </div>
+          </article>
+
+          <article class="bento-card span-5">
+            <div class="bento-icon blue">✓</div>
+            <h3>DevTools Side Window &amp; Formal Verification</h3>
+            <p>
+              Pop out a native <strong>Developer Tools</strong> side window (<kbd>⌥⌘I</kbd>) for live FPS sparklines, TTFR, RSS/footprint, and LRU stats with zero overhead when closed.
+              Backed by <code>pkg/verify</code> <strong>780-state</strong> BFS model checking, fold bijection proofs, and headless Retina 2× UI E2E tests.
+            </p>
+            <div class="bento-meta">
+              <span class="badge-mono badge-blue">780-State pkg/verify</span>
+              <span class="badge-mono">0 Lint Findings</span>
+              <span class="badge-mono">37/37 Passing</span>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Benchmarks & Verification -->
+    <section class="section" id="benchmarks">
+      <div class="container">
+        <div class="section-header" style="display:flex;align-items:flex-end;justify-content:space-between;max-width:none;flex-wrap:wrap;gap:16px;">
+          <div style="max-width:680px;">
+            <div class="eyebrow">Repeatable Pure-Blood Telemetry</div>
+            <h2>Measured on real silicon, never guessed.</h2>
+            <p class="lead" style="margin-top:10px;">
+              Captured on Apple M2 Pro (12 cores, 32 GiB RAM, <code>blood 0.0.25</code>) via BloodPad's built-in <code>--perf-report</code> harness with hardware-isolated history.
+            </p>
+          </div>
+          <a class="btn btn-secondary" href="../perf-report.html">Open Full Interactive Report →</a>
+        </div>
+
+        <div class="bench-bars">
+          <div class="bench-bar-card">
+            <div class="bench-bar-head">
+              <span class="bench-bar-title">Large-File Memory Scaling</span>
+              <span class="bench-bar-unit">Physical Footprint</span>
+            </div>
+            <div class="bar-row">
+              <div class="bar-row-label"><span>Idle Startup (Pre-GPU)</span><strong>1.68 MiB</strong></div>
+              <div class="bar-track"><div class="bar-fill green" style="width:6%;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-row-label"><span>10 MiB File (Paged 64K)</span><strong>19.07 MiB</strong></div>
+              <div class="bar-track"><div class="bar-fill blue" style="width:64%;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-row-label"><span>50 MiB File (406K lines)</span><strong>26.28 MiB</strong></div>
+              <div class="bar-track"><div class="bar-fill" style="width:88%;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-row-label"><span>100 MiB File (810K lines)</span><strong>27.56 MiB</strong></div>
+              <div class="bar-track"><div class="bar-fill" style="width:92%;"></div></div>
+            </div>
+          </div>
+
+          <div class="bench-bar-card">
+            <div class="bench-bar-head">
+              <span class="bench-bar-title">Retina 2× Metal GPU Frame Rate</span>
+              <span class="bench-bar-unit">2760×1720 px</span>
+            </div>
+            <div class="bar-row">
+              <div class="bar-row-label"><span>Obsidian Dark (Matte)</span><strong>371 FPS (2.69 ms)</strong></div>
+              <div class="bar-track"><div class="bar-fill green" style="width:100%;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-row-label"><span>50 MiB Paged 60-Frame Scroll</span><strong>248 FPS (4.01 ms)</strong></div>
+              <div class="bar-track"><div class="bar-fill blue" style="width:67%;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-row-label"><span>Plastic Blood (GPU FX)</span><strong>166 FPS (6.00 ms)</strong></div>
+              <div class="bar-track"><div class="bar-fill" style="width:45%;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-row-label"><span>Boreal Aurora (GPU FX)</span><strong>158 FPS (6.31 ms)</strong></div>
+              <div class="bar-track"><div class="bar-fill" style="width:43%;"></div></div>
+            </div>
+          </div>
+
+          <div class="bench-bar-card">
+            <div class="bench-bar-head">
+              <span class="bench-bar-title">Startup &amp; Build Velocity</span>
+              <span class="bench-bar-unit">Blood 0.0.25</span>
+            </div>
+            <div class="bar-row">
+              <div class="bar-row-label"><span>Warm Window → 1st Frame</span><strong>19.92 ms</strong></div>
+              <div class="bar-track"><div class="bar-fill green" style="width:22%;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-row-label"><span>Cold Start → 1st Retina Frame</span><strong>91.39 ms</strong></div>
+              <div class="bar-track"><div class="bar-fill blue" style="width:68%;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-row-label"><span><code>blood check</code> / <code>blood lint</code></span><strong>0.33 s / 0.64 s</strong></div>
+              <div class="bar-track"><div class="bar-fill" style="width:46%;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-row-label"><span><code>blood build --release</code></span><strong>1.37 s · 4.66 MiB</strong></div>
+              <div class="bar-track"><div class="bar-fill" style="width:90%;"></div></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Benchmark / Verification Metric</th>
+                <th>Measured Result</th>
+                <th>Engineering Detail</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Cold Time to First Render (TTFR)</strong></td>
+                <td class="mono-strong">91.39 ms</td>
+                <td>5.92 ms grammars + 10.58 ms Metal init + 5.04 ms CPU + 69.82 ms present (1.32 ms GPU kernel)</td>
+              </tr>
+              <tr>
+                <td><strong>Warm Window → 1st Frame</strong></td>
+                <td class="mono-strong">19.92 ms</td>
+                <td><span class="delta-good">−0.8%</span> vs baseline · 0.85 ms GPU kernel</td>
+              </tr>
+              <tr>
+                <td><strong>100 MiB File Memory Footprint</strong></td>
+                <td class="mono-strong">27.56 MiB</td>
+                <td>810,298 lines · 31.84 MiB RSS · only +1.28 MiB growth from 50 MiB to 100 MiB</td>
+              </tr>
+              <tr>
+                <td><strong>Syntax Highlighter Throughput</strong></td>
+                <td class="mono-strong">315,408 lines/s</td>
+                <td>10.91 MiB/s across Blood, TypeScript &amp; Log grammars (linear-time <code>pkg/regex</code>)</td>
+              </tr>
+              <tr>
+                <td><strong>Piece Table Typing &amp; Undo/Redo</strong></td>
+                <td class="mono-strong">37 ns/op</td>
+                <td>10,000 sequential inserts coalesce into 2 pieces · 2,543 ns/op undo/redo</td>
+              </tr>
+              <tr>
+                <td><strong>Release Binary Size (incl. Lua VM)</strong></td>
+                <td class="mono-strong">4.66 MiB</td>
+                <td>4,891,386 bytes single native binary · zero bundled browser runtime</td>
+              </tr>
+              <tr>
+                <td><strong>Verification Suite</strong></td>
+                <td class="mono-strong">37 / 37 Passed</td>
+                <td>0 lint findings · 780-state <code>pkg/verify</code> BFS model check · fold bijection · 6 headless UI E2E tests</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Quick Start CTA Strip -->
+    <section class="section-tight">
+      <div class="container">
+        <div class="cta-strip">
+          <div class="cta-strip-copy">
+            <h2>Build and launch BloodPad in under two seconds.</h2>
+            <p>
+              Explore the complete CLI reference, keyboard shortcuts, 13 themes, and sandboxed Lua <code>editor.*</code> scripting docs.
+            </p>
+          </div>
+          <div class="btn-row">
+            <a class="btn btn-primary" href="docs.html">Read Documentation</a>
+            <a class="btn btn-secondary" href="brand.html">Explore Brand &amp; Icon Kit</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <a class="brand-link" href="index.html">
+          <img class="only-dark-inline" src="../assets/brand/icon-dark.svg" alt="" width="24" height="24">
+          <img class="only-light-inline" src="../assets/brand/icon-light.svg" alt="" width="24" height="24">
+          <span class="brand-wordmark">Blood<span>Pad</span></span>
+        </a>
+        <p>
+          MIT Licensed · Built with Blood <code>0.0.25</code> (pre-alpha, no backward-compatibility guarantees before 1.0).
+          This website is 100% pure HTML5 &amp; CSS with zero JavaScript.
+        </p>
+      </div>
+
+      <nav class="footer-links" aria-label="Footer">
+        <a href="docs.html">Documentation</a>
+        <a href="brand.html">Brand &amp; Logo Kit</a>
+        <a href="../perf-report.html">Performance Report</a>
+        <a href="../LICENSE">MIT License</a>
+        <a href="https://github.com/niklasfp/bloodpad" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>
