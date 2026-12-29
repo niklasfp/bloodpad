@@ -61,11 +61,20 @@ jobs:
               --github-output "$GITHUB_OUTPUT"
           fi
 
-      - name: Install Clang 19 for Blood C23 compilation
+      - name: Install Clang 19 & Linux desktop dependencies for Blood compilation
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-19
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxcb1-dev \
+            libxcb-randr0-dev \
+            libharfbuzz-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libdbus-1-dev
           echo "BLOOD_CC=clang-19" >> "$GITHUB_ENV"
 
       - name: Install pinned Blood toolchain
@@ -92,11 +101,12 @@ jobs:
           echo "$HOME/.local/blood" >> "$GITHUB_PATH"
           "$HOME/.local/blood/blood" --version
 
-      - name: Run Blood verification gate (check, lint, test)
+      - name: Fetch locked Blood packages & run verification gate (check, lint, test)
         env:
           BLOOD_TOOLCHAIN: ${{ steps.version.outputs.toolchain }}
         run: |
           set -euo pipefail
+          blood pkg fetch
           blood check
           blood lint
           blood test
@@ -273,6 +283,7 @@ jobs:
           BLOOD_TOOLCHAIN: ${{ needs.gate.outputs.toolchain }}
         run: |
           set -euo pipefail
+          blood pkg fetch
           mkdir -p build
           blood build --release -o build/bloodpad
           chmod 0755 build/bloodpad
@@ -302,6 +313,7 @@ jobs:
           BLOOD_TOOLCHAIN: ${{ needs.gate.outputs.toolchain }}
         run: |
           $ErrorActionPreference = "Stop"
+          blood pkg fetch
           New-Item -ItemType Directory -Force -Path build | Out-Null
           blood build --release -o build\bloodpad.exe
           $verLine = (& .\build\bloodpad.exe --version | Select-Object -First 1).Trim()
