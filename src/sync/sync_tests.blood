@@ -207,6 +207,13 @@ test "sync report drift detection and text + markdown rendering" {
         release_message: "blood 0.0.26 is up to date"
         pinned_sig_path: "/home/.blood/toolchains/v0.0.25/share/skill/pkg.sig"
         target_sig_path: "/home/.blood/toolchains/v0.0.26/share/skill/pkg.sig"
+        std_delta: bloodpad.sync.PackageApiDelta {
+            pkg_name: "std"
+            pinned_count: 5769u64
+            target_count: 5862u64
+            added_symbols: ["fn std.Option.cloned", "struct std.NonEmptyVec"]
+            removed_symbols: []
+        }
         ui_kit_dir: "/cache/ui/kit"
         ui_kit_modules: ["button", "switch", "tooltip"]
         ui_kit_used: ["switch"]
@@ -224,7 +231,16 @@ test "sync report drift detection and text + markdown rendering" {
                 pkg_name: "ui.tokens"
                 pinned_count: 107u64
                 target_count: 119u64
-                added_symbols: ["fn ui.tokens.new_thing"]
+                added_symbols: ["fn ui.tokens.PackedColor.ansi"]
+                removed_symbols: []
+            },
+        ]
+        watchlist_deltas: [
+            bloodpad.sync.PackageApiDelta {
+                pkg_name: "image"
+                pinned_count: 355u64
+                target_count: 376u64
+                added_symbols: ["struct image.Image16"]
                 removed_symbols: []
             },
         ]
@@ -232,17 +248,26 @@ test "sync report drift detection and text + markdown rendering" {
         guide_packages_used: ["lua", "regex", "ui"]
         guide_packages_excluded_non_gpu: ["terminal", "tui"]
         guide_packages_available: ["diff", "fuzzy"]
+        guide_packages_new_in_target: ["brotli", "otel.grpc"]
         migration_upgrade_md: "/home/.blood/toolchains/v0.0.26/share/migrations/UPGRADE.md"
         migration_api_diff: "/home/.blood/toolchains/v0.0.26/share/migrations/api-diff.txt"
         migration_rewrite_script: "/home/.blood/toolchains/v0.0.26/share/migrations/to-0.0.26.blood"
+        upgrade_highlights: "`NonEmptyVec`, `Option.cloned`, `Bytes.with_vec`, `--pass drop-batches`."
     }
 
     assert bloodpad.sync.report_has_drift(report)
 
+    let hl = bloodpad.sync.extract_upgrade_highlights("# Blood 0.0.26\n\n## Breaking\nfoo\n\n## Highlights\n\n`NonEmptyVec`, `Option.cloned`.\n\n## Next\nbar\n")
+    assert hl == "`NonEmptyVec`, `Option.cloned`."
+
     let text = bloodpad.sync.format_report_text(report)
     assert text.contains("BloodPad — Blood Toolchain & API Drift Report")
     assert text.contains("DRIFT (upgrade): package.blood pins v0.0.25, target/default toolchain is v0.0.26")
+    assert text.contains("std (std.sig): pinned=5769 syms -> target=5862 syms (+2 / -0)")
     assert text.contains("pkg/ui.tokens: pinned=107 syms -> target=119 syms (+1 / -0)")
+    assert text.contains("pkg/image: 355 -> 376 syms (+1 / -0) [CHANGED]")
+    assert text.contains("NEW in v0.0.26     : brotli, otel.grpc")
+    assert text.contains("Highlights        : `NonEmptyVec`")
     assert text.contains("Excluded (TUI/TTY): terminal, tui")
     assert text.contains("blood rewrite --to 0.0.26 --from 0.0.25")
     assert text.contains("chore/sync-blood-v0.0.26")
@@ -262,7 +287,10 @@ test "sync report drift detection and text + markdown rendering" {
     let md = bloodpad.sync.format_report_markdown(report, .Some(verify))
     assert md.contains("## Summary")
     assert md.contains("`v0.0.25` -> `v0.0.26`")
+    assert md.contains("| `std` | 5769 | 5862 | +2 | -0 |")
     assert md.contains("| `pkg/ui.tokens` | 107 | 119 | +1 | -0 |")
+    assert md.contains("## Adoption & Upgrade Opportunities")
+    assert md.contains("Watchlist `pkg/image` changed (+1 / -0)")
     assert md.contains("- [x] `blood check`")
     assert md.contains("1 PNGs attached as \"Visual Review\" PR artifact")
 }

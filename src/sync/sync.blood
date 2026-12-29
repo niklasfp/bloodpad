@@ -104,6 +104,7 @@ pub struct SyncReport {
     pub release_message: str
     pub pinned_sig_path: str
     pub target_sig_path: str
+    pub std_delta: PackageApiDelta
     pub ui_kit_dir: str
     pub ui_kit_modules: Vec<str>
     pub ui_kit_used: Vec<str>
@@ -111,13 +112,16 @@ pub struct SyncReport {
     pub ui_style_unused: Vec<str>
     pub enum_surfaces: Vec<EnumSurface>
     pub api_deltas: Vec<PackageApiDelta>
+    pub watchlist_deltas: Vec<PackageApiDelta>
     pub guide_packages_total: u64
     pub guide_packages_used: Vec<str>
     pub guide_packages_excluded_non_gpu: Vec<str>
     pub guide_packages_available: Vec<str>
+    pub guide_packages_new_in_target: Vec<str>
     pub migration_upgrade_md: str
     pub migration_api_diff: str
     pub migration_rewrite_script: str
+    pub upgrade_highlights: str
 }
 
 /// Captured subprocess result (never panics on non-zero exit).
@@ -710,6 +714,27 @@ pub fn source_uses_kit_module(corpus: str, mod_name: str) -> bool {
     corpus.contains("ui.kit.${mod_name}") || corpus.contains("ui.kit.${pascal}")
 }
 
+/// Extracts the `## Highlights` section text from a Blood toolchain's `UPGRADE.md`.
+pub fn extract_upgrade_highlights(upgrade_md: str) -> str {
+    let lines = upgrade_md.lines()
+    let in_hl = false
+    let parts: Vec<str> = []
+    for i in 0u64..lines.len() {
+        let t = lines[i].trim()
+        if t.starts_with("## ") {
+            if in_hl { break }
+            if t == "## Highlights" {
+                in_hl = true
+            }
+            continue
+        }
+        if in_hl && !t.is_empty() {
+            parts.push(move t)
+        }
+    }
+    std.text.join(parts, " ")
+}
+
 /// Checks whether a package belongs to the terminal/TUI family excluded by BloodPad's
 /// Desktop-GPU-only policy (`AGENTS.md`).
 pub fn is_non_gpu_excluded_pkg(pkg_name: str) -> bool {
@@ -920,19 +945,19 @@ priv fn list_installed_toolchains() -> Vec<str> needs { std.sys.Env, std.sys.Fs 
     out
 }
 
-priv fn find_pkg_sig_for_version(ver: str) -> str needs { std.sys.Env, std.sys.Fs } {
+priv fn find_skill_sig_for_version(ver: str, file_name: str) -> str needs { std.sys.Env, std.sys.Fs } {
     let bh = blood_home_dir()
     if bh.is_empty() { return "" }
     if !ver.is_empty() {
         let p = std.path.join(
             std.path.join(std.path.join(std.path.join(bh, "toolchains"), "v${ver}"), "share"),
-            std.path.join("skill", "pkg.sig"),
+            std.path.join("skill", file_name),
         )
         if file_exists(p) { return p }
     }
     let def_p = std.path.join(
         std.path.join(std.path.join(bh, "default"), "share"),
-        std.path.join("skill", "pkg.sig"),
+        std.path.join("skill", file_name),
     )
     if file_exists(def_p) { return def_p }
     ""
@@ -1140,9 +1165,9 @@ pub fn collect_sync_report(opts: SyncOptions) -> SyncReport needs { std.sys.Fs, 
         pinned_tc.clone()
     }
 
-    // Locate pkg.sig files (pinned vs target) and analyze API surface.
-    let pinned_sig_path = find_pkg_sig_for_version(pinned_tc)
-    let target_sig_path = find_pkg_sig_for_version(target_ver)
+    // Locate pkg.sig & std.sig files (pinned vs target) and analyze API surface.
+    let pinned_sig_path = find_skill_sig_for_version(pinned_tc, "pkg.sig")
+    let target_sig_path = find_skill_sig_for_version(target_ver, "pkg.sig")
     let pinned_sig_txt = if !pinned_sig_path.is_empty() { read_file_or_empty(pinned_sig_path) } else { "" }
     let target_sig_txt = if target_sig_path == pinned_sig_path {
         pinned_sig_txt.clone()
@@ -1152,6 +1177,24 @@ pub fn collect_sync_report(opts: SyncOptions) -> SyncReport needs { std.sys.Fs, 
         ""
     }
     let inspect_sig_txt = if !target_sig_txt.is_empty() { target_sig_txt } else { pinned_sig_txt }
+
+    let pinned_std_path = find_skill_sig_for_version(pinned_tc, "std.sig")
+    let target_std_path = find_skill_sig_for_version(target_ver, "std.sig")
+    let pinned_std_txt = if !pinned_std_path.is_empty() { read_file_or_empty(pinned_std_path) } else { "" }
+    let target_std_txt = if target_std_path == pinned_std_path {
+        pinned_std_txt.clone()
+    } else if !target_std_path.is_empty() {
+        read_file_or_empty(target_std_path)
+    } else {
+        ""
+    }
+    let p_std_syms = extract_sig_symbols_for_pkg(pinned_std_txt, "std")
+    let t_std_syms = if !target_std_txt.is_empty() {
+        extract_sig_symbols_for_pkg(target_std_txt, "std")
+    } else {
+        p_std_syms.clone()
+    }
+    let std_delta = diff_pkg_symbols("std", p_std_syms.view_of(), t_std_syms.view_of())
 
     // Inspect BloodPad's UI source corpus for desktop GPU API surface usage.
     let ui_corpus = load_ui_sources_corpus(repo_dir)
@@ -1209,7 +1252,21 @@ pub fn collect_sync_report(opts: SyncOptions) -> SyncReport needs { std.sys.Fs, 
         api_deltas.push(diff_pkg_symbols(pname, p_syms.view_of(), t_syms.view_of()))
     }
 
-    // Query `blood guide packages` using target toolchain if available (falling back to pinned/default).
+    // Compute pkg.sig symbol deltas for BloodPad's editor-relevant candidate watchlist packages.
+    let watchlist_pkgs = ["tree_sitter", "diff", "fuzzy", "watch", "walk", "syntax", "md", "svg", "image"]
+    let watchlist_deltas: Vec<PackageApiDelta> = []
+    for wi in 0u64..watchlist_pkgs.len() {
+        let wname = watchlist_pkgs[wi]
+        let p_syms = extract_sig_symbols_for_pkg(pinned_sig_txt, wname)
+        let t_syms = if !target_sig_txt.is_empty() {
+            extract_sig_symbols_for_pkg(target_sig_txt, wname)
+        } else {
+            p_syms.clone()
+        }
+        watchlist_deltas.push(diff_pkg_symbols(wname, p_syms.view_of(), t_syms.view_of()))
+    }
+
+    // Query `blood guide packages` using target toolchain (and pinned toolchain to detect brand-new packages).
     let guide_env = if !target_ver.is_empty() {
         build_env_override("", "BLOOD_TOOLCHAIN", target_ver)
     } else {
@@ -1223,6 +1280,25 @@ pub fn collect_sync_report(opts: SyncOptions) -> SyncReport needs { std.sys.Fs, 
         fb.stdout
     }
     let all_guide_pkgs = extract_guide_packages(guide_text)
+
+    let guide_new_in_target: Vec<str> = []
+    if !pinned_tc.is_empty() && !target_ver.is_empty() && pinned_tc != target_ver {
+        let pinned_guide_env = build_env_override("", "BLOOD_TOOLCHAIN", pinned_tc)
+        let pg_res = run_cmd(bprog, ["guide", "packages"], repo_dir, .Some(move pinned_guide_env), 6_000_000_000u64)
+        if pg_res.ok {
+            let pinned_pkgs = extract_guide_packages(pg_res.stdout)
+            let pinned_set = Set.new<str>()
+            for i in 0u64..pinned_pkgs.len() {
+                pinned_set.insert(pinned_pkgs[i].clone())
+            }
+            for i in 0u64..all_guide_pkgs.len() {
+                let p = all_guide_pkgs[i]
+                if !pinned_set.contains(p) && !is_non_gpu_excluded_pkg(p) {
+                    guide_new_in_target.push(p.clone())
+                }
+            }
+        }
+    }
 
     // Partition catalog into Used / Excluded (non-GPU TUI/terminal) / Available.
     let used_set = Set.new<str>()
@@ -1246,10 +1322,15 @@ pub fn collect_sync_report(opts: SyncOptions) -> SyncReport needs { std.sys.Fs, 
         }
     }
 
-    // Check migration documentation for the target version.
+    // Check migration documentation and release highlights for the target version.
     let mig_upgrade = find_migration_file(target_ver, "UPGRADE.md")
     let mig_diff = find_migration_file(target_ver, "api-diff.txt")
     let mig_rewrite = find_migration_file(target_ver, "to-${target_ver}.blood")
+    let upgrade_highlights = if !mig_upgrade.is_empty() {
+        extract_upgrade_highlights(read_file_or_empty(mig_upgrade))
+    } else {
+        ""
+    }
 
     SyncReport {
         repo_dir: move repo_dir
@@ -1270,6 +1351,7 @@ pub fn collect_sync_report(opts: SyncOptions) -> SyncReport needs { std.sys.Fs, 
         release_message: move release_msg
         pinned_sig_path: move pinned_sig_path
         target_sig_path: move target_sig_path
+        std_delta: move std_delta
         ui_kit_dir: move ui_kit_dir
         ui_kit_modules: move ui_kit_modules
         ui_kit_used: move ui_kit_used
@@ -1277,13 +1359,16 @@ pub fn collect_sync_report(opts: SyncOptions) -> SyncReport needs { std.sys.Fs, 
         ui_style_unused: move ui_style_unused
         enum_surfaces: move enum_surfaces
         api_deltas: move api_deltas
+        watchlist_deltas: move watchlist_deltas
         guide_packages_total: all_guide_pkgs.len()
         guide_packages_used: move guide_used
         guide_packages_excluded_non_gpu: move guide_excluded
         guide_packages_available: move guide_avail
+        guide_packages_new_in_target: move guide_new_in_target
         migration_upgrade_md: move mig_upgrade
         migration_api_diff: move mig_diff
         migration_rewrite_script: move mig_rewrite
+        upgrade_highlights: move upgrade_highlights
     }
 }
 
@@ -1359,11 +1444,20 @@ pub fn format_report_text(r: SyncReport) -> str {
         .OfflineOrSkipped => out.push_str("  Release check     : skipped/offline (${r.release_message})\n")
     }
 
-    // 2. BloodPad Dependency API Drift (pkg.sig + ui.kit)
-    out.push_str("\n== 2. BloodPad Dependencies & pkg.sig API Surface ==\n")
+    // 2. BloodPad Dependency & std.sig API Drift (pkg.sig + std.sig + ui.kit)
+    out.push_str("\n== 2. BloodPad Dependencies, std.sig & pkg.sig API Surface ==\n")
     out.push_str("  Direct deps       : ${join_or_none(r.direct_deps.view_of())}\n")
     out.push_str("  Pinned pkg.sig    : ${if r.pinned_sig_path.is_empty() { "<not found>" } else { r.pinned_sig_path }}\n")
     out.push_str("  Target pkg.sig    : ${if r.target_sig_path.is_empty() { "<not found>" } else { r.target_sig_path }}\n")
+    if r.std_delta.pinned_count > 0u64 || r.std_delta.target_count > 0u64 {
+        out.push_str("  std (std.sig): pinned=${r.std_delta.pinned_count} syms -> target=${r.std_delta.target_count} syms (+${r.std_delta.added_symbols.len()} / -${r.std_delta.removed_symbols.len()})\n")
+        if !r.std_delta.added_symbols.is_empty() {
+            out.push_str("    + added  : ${join_capped(r.std_delta.added_symbols.view_of(), 8u64)}\n")
+        }
+        if !r.std_delta.removed_symbols.is_empty() {
+            out.push_str("    - removed: ${join_capped(r.std_delta.removed_symbols.view_of(), 8u64)}\n")
+        }
+    }
     for i in 0u64..r.api_deltas.len() {
         let d = r.api_deltas[i]
         out.push_str("  pkg/${d.pkg_name}: pinned=${d.pinned_count} syms -> target=${d.target_count} syms (+${d.added_symbols.len()} / -${d.removed_symbols.len()})\n")
@@ -1404,15 +1498,35 @@ pub fn format_report_text(r: SyncReport) -> str {
         }
     }
 
-    // 4. First-Party Packages (`blood guide packages`)
-    out.push_str("\n== 4. Blood First-Party Packages (`blood guide packages`) ==\n")
+    // 4. First-Party Packages (`blood guide packages`) & Editor Watchlist
+    out.push_str("\n== 4. Blood First-Party Packages & Editor Watchlist ==\n")
     out.push_str("  Catalog total     : ${r.guide_packages_total} | Used: ${r.guide_packages_used.len()} | Excluded (non-GPU): ${r.guide_packages_excluded_non_gpu.len()} | Available: ${r.guide_packages_available.len()}\n")
+    if !r.guide_packages_new_in_target.is_empty() {
+        out.push_str("  NEW in v${r.target_version}     : ${join_or_none(r.guide_packages_new_in_target.view_of())}\n")
+    }
     out.push_str("  Used by BloodPad  : ${join_or_none(r.guide_packages_used.view_of())}\n")
     out.push_str("  Excluded (TUI/TTY): ${join_or_none(r.guide_packages_excluded_non_gpu.view_of())}\n")
+    if !r.watchlist_deltas.is_empty() {
+        out.push_str("  Editor watchlist  :\n")
+        for i in 0u64..r.watchlist_deltas.len() {
+            let w = r.watchlist_deltas[i]
+            let marker = if !w.added_symbols.is_empty() || !w.removed_symbols.is_empty() { " [CHANGED]" } else { "" }
+            out.push_str("    pkg/${w.pkg_name}: ${w.pinned_count} -> ${w.target_count} syms (+${w.added_symbols.len()} / -${w.removed_symbols.len()})${marker}\n")
+            if !w.added_symbols.is_empty() {
+                out.push_str("      + added  : ${join_capped(w.added_symbols.view_of(), 6u64)}\n")
+            }
+            if !w.removed_symbols.is_empty() {
+                out.push_str("      - removed: ${join_capped(w.removed_symbols.view_of(), 6u64)}\n")
+            }
+        }
+    }
     out.push_str("  Available         : ${join_or_none(r.guide_packages_available.view_of())}\n")
 
-    // 5. Migration Notes & PR Next Steps
-    out.push_str("\n== 5. Migration Notes & PR Workflow ==\n")
+    // 5. Release Highlights, Migration Notes & PR Next Steps
+    out.push_str("\n== 5. Release Highlights, Migration Notes & PR Workflow ==\n")
+    if !r.upgrade_highlights.is_empty() {
+        out.push_str("  Highlights        : ${r.upgrade_highlights}\n")
+    }
     if !r.migration_upgrade_md.is_empty() {
         out.push_str("  UPGRADE.md        : ${r.migration_upgrade_md}\n")
     }
@@ -1451,14 +1565,28 @@ pub fn format_report_markdown(r: SyncReport, verify_opt: Option<VerifySummary>) 
     out.push_str("| Release status (`blood update --check`) | ${r.release_message} |\n")
     out.push_str("| Upgrade branch | `${branch_name_for_version(to_v)}` |\n\n")
 
-    out.push_str("## BloodPad Dependency API Drift (`pkg.sig`)\n\n")
+    out.push_str("## BloodPad Dependency & `std` API Drift (`pkg.sig` / `std.sig`)\n\n")
     out.push_str("| Package | Pinned Symbols | Target Symbols | Added | Removed |\n")
     out.push_str("|---|---:|---:|---:|---:|\n")
+    if r.std_delta.pinned_count > 0u64 || r.std_delta.target_count > 0u64 {
+        out.push_str("| `std` | ${r.std_delta.pinned_count} | ${r.std_delta.target_count} | +${r.std_delta.added_symbols.len()} | -${r.std_delta.removed_symbols.len()} |\n")
+    }
     for i in 0u64..r.api_deltas.len() {
         let d = r.api_deltas[i]
         out.push_str("| `pkg/${d.pkg_name}` | ${d.pinned_count} | ${d.target_count} | +${d.added_symbols.len()} | -${d.removed_symbols.len()} |\n")
     }
     out.push_str("\n")
+
+    if !r.std_delta.added_symbols.is_empty() || !r.std_delta.removed_symbols.is_empty() {
+        out.push_str("### `std` Changes\n\n")
+        if !r.std_delta.added_symbols.is_empty() {
+            out.push_str("- **Added (${r.std_delta.added_symbols.len()}):** `${join_capped(r.std_delta.added_symbols.view_of(), 12u64)}`\n")
+        }
+        if !r.std_delta.removed_symbols.is_empty() {
+            out.push_str("- **Removed (${r.std_delta.removed_symbols.len()}):** `${join_capped(r.std_delta.removed_symbols.view_of(), 12u64)}`\n")
+        }
+        out.push_str("\n")
+    }
 
     for i in 0u64..r.api_deltas.len() {
         let d = r.api_deltas[i]
@@ -1486,6 +1614,29 @@ pub fn format_report_markdown(r: SyncReport, verify_opt: Option<VerifySummary>) 
         out.push_str("\n")
     }
     out.push_str("- **Non-GPU packages excluded (`AGENTS.md`):** `${join_or_none(r.guide_packages_excluded_non_gpu.view_of())}`\n\n")
+
+    if !r.upgrade_highlights.is_empty() || !r.guide_packages_new_in_target.is_empty() || !r.watchlist_deltas.is_empty() {
+        out.push_str("## Adoption & Upgrade Opportunities\n\n")
+        if !r.upgrade_highlights.is_empty() {
+            out.push_str("- **Blood `v${to_v}` highlights:** ${r.upgrade_highlights}\n")
+        }
+        if !r.guide_packages_new_in_target.is_empty() {
+            out.push_str("- **New first-party packages in `v${to_v}` (desktop-eligible):** `${join_or_none(r.guide_packages_new_in_target.view_of())}`\n")
+        }
+        for i in 0u64..r.watchlist_deltas.len() {
+            let w = r.watchlist_deltas[i]
+            if !w.added_symbols.is_empty() || !w.removed_symbols.is_empty() {
+                out.push_str("- **Watchlist `pkg/${w.pkg_name}` changed (+${w.added_symbols.len()} / -${w.removed_symbols.len()}):**")
+                if !w.added_symbols.is_empty() {
+                    out.push_str(" added `${join_capped(w.added_symbols.view_of(), 8u64)}`")
+                }
+                out.push_str("\n")
+            }
+        }
+        out.push_str("\n- [ ] Reviewed `UPGRADE.md` & `api-diff.txt` for new `std` / `pkg/ui` / `pkg/regex` / `pkg/lua` capabilities worth adopting\n")
+        out.push_str("- [ ] Checked whether new `pkg/ui.desktop` APIs can simplify `src/native/macos_menu.c`\n")
+        out.push_str("- [ ] Checked BloodPad editor watchlist (`tree_sitter`, `diff`, `fuzzy`, `watch`, `walk`, `syntax`, `md`, `svg`, `image`)\n\n")
+    }
 
     if !r.migration_upgrade_md.is_empty() || !r.migration_rewrite_script.is_empty() {
         out.push_str("## Migration References\n\n")
