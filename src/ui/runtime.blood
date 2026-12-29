@@ -800,6 +800,51 @@ pub fn resolve_editor_cursor(
     }
 }
 
+priv fn rect_contains_pt(r: ui.Rect, x: f32, y: f32) -> bool {
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+/// Resolves the live OS pointer cursor across splitters (`.ResizeNS` / `.ResizeEW`) and editable code (`.Text`).
+priv fn resolve_window_cursor(
+    state: bloodpad.model.EditorState,
+    scene: ui.Scene<bloodpad.model.Msg>,
+    code_id: ui.Id,
+    ptr_x: f32,
+    ptr_y: f32,
+) -> ui.PointerCursor {
+    if state.drag_splitter == 1u8 { return .ResizeNS }
+    if state.drag_splitter >= 2u8 { return .ResizeEW }
+    if !(state.modal is .None) || !(state.open_menu is .None) || !(state.ctx_menu is .None) {
+        return .Default
+    }
+    let shell_id = ui.key("root").child("shell")
+    if state.search_drawer_open {
+        if scene.rect_of(shell_id.child("sr_splitter")) is .Some(r) {
+            if rect_contains_pt(r, ptr_x, ptr_y) { return .ResizeNS }
+        }
+    }
+    let body_id = shell_id.child("editor_body")
+    if state.workspace.open && !state.workspace.root_path.is_empty() {
+        if scene.rect_of(body_id.child("ws_splitter")) is .Some(r) {
+            if rect_contains_pt(r, ptr_x, ptr_y) { return .ResizeEW }
+        }
+    }
+    if state.outline_open {
+        if scene.rect_of(body_id.child("out_splitter")) is .Some(r) {
+            if rect_contains_pt(r, ptr_x, ptr_y) { return .ResizeEW }
+        }
+    }
+    if state.split_open {
+        if scene.rect_of(body_id.child("split_splitter")) is .Some(r) {
+            if rect_contains_pt(r, ptr_x, ptr_y) { return .ResizeEW }
+        }
+    }
+    match scene.rect_of(code_id) {
+        .Some(cr) => resolve_editor_cursor(state, cr, ptr_x, ptr_y)
+        .None => .Default
+    }
+}
+
 /// Runs the native interactive desktop GPU application.
 pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, ui.desktop.Host, MacMenuSys, bloodpad.perf_report.SysTelemetry }
@@ -893,6 +938,8 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
     let dev_win: Option<ui.Window> = .None
     let dev_scene = ui.Scene.new<bloodpad.model.Msg>(376.0, 680.0)
     let dev_ev_buf = Vec.filled<ui.engine.HostEvent>(16u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
+    let live_pool = ui.LiveRelayoutPool.empty()
+    defer live_pool.close()
     defer {
         let closing_dw = std.mem.replace(mut dev_win, .None)
         if move closing_dw is .Some(dw) {
@@ -970,14 +1017,16 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
         } else {
             0.0
         }
-        let drawer_h: f32 = if state.search_drawer_open { state.search_drawer_h + 1.0 } else { 0.0 }
+        let drawer_h: f32 = if state.search_drawer_open { state.search_drawer_h + 5.0 } else { 0.0 }
         let chrome_h: f32 = top_bar_h + find_h + drawer_h + (if show_in_window_menu(state) { 78.0 } else { 52.0 })
         let usable_h = if vh > chrome_h { vh - chrome_h } else { 200.0 }
         let rows = (usable_h / line_height_pt(state.font_pt, state.settings.line_height_pct)).to_u64()
         let active_total_lines = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].buf.total_lines } else { 1u64 }
         let gut_w: f32 = if state.settings.show_line_numbers { gutter_width_pt(active_total_lines, state.font_pt) + 1.0 } else { 0.0 }
         let right_rail: f32 = (if state.show_minimap { 65.0 } else { 0.0 }) + (if std.os.macos() { 10.0 } else { 12.0 })
-        let side_w: f32 = gut_w + right_rail + 18.0
+        let ws_w: f32 = if state.workspace.open && !state.workspace.root_path.is_empty() { state.workspace_w + 5.0 } else { 0.0 }
+        let out_w: f32 = if state.outline_open { state.outline_w + 5.0 } else { 0.0 }
+        let side_w: f32 = gut_w + right_rail + ws_w + out_w + 18.0
         let usable_w = if vw > side_w + 120.0 { vw - side_w } else { 120.0 }
         let cols = (usable_w / code_char_w(state)).to_u64()
         if rows != state.viewport_rows {
@@ -1046,9 +1095,106 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
 
         if scene.quit { break }
 
+        // Dedicated Developer Tools side window lifecycle & step BEFORE polling so BOTH windows
+        // can be parked in `live_pool` for synchronous 120Hz live resize while dragging either window.
+        if state.devtools_open && (dev_win is .None) {
+            let dt_light = bloodpad.theme.resolve_palette(state.theme).is_light
+            let dt_theme: ui.tokens.Theme = if dt_light { .Light } else { .Dark }
+            let dt_mode = ui.SurfaceMode.Standard {
+                unified_toolbar: std.os.macos()
+                tabbed: false
+                min_w_pt: 330.0
+                min_h_pt: 420.0
+            }
+            let nw = ui.Window.open(376.0, 680.0, "BloodPad DevTools", dt_theme, dt_mode)
+            if nw.is_open() {
+                if sh.panel_origin() is .Some((mx, my)) {
+                    let try_right = nw.set_panel_origin(mx + state.viewport_w + 14.0, my)
+                    if !try_right {
+                        let try_left = nw.set_panel_origin(mx - 390.0, my)
+                        if !try_left {
+                            let _ = nw.set_panel_origin(mx + state.viewport_w - 392.0, my + 48.0)
+                        }
+                    }
+                }
+                dev_theme_light = dt_light
+                dev_scene = ui.Scene.new<bloodpad.model.Msg>(376.0, 680.0)
+                state.dev_viewport_w = 376.0
+                let now_dt = std.perf.now_ns()
+                let (pw, pc) = bloodpad.devtools.sample_os_telemetry(mut state.dev, now_dt, prev_os_wall_ns, prev_os_cpu_us)
+                prev_os_wall_ns = pw
+                prev_os_cpu_us = pc
+                last_os_sample_ns = now_dt
+                last_dev_draw_ns = 0u64
+                dev_win = .Some(move nw)
+            } else {
+                state.devtools_open = false
+            }
+        } else if !state.devtools_open && !(dev_win is .None) {
+            let old_w = std.mem.replace(mut dev_win, .None)
+            if move old_w is .Some(dw) {
+                dw.close()
+            }
+            sync_macos_menu_checks(state)
+        }
+
+        let step_dw = std.mem.replace(mut dev_win, .None)
+        if move step_dw is .Some(dw) {
+            let now_dt = std.perf.now_ns()
+            let cur_light = bloodpad.theme.resolve_palette(state.theme).is_light
+            if cur_light != dev_theme_light {
+                dev_theme_light = cur_light
+                let _ = dw.set_theme(if cur_light { .Light } else { .Dark })
+                dev_scene.invalidate()
+            }
+            let dvp = dev_scene.vp()
+            if dvp.w > 100.0 && dvp.w != state.dev_viewport_w {
+                state.dev_viewport_w = dvp.w
+                dev_scene.invalidate()
+            }
+            if last_os_sample_ns == 0u64 || (now_dt > last_os_sample_ns && now_dt - last_os_sample_ns >= 400_000_000u64) {
+                let (pw, pc) = bloodpad.devtools.sample_os_telemetry(mut state.dev, now_dt, prev_os_wall_ns, prev_os_cpu_us)
+                prev_os_wall_ns = pw
+                prev_os_cpu_us = pc
+                last_os_sample_ns = now_dt
+                dev_scene.invalidate()
+            }
+            let dev_cadence_ns: u64 = if is_gpu_anim { 66_000_000u64 } else { 200_000_000u64 }
+            if last_dev_draw_ns == 0u64 || (now_dt > last_dev_draw_ns && now_dt - last_dev_draw_ns >= dev_cadence_ns) {
+                last_dev_draw_ns = now_dt
+                dev_scene.invalidate()
+            }
+
+            let dfk = dev_scene.step_host_with(state, mut dw) { st, mut v => bloodpad.devtools.draw_devtools_window(st, mut v) }
+            let _ = dw.present(mut dev_scene, dfk, !(dfk is .Idle))
+            dev_win = .Some(move dw)
+        }
+
         let ev_slice = ev_buf.items.slice_mut(0u64, 32u64)
         let poll_wait_ms: u64 = if is_gpu_anim { 16u64 } else { 40u64 }
-        let n = sh.poll_window(poll_wait_ms, mut ev_slice, mut scene, outline_text)
+        let poll_dw = std.mem.replace(mut dev_win, .None)
+        let n: u64 = if move poll_dw is .Some(dw) {
+            let main_handle = sh.host_handle()
+            let parked_sh = live_pool.park(mut sh, mut scene, true, 2u64)
+            let parked_dw = live_pool.park(mut dw, mut dev_scene, false, 2u64)
+            let polled: u64 = if parked_sh || parked_dw {
+                ui.WindowHost.poll_live(
+                    main_handle,
+                    poll_wait_ms,
+                    mut ev_slice,
+                    .Some(ui.WindowHost.live_relayout_sym()),
+                    live_pool.box_id(),
+                )
+            } else {
+                ui.WindowHost.poll(main_handle, poll_wait_ms, mut ev_slice)
+            }
+            if parked_dw { live_pool.unpark_last(mut dw, mut dev_scene) }
+            if parked_sh { live_pool.unpark_last(mut sh, mut scene) }
+            dev_win = .Some(move dw)
+            polled
+        } else {
+            sh.poll_window(poll_wait_ms, mut ev_slice, mut scene, outline_text)
+        }
         let keep_alive = true
         for i in 0u64..n {
             let ev = ev_buf[i]
@@ -1099,11 +1245,8 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
         }
         if !keep_alive || scene.quit { break }
 
-        // Keep OS pointer cursor in sync: I-beam over editable code, default arrow over gutter/chrome/modals.
-        let want_cursor: ui.PointerCursor = match scene.rect_of(code_id) {
-            .Some(cr) => resolve_editor_cursor(state, cr, ptr_x, ptr_y)
-            .None => .Default
-        }
+        // Keep OS pointer cursor in sync: ResizeNS/ResizeEW on splitters, I-beam over editable code, default elsewhere.
+        let want_cursor: ui.PointerCursor = resolve_window_cursor(state, scene, code_id, ptr_x, ptr_y)
         if !(want_cursor == last_cursor) {
             let _ = sh.set_cursor(want_cursor)
             last_cursor = want_cursor
@@ -1190,74 +1333,11 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
             }
         }
 
-        // Dedicated Developer Tools side window lifecycle (zero overhead while closed!)
-        if state.devtools_open && (dev_win is .None) {
-            let dt_light = bloodpad.theme.resolve_palette(state.theme).is_light
-            let dt_theme: ui.tokens.Theme = if dt_light { .Light } else { .Dark }
-            let dt_mode = ui.SurfaceMode.Standard {
-                unified_toolbar: std.os.macos()
-                tabbed: false
-                min_w_pt: 330.0
-                min_h_pt: 420.0
-            }
-            let nw = ui.Window.open(376.0, 680.0, "BloodPad DevTools", dt_theme, dt_mode)
-            if nw.is_open() {
-                if sh.panel_origin() is .Some((mx, my)) {
-                    let try_right = nw.set_panel_origin(mx + state.viewport_w + 14.0, my)
-                    if !try_right {
-                        let try_left = nw.set_panel_origin(mx - 390.0, my)
-                        if !try_left {
-                            let _ = nw.set_panel_origin(mx + state.viewport_w - 392.0, my + 48.0)
-                        }
-                    }
-                }
-                dev_theme_light = dt_light
-                dev_scene = ui.Scene.new<bloodpad.model.Msg>(376.0, 680.0)
-                let now_dt = std.perf.now_ns()
-                let (pw, pc) = bloodpad.devtools.sample_os_telemetry(mut state.dev, now_dt, prev_os_wall_ns, prev_os_cpu_us)
-                prev_os_wall_ns = pw
-                prev_os_cpu_us = pc
-                last_os_sample_ns = now_dt
-                last_dev_draw_ns = 0u64
-                dev_win = .Some(move nw)
-            } else {
-                state.devtools_open = false
-            }
-        } else if !state.devtools_open && !(dev_win is .None) {
-            let old_w = std.mem.replace(mut dev_win, .None)
-            if move old_w is .Some(dw) {
-                dw.close()
-            }
-            sync_macos_menu_checks(state)
-        }
-
+        // Drain non-blocking events for the Developer Tools side window (live resize already ran via `live_pool`).
         let cur_dw = std.mem.replace(mut dev_win, .None)
         if move cur_dw is .Some(dw) {
-            let now_dt = std.perf.now_ns()
-            let cur_light = bloodpad.theme.resolve_palette(state.theme).is_light
-            if cur_light != dev_theme_light {
-                dev_theme_light = cur_light
-                let _ = dw.set_theme(if cur_light { .Light } else { .Dark })
-                dev_scene.invalidate()
-            }
-            if last_os_sample_ns == 0u64 || (now_dt > last_os_sample_ns && now_dt - last_os_sample_ns >= 400_000_000u64) {
-                let (pw, pc) = bloodpad.devtools.sample_os_telemetry(mut state.dev, now_dt, prev_os_wall_ns, prev_os_cpu_us)
-                prev_os_wall_ns = pw
-                prev_os_cpu_us = pc
-                last_os_sample_ns = now_dt
-                dev_scene.invalidate()
-            }
-            let dev_cadence_ns: u64 = if is_gpu_anim { 66_000_000u64 } else { 200_000_000u64 }
-            if last_dev_draw_ns == 0u64 || (now_dt > last_dev_draw_ns && now_dt - last_dev_draw_ns >= dev_cadence_ns) {
-                last_dev_draw_ns = now_dt
-                dev_scene.invalidate()
-            }
-
-            let dfk = dev_scene.step_host_with(state, mut dw) { st, mut v => bloodpad.devtools.draw_devtools_window(st, mut v) }
-            let _ = dw.present(mut dev_scene, dfk, !(dfk is .Idle))
-
             let dev_slice = dev_ev_buf.items.slice_mut(0u64, 16u64)
-            let dn = dw.poll_window(0u64, mut dev_slice, mut dev_scene, outline_text)
+            let dn = dw.poll(0u64, mut dev_slice)
             let dev_alive = !dev_scene.quit
             for di in 0u64..dn {
                 let dev_ev = dev_ev_buf[di]

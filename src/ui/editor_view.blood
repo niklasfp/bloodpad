@@ -469,7 +469,7 @@ priv fn draw_minimap_and_scrollbar(
         + (if show_in_window_menu(s) { 27.0 } else { 0.0 })
         + (if s.settings.show_status_bar { 25.0 } else { 0.0 })
         + (if s.find_open { if s.replace_open || (s.find_scope is .InFiles) { 86.0 } else { 52.0 } } else { 0.0 })
-        + (if s.search_drawer_open { s.search_drawer_h + 1.0 } else { 0.0 })
+        + (if s.search_drawer_open { s.search_drawer_h + 5.0 } else { 0.0 })
     let track_h: f32 = if s.viewport_h > chrome_h + 80.0 { s.viewport_h - chrome_h } else { 240.0 }
 
     let pos_frac: f32 = if max_off == 0u64 { 0.0 } else {
@@ -811,12 +811,24 @@ priv fn draw_editor_pane(
         }
     }
 
+    let has_split = s.split_open && s.split_tab < s.tabs.len()
+    let code_col_fixed: f32 = if has_split {
+        let ws_w: f32 = if s.workspace.open && !s.workspace.root_path.is_empty() { s.workspace_w + 5.0 } else { 0.0 }
+        let out_w: f32 = if s.outline_open { s.outline_w + 5.0 } else { 0.0 }
+        let right_rail: f32 = (if s.show_minimap { 65.0 } else { 0.0 }) + (if std.os.macos() { 10.0 } else { 12.0 })
+        let avail = if s.viewport_w > ws_w + out_w + 260.0 { s.viewport_w - ws_w - out_w - 5.0 } else { 260.0 }
+        let left_tot = avail * s.split_ratio
+        if left_tot > right_rail + 140.0 { left_tot - right_rail } else { 140.0 }
+    } else {
+        0.0
+    }
+
     v.row("editor_body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
         if s.workspace.open && !s.workspace.root_path.is_empty() {
             draw_workspace_sidebar(mut v, p, s)
-            v.rect("ws_vrule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+            draw_v_splitter(mut v, p, "ws_splitter", 2u8, s.drag_splitter == 2u8, false)
         }
-        v.col("code_col", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        v.col("code_col", ui.Box { w: if has_split { .Fixed { pt: code_col_fixed } } else { .Fill }, h: .Fill, gap: 0.0 }) { mut v =>
             v.col("code_surface", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: surface_st }) { mut v =>
                 let visual_slot: u64 = 0u64
                 for ri in 0u64..tab.hl_lines.len() {
@@ -1228,7 +1240,7 @@ priv fn draw_editor_pane(
             let no_matches: Vec<LineMatchSpan> = []
             let no_extra: Vec<bloodpad.multicursor.CaretSpan> = []
 
-            v.rect("split_vsep", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.border_strong) }) })
+            draw_v_splitter(mut v, p, "split_splitter", 4u8, s.drag_splitter == 4u8, true)
             v.col("split_pane", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
                 v.row("split_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, justify: .SpaceBetween, align: .Center, style: split_hdr_st }) { mut v =>
                     v.on_click(.FocusSplitPane { right: true })
@@ -1305,9 +1317,39 @@ priv fn draw_editor_pane(
             }
         }
         if s.outline_open {
-            v.rect("out_vrule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+            draw_v_splitter(mut v, p, "out_splitter", 3u8, s.drag_splitter == 3u8, false)
             draw_outline_sidebar(mut v, p, s)
         }
+    }
+}
+
+/// Interactive draggable vertical resize splitter shared by Workspace, Outline, and Split View panes.
+priv fn draw_v_splitter(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    key: str,
+    target: u8,
+    active: bool,
+    strong: bool,
+) {
+    let split_st = v.style(ui.Style {
+        bg: .Some(if active { p.accent.with_alpha(0.32) } else { p.toolbar_bg })
+        hover_bg: .Some(p.accent.with_alpha(0.22))
+    })
+    let line_col = if active { p.accent } else if strong { p.border_strong } else { p.hairline }
+    v.row(key, ui.Box { w: .Fixed { pt: 5.0 }, h: .Fill, justify: .Center, align: .Center, style: split_st }) { mut v =>
+        v.on_drag { ev =>
+            match ev.kind {
+                .Start => .Some(.SplitterDragStart { target })
+                .Move => .Some(.SplitterDragMove { target, delta: ev.dx })
+                .End | .Cancel => .Some(.SplitterDragEnd)
+            }
+        }
+        v.rect("${key}_line", ui.Box {
+            w: .Fixed { pt: 1.0 }
+            h: .Fill
+            style: v.style(ui.Style { bg: .Some(line_col) })
+        })
     }
 }
 
@@ -1345,7 +1387,7 @@ priv fn draw_workspace_sidebar(
     let act_txt_st = v.style(ui.Style { font: font_semibold(11.5), color: .Some(p.accent), text_trim: .Cap })
     let chev_st = v.style(ui.Style { font: font_mono(10.5), color: .Some(p.muted) })
 
-    v.col("workspace_sidebar", ui.Box { w: .Fixed { pt: 228.0 }, h: .Fill, gap: 0.0, style: side_st }) { mut v =>
+    v.col("workspace_sidebar", ui.Box { w: .Fixed { pt: s.workspace_w }, h: .Fill, gap: 0.0, style: side_st }) { mut v =>
         v.row("ws_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, justify: .SpaceBetween, align: .Center, style: hdr_st }) { mut v =>
             v.row("ws_hl", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
                 sf_icon(mut v, "ws_ico", "folder", 12.0, p.accent)
@@ -1448,7 +1490,7 @@ priv fn draw_outline_sidebar(
     let cnt_txt = v.style(ui.Style { font: font_mono(10.0), color: .Some(p.accent) })
     let ln_st = v.style(ui.Style { font: font_mono(10.0), color: .Some(p.muted) })
 
-    v.col("outline_sidebar", ui.Box { w: .Fixed { pt: 236.0 }, h: .Fill, gap: 0.0, style: side_st }) { mut v =>
+    v.col("outline_sidebar", ui.Box { w: .Fixed { pt: s.outline_w }, h: .Fill, gap: 0.0, style: side_st }) { mut v =>
         v.row("out_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, justify: .SpaceBetween, align: .Center, style: hdr_st }) { mut v =>
             v.row("out_hl", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
                 sf_icon(mut v, "out_ico", "list.bullet.indent", 12.0, p.accent)

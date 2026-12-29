@@ -251,8 +251,20 @@ pub fn draw_devtools_window(s: bloodpad.model.EditorState, mut v: ui.View<bloodp
     let p = bloodpad.theme.resolve_palette(s.theme)
     let d = s.dev
     let is_mac = std.os.macos()
-    let left_inset: f32 = if is_mac { 80.0 } else { 12.0 }
-    let hdr_h: f32 = if is_mac { 40.0 } else { 36.0 }
+    let left_inset: f32 = if !is_mac {
+        12.0
+    } else if s.mac_left_inset >= 60.0 && s.mac_left_inset <= 140.0 {
+        s.mac_left_inset
+    } else {
+        90.0
+    }
+    let hdr_h: f32 = if !is_mac {
+        36.0
+    } else if s.mac_titlebar_h >= 42.0 && s.mac_titlebar_h <= 56.0 {
+        s.mac_titlebar_h
+    } else {
+        48.0
+    }
 
     let root_st = v.style(ui.Style {
         bg: .Some(p.window_bg)
@@ -304,11 +316,11 @@ pub fn draw_devtools_window(s: bloodpad.model.EditorState, mut v: ui.View<bloodp
     let btn_txt_st = v.style(ui.Style { font: dt_font_semi(11.5), color: .Some(p.ink_soft) })
 
     v.col("dt_root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: root_st }) { mut v =>
-        // Top titlebar (respecting macOS traffic lights!)
+        // Top titlebar aligned optically with macOS traffic lights (matching main unified titlebar)
         v.row("dt_bar", ui.Box { w: .Fill, h: .Fixed { pt: hdr_h }, justify: .SpaceBetween, align: .Center, style: bar_st }) { mut v =>
-            v.text("dt_title", "DevTools", v.style(ui.Style { font: dt_font_semi(12.5), color: .Some(p.ink) }))
+            v.text("dt_title", "DevTools", v.style(ui.Style { font: dt_font_semi(12.5), color: .Some(p.ink), text_trim: .Cap }))
             v.row("dt_fps_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, style: fps_pill_st }) { mut v =>
-                v.text("dt_fps_pt", fps_badge_txt, v.style(ui.Style { font: dt_font_mono_semi(11.0), color: .Some(fps_col) }))
+                v.text("dt_fps_pt", fps_badge_txt, v.style(ui.Style { font: dt_font_mono_semi(11.0), color: .Some(fps_col), text_trim: .Cap }))
             }
         }
         v.rect("dt_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
@@ -332,7 +344,8 @@ pub fn draw_devtools_window(s: bloodpad.model.EditorState, mut v: ui.View<bloodp
                             v.text("dt_fps_cnt", "${bloodpad.state.format_u64_commas(d.total_frames)} frames", sub_st)
                         }
                     }
-                    draw_sparkline(mut v, p, d, 332.0)
+                    let spark_w = if s.dev_viewport_w > 180.0 { s.dev_viewport_w - 50.0 } else { 326.0 }
+                    draw_sparkline(mut v, p, d, spark_w)
                     v.row("dt_leg", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
                         v.text("dt_leg_l", "■ CPU  ■ GPU  ― 120Hz (8.3ms)  ― 60Hz (16.7ms)", v.style(ui.Style { font: dt_font_sans(9.5), color: .Some(p.muted) }))
                     }

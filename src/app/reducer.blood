@@ -1837,10 +1837,56 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
         .CloseSearchDrawer => {
             s.search_drawer_open = false
         }
-        .ResizeSearchDrawer { delta_h } => {
-            let nh = s.search_drawer_h + delta_h
-            let max_h = if s.viewport_h > 300.0 { s.viewport_h * 0.55 } else { 260.0 }
-            s.search_drawer_h = if nh < 120.0 { 120.0 } else if nh > max_h { max_h } else { nh }
+        .SplitterDragStart { target } => {
+            s.drag_splitter = target
+            s.drag_splitter_origin = if target == 1u8 {
+                s.search_drawer_h
+            } else if target == 2u8 {
+                s.workspace_w
+            } else if target == 3u8 {
+                s.outline_w
+            } else if target == 4u8 {
+                s.split_ratio
+            } else {
+                0.0
+            }
+        }
+        .SplitterDragMove { target, delta } => {
+            let origin = if s.drag_splitter == target {
+                s.drag_splitter_origin
+            } else if target == 1u8 {
+                s.search_drawer_h
+            } else if target == 2u8 {
+                s.workspace_w
+            } else if target == 3u8 {
+                s.outline_w
+            } else {
+                s.split_ratio
+            }
+            if target == 1u8 {
+                let nh = origin - delta
+                let max_h = if s.viewport_h > 300.0 { s.viewport_h * 0.65 } else { 240.0 }
+                s.search_drawer_h = if nh < 100.0 { 100.0 } else if nh > max_h { max_h } else { nh }
+            } else if target == 2u8 {
+                let nw = origin + delta
+                let cap_w = if s.viewport_w > 600.0 { s.viewport_w * 0.45 } else { 260.0 }
+                let max_w = if cap_w > 520.0 { 520.0 } else { cap_w }
+                s.workspace_w = if nw < 150.0 { 150.0 } else if nw > max_w { max_w } else { nw }
+            } else if target == 3u8 {
+                let nw = origin - delta
+                let cap_w = if s.viewport_w > 600.0 { s.viewport_w * 0.45 } else { 260.0 }
+                let max_w = if cap_w > 520.0 { 520.0 } else { cap_w }
+                s.outline_w = if nw < 160.0 { 160.0 } else if nw > max_w { max_w } else { nw }
+            } else if target == 4u8 {
+                let ws_w: f32 = if s.workspace.open && !s.workspace.root_path.is_empty() { s.workspace_w + 5.0 } else { 0.0 }
+                let out_w: f32 = if s.outline_open { s.outline_w + 5.0 } else { 0.0 }
+                let avail = if s.viewport_w > ws_w + out_w + 240.0 { s.viewport_w - ws_w - out_w - 5.0 } else { 240.0 }
+                let nr = origin + (delta / avail)
+                s.split_ratio = if nr < 0.20 { 0.20 } else if nr > 0.80 { 0.80 } else { nr }
+            }
+        }
+        .SplitterDragEnd => {
+            s.drag_splitter = 0u8
         }
         .ToggleSearchGroup { group_idx } => {
             if group_idx < s.search_drawer_groups.len() {
@@ -1854,6 +1900,16 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
                     total_vis += s.search_drawer_groups[gi].hits.len()
                 }
             }
+            if total_vis == 0u64 {
+                // If all groups were collapsed, expand the first non-empty group so prev/next still navigates.
+                for gi in 0u64..s.search_drawer_groups.len() {
+                    if !s.search_drawer_groups[gi].hits.is_empty() {
+                        s.search_drawer_groups[gi].collapsed = false
+                        total_vis = s.search_drawer_groups[gi].hits.len()
+                        break
+                    }
+                }
+            }
             if total_vis == 0u64 { return }
             let cur = s.search_drawer_selected
             let next: u64 = if delta < 0 {
@@ -1863,6 +1919,7 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
                 (cur + delta.to_u64()) % total_vis
             }
             s.search_drawer_selected = next
+            reduce(mut s, .SearchDrawerActivateSelected)
         }
         .SearchDrawerActivateSelected => {
             let want = s.search_drawer_selected

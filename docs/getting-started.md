@@ -2,6 +2,10 @@
 
 This guide covers installing the Blood toolchain, running and building BloodPad, opening files or workspace folders, and using the command-line interface.
 
+## Prebuilt Releases
+
+Prebuilt desktop archives (`BloodPad.app` on macOS, `.tar.gz`/`.tar.zst` + XDG desktop/icon files on Linux, portable `.zip` on Windows) and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/niklasfp/bloodpad/releases). See [Releases & Prebuilt Installation](releasing.md) for checksum verification and platform install steps.
+
 ## Prerequisites
 
 BloodPad requires the **Blood `0.0.25`** toolchain on your `PATH`.

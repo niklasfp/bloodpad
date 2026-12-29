@@ -603,3 +603,86 @@ test "E2E UI: Tier 3 Workspace sidebar, Symbol Outline click-to-jump, Incrementa
         assert !state.inc_search_open
     }
 }
+
+priv fn drag_widget(
+    mut scene: ui.Scene<bloodpad.model.Msg>,
+    mut state: bloodpad.model.EditorState,
+    id: ui.Id,
+    dx: f32,
+    dy: f32,
+) {
+    let rect_opt = scene.rect_of(id)
+    assert rect_opt.is_some()
+    let .Some(r) = rect_opt else { return }
+    let x0 = r.x + r.w * 0.5
+    let y0 = r.y + r.h * 0.5
+    scene.input_with(mut state, .Move { x: x0, y: y0 }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    scene.input_with(mut state, .Down { x: x0, y: y0 }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    scene.input_with(mut state, .Move { x: x0 + dx, y: y0 + dy }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    scene.input_with(mut state, .Up { x: x0 + dx, y: y0 + dy }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+}
+
+test "E2E UI: draggable splitters for Search Drawer, Workspace, Outline, and Split View + drawer prev/next jump" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_splitters_")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let root = tmp.path()
+        let f1 = std.path.join(root, "demo.blood")
+        std.sys.write_text(f1, "pub fn alpha() {}\npub fn beta() {}\n")?
+
+        let state = bloodpad.state.initial_state()
+        bloodpad.state.reduce(mut state, .SetViewportSize { w: 1380.0, h: 860.0 })
+        let ws = bloodpad.folder_tree.open_workspace(root, false)
+        bloodpad.state.reduce(mut state, .ApplyWorkspaceState { ws: move ws })
+        bloodpad.state.reduce(mut state, .ToggleOutlineSidebar)
+        bloodpad.state.reduce(mut state, .ToggleSplitView)
+        bloodpad.state.reduce(mut state, .OpenFind { with_replace: false })
+        bloodpad.state.reduce(mut state, .SetFindScope { scope: .OpenTabs })
+        bloodpad.state.reduce(mut state, .SetFindQuery { text: "pub" })
+        bloodpad.state.reduce(mut state, .RunMultiSearch)
+
+        let scene = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1380.0, 860.0)
+        let sh = ui.FakeShell {}
+        step_scene(mut scene, state, mut sh)
+
+        let shell_id = ui.key("root").child("shell")
+        let body_id = shell_id.child("editor_body")
+
+        // 1. Search Results Drawer horizontal splitter (`sr_splitter`): dragging up increases height
+        let h0 = state.search_drawer_h
+        drag_widget(mut scene, mut state, shell_id.child("sr_splitter"), 0.0, -50.0)
+        assert state.search_drawer_h > h0 + 40.0
+        assert state.drag_splitter == 0u8
+
+        // 2. Workspace sidebar vertical splitter (`ws_splitter`): dragging right increases width
+        step_scene(mut scene, state, mut sh)
+        let w0 = state.workspace_w
+        drag_widget(mut scene, mut state, body_id.child("ws_splitter"), 60.0, 0.0)
+        assert state.workspace_w > w0 + 50.0
+
+        // 3. Symbol Outline sidebar vertical splitter (`out_splitter`): dragging left increases width
+        step_scene(mut scene, state, mut sh)
+        let o0 = state.outline_w
+        drag_widget(mut scene, mut state, body_id.child("out_splitter"), -55.0, 0.0)
+        assert state.outline_w > o0 + 45.0
+
+        // 4. Side-by-side Split View vertical splitter (`split_splitter`): dragging right shifts ratio
+        step_scene(mut scene, state, mut sh)
+        let r0 = state.split_ratio
+        drag_widget(mut scene, mut state, body_id.child("split_splitter"), 80.0, 0.0)
+        assert state.split_ratio > r0 + 0.05
+
+        // 5. Clicking Search Drawer `sr_next` / `sr_prev` advances selection AND immediately jumps caret!
+        step_scene(mut scene, state, mut sh)
+        let sr_next = shell_id.child("search_drawer").child("sr_hdr").child("sr_hdr_r").child("sr_next")
+        let sr_prev = shell_id.child("search_drawer").child("sr_hdr").child("sr_hdr_r").child("sr_prev")
+        let c0 = state.tabs[state.active_tab].cursor
+        click_widget(mut scene, mut state, sr_next)
+        assert state.search_drawer_selected == 1u64
+        let c1 = state.tabs[state.active_tab].cursor
+        assert c1 != c0 || state.active_tab != 0u64
+        step_scene(mut scene, state, mut sh)
+        click_widget(mut scene, mut state, sr_prev)
+        assert state.search_drawer_selected == 0u64
+    }
+}

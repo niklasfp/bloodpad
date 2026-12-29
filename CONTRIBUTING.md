@@ -8,7 +8,7 @@ Thank you for your interest in contributing to **BloodPad**! Whether you are fix
 
 ## Core Conventions
 
-1. **100% Pure Blood (+ `src/native/macos_menu.c`):** Keep the codebase pure Blood. Do not introduce Python, TypeScript, JS/MJS, or shell scripts into the repository.
+1. **100% Pure Blood Application (+ `src/native/macos_menu.c`); TS/MJS/Shell for Tooling & CI:** Keep the BloodPad application itself (`src/`) pure Blood (+ the thin `src/native/macos_menu.c` shim) with no Python or non-Blood runtime dependencies. Support, packaging, release, and CI scripts (e.g., under `packaging/` or `.github/workflows/`) should use **TypeScript (`.ts`), `.mjs`, or shell (`.sh`)**.
 2. **Desktop GPU Only:** BloodPad is a native desktop GPU editor (`pkg/ui` + `pkg/ui.desktop`); do not add terminal/TUI frontends.
 3. **Platform-Idiomatic UI:**
    - **macOS:** Native `NSApp.mainMenu` and single-row unified titlebar (no redundant in-window menu bar).
@@ -27,9 +27,11 @@ BloodPad is a single Blood package (`package.blood` at repo root) with domain su
 - `src/app/` — State, reducer, Command Palette, config/session persistence, Workspace tree & sandboxed Lua macros
 - `src/ui/` — Themes, GPU FX, DevTools window, platform bridge, chrome, editor view, modals, runtime & headless scenes
 - `src/perf/` — Pure-Blood HTML performance report (`--perf-report`)
+- `src/sync/` — Pure-Blood toolchain & API sync workflow (`--sync-blood`, `--sync-pr`)
 - `src/native/` — Thin C FFI shim (`macos_menu.c`)
+- `packaging/` — Cross-platform release/packaging metadata & support scripts (`release-version.mjs`, `release-version.test.mjs`, `macos/Info.plist`, `macos/package.sh`, `linux/bloodpad.desktop`)
 
-See [docs/architecture.md](docs/architecture.md) for deeper internals.
+See [docs/architecture.md](docs/architecture.md) for deeper internals and [docs/releasing.md](docs/releasing.md) for version bumps and tagged releases.
 
 ## Development Workflow
 
