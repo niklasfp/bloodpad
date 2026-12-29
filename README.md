@@ -35,24 +35,57 @@ BloodPad pairs instant-open, power-user editing ergonomics with a modern hardwar
 - **Platform-Idiomatic Desktop Chrome & Developer Tools:** Native macOS `NSApp.mainMenu` + single-row unified titlebar, classic Linux/Windows menu bar, fuzzy `⌘K` / `Ctrl+K` Command Palette, and an optional native Developer Tools side window (`⌥⌘I` / `Ctrl+Shift+I`) with live FPS sparkline and TTFR telemetry.
 - **Privacy-First Signed Updates & Linux Self-Update:** Manual by default (zero startup network calls). Opt-in update checks verify Ed25519-signed `latest.json` manifests over OS TLS with monotonic anti-rollback (`updates.json`), plus atomic `.tar.zst` in-app self-updates on Linux user installs (`bloodpad --install-linux`).
 
-## Install Prebuilt Releases
+## Install
 
-Download prebuilt archives, `latest.json`, and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/niklasfp/bloodpad/releases) (latest pre-release: **`v0.1.0-alpha.1`**).
+Prebuilt archives, `latest.json`, and `SHA256SUMS.txt` are on [GitHub Releases](https://github.com/niklasfp/bloodpad/releases) (current pre-release: **`v0.1.0-alpha.1`**). See [Releases & Prebuilt Installation](docs/releasing.md) for what each platform gets, or [build from source](#build-from-source) below.
 
-- **macOS (Apple Silicon, macOS 15+):** Download `bloodpad-<tag>-aarch64-apple-darwin.zip`, verify its checksum (`shasum -a 256 -c --ignore-missing SHA256SUMS.txt`), extract `BloodPad.app`, and move it to `/Applications`. Because the bundle is ad-hoc signed, use **Right-click → Open** on first launch (or clear quarantine with `xattr -dr com.apple.quarantine /Applications/BloodPad.app`).
-- **Linux (`x86_64`):** Download `bloodpad-<tag>-x86_64-unknown-linux-gnu.tar.gz`, verify its checksum (`sha256sum -c --ignore-missing SHA256SUMS.txt`), extract, and run the built-in user installer (installs to `~/.local/lib/bloodpad`, symlinks `~/.local/bin/bloodpad`, registers XDG desktop entry/icons, and enables atomic `.tar.zst` in-app self-updates):
-  ```sh
-  tar -xzf bloodpad-v0.1.0-alpha.1-x86_64-unknown-linux-gnu.tar.gz
-  ./bloodpad-v0.1.0-alpha.1-x86_64-unknown-linux-gnu/bloodpad --install-linux
-  ```
-  Remove cleanly anytime with `bloodpad --uninstall-linux`.
-- **Windows:** Prebuilt `x86_64` release archives are temporarily paused pending an upstream Blood compiler fix ([anomalyco/blood#214](https://github.com/anomalyco/blood/issues/214)).
+### macOS (Apple Silicon, macOS 15+)
 
-### Signed Updates & Auto-Updater
+On an Apple silicon Mac, this installs the latest stable release into `/Applications` (verifying `SHA256SUMS.txt` and clearing the quarantine flag):
 
-- **Zero startup telemetry by default:** BloodPad never phones home unless you click **Check for Updates** (`BloodPad`/`Help` menu, About modal, or Command Palette) or enable startup checks in **Settings → Updates**.
-- **Channels:** Choose **Stable** or **Prerelease** (to track alpha builds) in **Settings → Updates**, or run `bloodpad update check --channel prerelease` from the CLI.
-- **How updates apply:** Linux `--install-linux` installs download and verify the signed `.tar.zst` off the UI thread, probe the staged binary, and swap atomically on **Restart to Update** (preserving unsaved buffers via quit consent). Ad-hoc signed macOS bundles and read-only/system installs open the verified GitHub Release page for guided manual installation. See [docs/updates.md](docs/updates.md) and [docs/releasing.md](docs/releasing.md) for the full security model and support matrix.
+```sh
+curl -fsSL https://raw.githubusercontent.com/niklasfp/bloodpad/main/packaging/macos/install.sh | sh
+```
+
+A prerelease is not GitHub's latest release. This selects one:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/niklasfp/bloodpad/main/packaging/macos/install.sh | BLOODPAD_VERSION=v0.1.0-alpha.1 sh
+```
+
+A copy downloaded in a browser is quarantined and macOS 15+ refuses to open it (`Right-click → Open` no longer bypasses Gatekeeper on macOS 15+). After moving `BloodPad.app` to `/Applications`, clear the flag once (or open it, dismiss the warning, and choose **Open Anyway** in **System Settings → Privacy & Security**):
+
+```sh
+xattr -dr com.apple.quarantine /Applications/BloodPad.app
+```
+
+From a terminal, launch with files or folders via:
+
+```sh
+open -n -a BloodPad --args /path/to/file.blood
+```
+
+### Linux (`x86_64`)
+
+Download `bloodpad-v0.1.0-alpha.1-x86_64-unknown-linux-gnu.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/niklasfp/bloodpad/releases), verify the checksum, and run `--install-linux` to install to `~/.local/lib/bloodpad`, symlink `~/.local/bin/bloodpad`, register the XDG desktop entry & icons, and enable atomic `.tar.zst` in-app self-updates:
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS.txt
+tar -xzf bloodpad-v0.1.0-alpha.1-x86_64-unknown-linux-gnu.tar.gz
+./bloodpad-v0.1.0-alpha.1-x86_64-unknown-linux-gnu/bloodpad --install-linux
+```
+
+Remove cleanly anytime with `bloodpad --uninstall-linux`.
+
+### Windows
+
+Prebuilt `x86_64` Windows release archives are temporarily paused pending an upstream Blood compiler fix ([anomalyco/blood#214](https://github.com/anomalyco/blood/issues/214)).
+
+### Updates & Auto-Updater
+
+- **Zero network traffic on startup by default:** `updates.check = "manual"` is the default. BloodPad makes no update requests until you click **Check for Updates** (app/`Help` menu, About modal, or `⌘K`/`Ctrl+K` Command Palette), run `bloodpad update check`, or opt into startup checks in **Settings → Updates**.
+- **Release channels:** **Stable** is the default. While every published release is a prerelease, checking the Stable channel reports that no stable release is published yet (not an error); set **Release channel** to **Prerelease** in **Settings → Updates** (or run `bloodpad update check --channel prerelease`) to check for alphas.
+- **Per-platform behavior:** Every check verifies the Ed25519-signed `latest.json` manifest over OS TLS with monotonic anti-rollback (`updates.json`). Linux `--install-linux` user installs download, verify, probe, and swap `.tar.zst` releases atomically on **Restart to Update** (with unsaved-buffer quit consent). Ad-hoc signed macOS bundles and read-only/system installs open the verified GitHub Release page (or re-run `packaging/macos/install.sh`). See [docs/updates.md](docs/updates.md) for the full security model and support matrix.
 
 ## Build from Source
 

@@ -116,14 +116,20 @@
 
           <h3>macOS (Apple Silicon, macOS 15+)</h3>
           <p>
-            Download <code>bloodpad-&lt;tag&gt;-aarch64-apple-darwin.zip</code> and <code>SHA256SUMS.txt</code> from
-            <a href="https://github.com/niklasfp/bloodpad/releases" target="_blank" rel="noopener noreferrer">GitHub Releases</a>,
-            verify the checksum, and drag <code>BloodPad.app</code> into <code>/Applications</code>:
+            Install directly with <code>packaging/macos/install.sh</code>, which downloads the archive, checks it against <code>SHA256SUMS.txt</code>, copies <code>BloodPad.app</code> into <code>/Applications</code>, clears the quarantine flag, and verifies the bundle signature.
+            Because a prerelease is not GitHub's latest release, pass <code>BLOODPAD_VERSION</code> to select an alpha:
+          </p>
+          <pre><code># Latest stable release:
+curl -fsSL https://raw.githubusercontent.com/niklasfp/bloodpad/main/packaging/macos/install.sh | sh
+
+# Select a prerelease tag (current alpha):
+curl -fsSL https://raw.githubusercontent.com/niklasfp/bloodpad/main/packaging/macos/install.sh | BLOODPAD_VERSION=v0.1.0-alpha.1 sh</code></pre>
+          <p>
+            If you download <code>bloodpad-&lt;tag&gt;-aarch64-apple-darwin.zip</code> in a browser instead, macOS 15+ quarantines the ad-hoc signed bundle (<code>Right-click → Open</code> no longer bypasses Gatekeeper on macOS 15+). After moving <code>BloodPad.app</code> to <code>/Applications</code>, either open it, dismiss the warning, and choose <strong>Open Anyway</strong> in <strong>System Settings → Privacy &amp; Security</strong>, or clear the flag once in a terminal:
           </p>
           <pre><code>shasum -a 256 -c --ignore-missing SHA256SUMS.txt
-unzip bloodpad-v0.1.0-alpha.1-aarch64-apple-darwin.zip
-# Ad-hoc signed bundle: Right-click → Open on first launch, or clear quarantine:
-xattr -dr com.apple.quarantine /Applications/BloodPad.app</code></pre>
+xattr -dr com.apple.quarantine /Applications/BloodPad.app
+open -n -a BloodPad --args /path/to/file.blood</code></pre>
 
           <h3>Linux (<code>x86_64</code>) — User Install with Atomic Self-Update</h3>
           <p>
@@ -179,7 +185,7 @@ bloodpad --uninstall-linux</code></pre>
             </table>
           </div>
           <p style="margin-top:12px;">
-            Choose <strong>Stable</strong> or <strong>Prerelease</strong> (for alpha builds) in <strong>Settings → Updates</strong>, or check from the terminal:
+            <strong>Stable</strong> is the default channel. While every published release is a prerelease, checking the Stable channel reports that no stable release is published yet (not an error); set <strong>Release channel</strong> to <strong>Prerelease</strong> in <strong>Settings → Updates</strong> (or run <code>bloodpad update check --channel prerelease</code>) to track alphas:
           </p>
           <pre><code>bloodpad update check --channel prerelease
 bloodpad update embedded-keys
