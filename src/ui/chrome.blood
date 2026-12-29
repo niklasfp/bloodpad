@@ -1,0 +1,1551 @@
+/// Titlebar tabs, platform menu bar, Find/Incremental Search bars, Search drawer, status bar, and Home view.
+namespace bloodpad.gui
+
+priv fn sf_icon(mut v: ui.View<bloodpad.model.Msg>, key: str, symbol: str, size: f32, color: ui.Color) {
+    v.icon(
+        key,
+        symbol,
+        ui.Size { w: size, h: size },
+        ui.IconSpec {
+            kind: .Symbol
+            weight: 1u8
+            pt_size: size
+            tint: .Color { color }
+        },
+    )
+}
+
+/// Computes exact gutter width in points based on the total line count (scales smoothly to 10M+ lines).
+priv fn gutter_width_pt(total_lines: u64, font_pt: f32) -> f32 {
+    let digits: u64 = if total_lines >= 10_000_000u64 {
+        8u64
+    } else if total_lines >= 1_000_000u64 {
+        7u64
+    } else if total_lines >= 100_000u64 {
+        6u64
+    } else if total_lines >= 10_000u64 {
+        5u64
+    } else if total_lines >= 1_000u64 {
+        4u64
+    } else {
+        3u64
+    }
+    let char_w = font_pt * 0.61
+    22.0 + (digits.to_f32() * char_w) + 26.0
+}
+
+priv fn line_height_pt(font_pt: f32, pct: u64) -> f32 {
+    let scale = (pct.to_f32()) / 100.0
+    let h = font_pt * scale
+    if h < 17.0 { 17.0 } else { h }
+}
+
+priv fn mono_char_w(font_pt: f32) -> f32 {
+    font_pt * 0.602
+}
+
+/// Right-pads/left-pads a line number string to fixed width for clean gutter alignment.
+priv fn format_line_no(n: u64, width: u64) -> str {
+    let raw = "$n"
+    if raw.len() >= width { return raw }
+    let pad = width - raw.len()
+    let out = std.bytes.Bytes.with_capacity(width)
+    for _ in 0u64..pad { out.push_byte(' ') }
+    out.push_str(raw)
+    try { out.to_str()? } catch { std.Malformed { .. } => raw }
+}
+
+/// Replaces spaces/tabs with visible Notepad++-style markers when `show_whitespace` is enabled.
+priv fn format_visible_ws(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16u64)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == ' ' {
+            out.push_str("·")
+        } else if b == '\t' {
+            out.push_str("→   ")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Expands raw tabs to 4 spaces for consistent monospace rendering.
+priv fn expand_tabs_plain(s: str) -> str {
+    if !s.contains("\t") { return s.clone() }
+    s.replace("\t", "    ")
+}
+
+/// Renders one compact Notepad++ toolbar icon button.
+priv fn draw_tb_btn(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    key: str,
+    symbol: str,
+    label: str,
+    active: bool,
+    move msg: bloodpad.model.Msg,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(if active { p.accent_soft } else { ui.Color.clear() })
+        hover_bg: .Some(if active { p.accent_soft } else { p.tab_hover_bg })
+        border_w: if active { 1.0 } else { 0.0 }
+        border: .Some(if active { p.accent.with_alpha(0.55) } else { ui.Color.clear() })
+        radius: 5.0
+        pad: ui.Insets.xy(6.0, 4.0)
+        animate: true
+    })
+    let lbl_st = v.style(ui.Style {
+        font: font_medium(11.0)
+        color: .Some(if active { p.accent } else { p.ink_soft })
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        sf_icon(mut v, "${key}_ic", symbol, 12.0, if active { p.accent } else { p.ink_soft })
+        if !label.is_empty() {
+            v.text("${key}_t", label, lbl_st)
+        }
+    }
+}
+
+/// Renders a compact text-only toggle pill (used for `Aa`, `\b`, `.*` in the Find bar).
+priv fn draw_text_pill(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    key: str,
+    label: str,
+    active: bool,
+    move msg: bloodpad.model.Msg,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(if active { p.accent_soft } else { p.input_bg })
+        hover_bg: .Some(if active { p.accent_soft } else { p.tab_hover_bg })
+        border_w: 1.0
+        border: .Some(if active { p.accent.with_alpha(0.75) } else { p.hairline })
+        radius: 5.0
+        pad: ui.Insets.xy(7.0, 4.0)
+        animate: true
+    })
+    let lbl_st = v.style(ui.Style {
+        font: font_mono(11.5)
+        color: .Some(if active { p.accent } else { p.ink_soft })
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.text("${key}_t", label, lbl_st)
+    }
+}
+
+priv fn draw_tb_sep(mut v: ui.View<bloodpad.model.Msg>, p: bloodpad.theme.Palette, key: str) {
+    v.rect(key, ui.Box {
+        w: .Fixed { pt: 1.0 }
+        h: .Fixed { pt: 16.0 }
+        style: v.style(ui.Style { bg: .Some(p.hairline) })
+    })
+}
+
+/// Computes the dynamic per-tab character budget for `draw_tab_bar` and hover tooltip truncation checks.
+priv fn compute_tab_max_chars(s: bloodpad.model.EditorState) -> u64 {
+    let is_mac = std.os.macos()
+    let left_inset: f32 = if !is_mac || s.mac_fullscreen {
+        12.0
+    } else if s.mac_left_inset >= 60.0 && s.mac_left_inset <= 140.0 {
+        s.mac_left_inset
+    } else {
+        90.0
+    }
+    let show_brand = s.viewport_w >= 640.0
+    let brand_w: f32 = if show_brand { 98.0 } else { 0.0 }
+    let right_w: f32 = if !show_in_window_menu(s) { 128.0 } else { 98.0 }
+    let n_tabs = if s.tabs.len() > 0u64 { s.tabs.len() } else { 1u64 }
+    let avail_tabs_w = s.viewport_w - left_inset - brand_w - right_w - 48.0
+    let per_tab_w = if avail_tabs_w > 100.0 { avail_tabs_w / n_tabs.to_f32() } else { 76.0 }
+    let text_budget_px = if per_tab_w > 50.0 { per_tab_w - 44.0 } else { 32.0 }
+    let raw_chars = (text_budget_px / 7.1).to_u64()
+    if raw_chars < 5u64 { 5u64 } else if raw_chars > 26u64 { 26u64 } else { raw_chars }
+}
+
+/// Top full-bleed macOS unified titlebar + multi-document tab strip + compact right action icons.
+/// Reserves live macOS traffic-light safe inset windowed and collapses cleanly in Full Screen.
+priv fn draw_tab_bar(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    s: bloodpad.model.EditorState,
+) {
+    let is_mac = std.os.macos()
+    let left_inset: f32 = if !is_mac || s.mac_fullscreen {
+        12.0
+    } else if s.mac_left_inset >= 60.0 && s.mac_left_inset <= 140.0 {
+        s.mac_left_inset
+    } else {
+        90.0
+    }
+    let bar_h: f32 = if !is_mac || s.mac_fullscreen {
+        38.0
+    } else if s.mac_titlebar_h >= 42.0 && s.mac_titlebar_h <= 56.0 {
+        s.mac_titlebar_h
+    } else {
+        48.0
+    }
+    let show_brand = s.viewport_w >= 640.0
+    let tab_max_chars = compute_tab_max_chars(s)
+
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.titlebar_bg)
+        pad: ui.Insets { left: left_inset, top: 0.0, right: 12.0, bottom: 0.0 }
+        clip_children: true
+    })
+    let brand_st = v.style(ui.Style {
+        font: font_semibold(12.5)
+        color: .Some(p.accent)
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 6.0, bottom: 0.0 }
+    })
+    let add_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.tab_hover_bg)
+        radius: 6.0
+        pad: ui.Insets.xy(7.0, 0.0)
+        animate: true
+    })
+    let brand_txt_st = v.style(ui.Style {
+        font: font_semibold(12.5)
+        color: .Some(p.ink)
+        text_trim: .Cap
+    })
+
+    v.row("tab_bar", ui.Box { w: .Fill, h: .Fixed { pt: bar_h }, justify: .SpaceBetween, align: .Center, gap: 6.0, style: bar_st }) { mut v =>
+        // Fixed non-shrinkable app brand so "BloodPad" is NEVER truncated even with 20+ tabs open.
+        // Passive chrome only (no click handler) so clicking/dragging it acts as normal window titlebar.
+        if show_brand {
+            v.row("brand", ui.Box { w: .Fixed { pt: 92.0 }, h: .Fixed { pt: 28.0 }, gap: 6.0, align: .Center, style: brand_st }) { mut v =>
+                sf_icon(mut v, "brand_ic", "doc.text.fill", 13.0, p.accent)
+                v.text_box("brand_name", "BloodPad", .Fixed { pt: 68.0 }, .Fixed { pt: 16.0 }, brand_txt_st)
+            }
+        }
+        v.row("tabs_left", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 4.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            for ti in 0u64..s.tabs.len() {
+                let is_active = ti == s.active_tab
+                let tab_st = if is_active && p.is_gpu_fancy {
+                    v.style(ui.Style {
+                        bg: .Some(p.tab_active_bg)
+                        border_w: 1.0
+                        border: .Some(p.accent.with_alpha(0.55))
+                        radius: 7.0
+                        pad: ui.Insets { left: 10.0, top: 0.0, right: 6.0, bottom: 0.0 }
+                        clip_children: true
+                        animate: true
+                    })
+                } else {
+                    v.style(ui.Style {
+                        bg: .Some(if is_active { p.tab_active_bg } else { p.tab_inactive_bg })
+                        hover_bg: .Some(if is_active { p.tab_active_bg } else { p.tab_hover_bg })
+                        border_w: if is_active { 1.0 } else { 0.0 }
+                        border: .Some(if is_active { p.hairline } else { ui.Color.clear() })
+                        radius: 7.0
+                        pad: ui.Insets { left: 10.0, top: 0.0, right: 6.0, bottom: 0.0 }
+                        clip_children: true
+                        animate: true
+                    })
+                }
+                let title_st = v.style(ui.Style {
+                    font: if is_active { font_semibold(11.5) } else { font_medium(11.5) }
+                    color: .Some(if is_active { p.ink } else { p.muted })
+                    text_trim: .Cap
+                })
+                let dirty_st = v.style(ui.Style { font: font_semibold(10.0), color: .Some(p.dirty_dot), text_trim: .Cap })
+                let paged_st = v.style(ui.Style { font: font_mono(9.5), color: .Some(p.paged_badge), text_trim: .Cap })
+                let close_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: .Some(p.hairline)
+                    radius: 4.0
+                    pad: ui.Insets.xy(4.0, 1.0)
+                })
+                let close_txt_st = v.style(ui.Style { font: font_medium(11.0), color: .Some(p.muted), text_trim: .Cap })
+                let eff_chars = if s.tabs[ti].buf.is_paged() && tab_max_chars > 9u64 { tab_max_chars - 4u64 } else { tab_max_chars }
+
+                v.row("tab_$ti", ui.Box { w: .Fill, max_w: 196.0, min_w: 56.0, h: .Fixed { pt: 28.0 }, justify: .SpaceBetween, gap: 5.0, align: .Center, style: tab_st }) { mut v =>
+                    v.on_click(.SelectTab { idx: ti })
+                    v.row("tabl_$ti", ui.Box { w: .Fill, h: .Fill, gap: 5.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                        if s.tabs[ti].buf.dirty {
+                            v.text("dirty_$ti", "●", dirty_st)
+                        }
+                        v.text_box("title_$ti", ui.tokens.fit(s.tabs[ti].title, eff_chars, .Middle), .Hug, .Fixed { pt: 15.0 }, title_st)
+                        if s.tabs[ti].buf.is_paged() && tab_max_chars >= 10u64 {
+                            v.text("pg_$ti", "64K", paged_st)
+                        }
+                    }
+                    v.row("close_$ti", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 18.0 }, justify: .Center, align: .Center, style: close_st }) { mut v =>
+                        v.on_click(.CloseTab { idx: ti })
+                        v.text("x_$ti", "×", close_txt_st)
+                    }
+                }
+            }
+            v.row("new_tab_btn", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, justify: .Center, align: .Center, style: add_st }) { mut v =>
+                v.on_click(.NewTab)
+                sf_icon(mut v, "new_tab_ic", "plus", 12.0, p.ink_soft)
+            }
+        }
+
+        // Right cluster on titlebar: 4 clean utility icons (Find, Wrap, Minimap, Settings)
+        v.row("tabs_right", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 4.0 }) { mut v =>
+            let find_click_msg: bloodpad.model.Msg = if s.find_open { .CloseFind } else { .OpenFind { with_replace: false } }
+            draw_tb_btn(mut v, p, "tb_find", "magnifyingglass", "", s.find_open, move find_click_msg)
+            draw_tb_btn(mut v, p, "tb_wrap", "text.word.spacing", "", s.word_wrap, .ToggleWordWrap)
+            draw_tb_btn(mut v, p, "tb_map", "sidebar.right", "", s.show_minimap, .ToggleMinimap)
+            if !show_in_window_menu(s) {
+                draw_tb_sep(mut v, p, "sep_hdr_r")
+                draw_tb_btn(mut v, p, "tb_settings_mac", "gearshape.fill", "", s.modal is .Settings, .OpenSettings)
+            }
+        }
+    }
+}
+
+/// Renders one top-level menu button in the main menu bar (`File`, `Edit`, `Selection`, etc.).
+priv fn draw_menu_trigger(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    key: str,
+    label: str,
+    id: bloodpad.model.MenuId,
+    active_menu: bloodpad.model.MenuId,
+) {
+    let is_open = active_menu == id
+    let st = v.style(ui.Style {
+        bg: .Some(if is_open { p.accent_soft } else { ui.Color.clear() })
+        hover_bg: .Some(if is_open { p.accent_soft } else { p.tab_hover_bg })
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 3.0)
+    })
+    let txt_st = v.style(ui.Style {
+        font: if is_open { font_semibold(11.5) } else { font_medium(11.5) }
+        color: .Some(if is_open { p.accent } else { p.ink_soft })
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }) { mut v =>
+        v.on_click(.ToggleMenu { id })
+        v.text("${key}_t", label, txt_st)
+    }
+}
+
+priv fn os_mod() -> str {
+    if std.os.macos() { "⌘" } else { "Ctrl+" }
+}
+
+priv fn os_shift_mod() -> str {
+    if std.os.macos() { "⇧⌘" } else { "Ctrl+Shift+" }
+}
+
+priv fn os_opt() -> str {
+    if std.os.macos() { "⌥" } else { "Alt+" }
+}
+
+priv fn os_reveal_label() -> str {
+    if std.os.macos() {
+        "Reveal in Finder"
+    } else if std.os.windows() {
+        "Reveal in Explorer"
+    } else {
+        "Reveal in File Manager"
+    }
+}
+
+/// Main editor menu bar (`File`, `Edit`, `Selection`, `Search`, `View`, `Language` + Five Pens + `Settings`).
+priv fn draw_menu_bar(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    s: bloodpad.model.EditorState,
+) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.titlebar_bg)
+        pad: ui.Insets.xy(10.0, 2.0)
+        clip_children: true
+    })
+    let mkey = os_mod()
+    v.row("menu_bar", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, justify: .SpaceBetween, align: .Center, style: bar_st }) { mut v =>
+        v.row("mb_left", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+            draw_menu_trigger(mut v, p, "m_file", "File", .File, s.open_menu)
+            draw_menu_trigger(mut v, p, "m_edit", "Edit", .Edit, s.open_menu)
+            draw_menu_trigger(mut v, p, "m_sel", "Selection", .Selection, s.open_menu)
+            draw_menu_trigger(mut v, p, "m_search", "Search", .Search, s.open_menu)
+            draw_menu_trigger(mut v, p, "m_view", "View", .View, s.open_menu)
+            draw_menu_trigger(mut v, p, "m_lang", "Language", .Language, s.open_menu)
+        }
+        v.row("mb_right", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            // Notepad++ / Five-Pens persistent highlighter chips (click to mark caret word or toggle off)
+            v.row("mb_pens", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                v.text("mb_pl", "Pens", v.style(ui.Style { font: font_medium(10.5), color: .Some(p.muted) }))
+                for pi in 0u64..5u64 {
+                    let active_tok = if pi < s.pens.len() { s.pens[pi].clone() } else { "" }
+                    let is_on = !active_tok.is_empty()
+                    let bcol = bloodpad.theme.pen_badge_color(pi)
+                    let pst = v.style(ui.Style {
+                        bg: .Some(if is_on { bcol } else { bcol.with_alpha(0.18) })
+                        hover_bg: .Some(bcol.with_alpha(0.85))
+                        border_w: 1.0
+                        border: .Some(bcol.with_alpha(if is_on { 1.0 } else { 0.45 }))
+                        radius: 4.0
+                        pad: ui.Insets.xy(5.0, 1.5)
+                    })
+                    let ptxt = if is_on { "${pi + 1u64} ${ui.tokens.fit(active_tok, 10, .Right)}" } else { "${pi + 1u64}" }
+                    v.row("pen_$pi", ui.Box { w: .Hug, h: .Hug, align: .Center, style: pst }) { mut v =>
+                        v.on_click(.MarkPenAtCursor { pen: pi })
+                        v.text("pent_$pi", ptxt, v.style(ui.Style {
+                            font: font_mono(10.0)
+                            color: .Some(if is_on { ui.Color.srgb(18, 20, 24, 1.0) } else { p.ink_soft })
+                        }))
+                    }
+                }
+            }
+            draw_tb_sep(mut v, p, "mb_psep")
+            draw_tb_btn(mut v, p, "mb_settings", "gearshape.fill", "Settings (${mkey},)", s.modal is .Settings, .OpenSettings)
+        }
+    }
+}
+
+/// Renders one menu item row inside a dropdown menu overlay (supports dimmed disabled state).
+priv fn draw_menu_item_when(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    key: str,
+    label: str,
+    shortcut: str,
+    checked: bool,
+    enabled: bool,
+    move msg: bloodpad.model.Msg,
+) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(if enabled { p.accent_soft } else { ui.Color.clear() })
+        radius: 5.0
+        pad: ui.Insets.xy(10.0, 5.0)
+    })
+    let lbl_col = if enabled { p.ink } else { p.muted.with_alpha(0.48) }
+    let sc_col = if enabled { p.muted } else { p.muted.with_alpha(0.35) }
+    let lbl_st = v.style(ui.Style { font: font_sans(12.0), color: .Some(lbl_col) })
+    let sc_st = v.style(ui.Style { font: font_mono(10.5), color: .Some(sc_col) })
+    let chk_st = v.style(ui.Style { font: font_semibold(11.5), color: .Some(if enabled { p.accent } else { p.muted.with_alpha(0.45) }) })
+
+    v.row(key, ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 14.0, style: row_st }) { mut v =>
+        if enabled {
+            v.on_click(move msg)
+        }
+        v.row("${key}_l", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+            v.text_box("${key}_c", if checked { "✓" } else { " " }, .Fixed { pt: 12.0 }, .Hug, chk_st)
+            v.text("${key}_t", label, lbl_st)
+        }
+        if !shortcut.is_empty() {
+            v.text("${key}_k", shortcut, sc_st)
+        }
+    }
+}
+
+/// Renders one enabled clickable item row inside a dropdown menu overlay.
+priv fn draw_menu_item(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    key: str,
+    label: str,
+    shortcut: str,
+    checked: bool,
+    move msg: bloodpad.model.Msg,
+) {
+    draw_menu_item_when(mut v, p, key, label, shortcut, checked, true, move msg)
+}
+
+priv fn draw_menu_divider(mut v: ui.View<bloodpad.model.Msg>, p: bloodpad.theme.Palette, key: str) {
+    v.rect(key, ui.Box {
+        w: .Fill
+        h: .Fixed { pt: 1.0 }
+        style: v.style(ui.Style { bg: .Some(p.hairline) })
+    })
+}
+
+/// Floating high-opacity dropdown menu overlay anchored cleanly below the active menu bar item.
+priv fn draw_menu_overlay(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    s: bloodpad.model.EditorState,
+) {
+    if s.open_menu is .None { return }
+
+    let left_pad: f32 = match s.open_menu {
+        .None => 10.0
+        .File => 10.0
+        .Edit => 48.0
+        .Selection => 88.0
+        .Search => 158.0
+        .View => 214.0
+        .Language => 260.0
+    }
+    let layer_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        overlay: true
+        blocks_input: true
+        pad: ui.Insets { left: left_pad, top: 64.0, right: 0.0, bottom: 0.0 }
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.modal_bg)
+        border_w: 1.0
+        border: .Some(p.border_strong)
+        radius: 8.0
+        pad: ui.Insets.all(6.0)
+        shadow_blur: 20.0
+        shadow_dy: 6.0
+        shadow_alpha: if p.is_light { 0.18 } else { 0.52 }
+    })
+    let sec_lbl_st = v.style(ui.Style {
+        font: font_semibold(10.0)
+        color: .Some(p.muted)
+        pad: ui.Insets.xy(10.0, 3.0)
+    })
+
+    let mk = os_mod()
+    let smk = os_shift_mod()
+    let ok = os_opt()
+    let has_doc = !s.tabs.is_empty() && s.active_tab < s.tabs.len()
+    let has_file = has_doc && !s.tabs[s.active_tab].path.is_empty()
+    let is_paged = has_doc && s.tabs[s.active_tab].buf.is_paged()
+    let has_text = has_doc && s.tabs[s.active_tab].buf.total_bytes > 0u64
+    let multi_line = has_doc && s.tabs[s.active_tab].buf.total_lines > 1u64
+    let can_edit = has_doc && !s.tabs[s.active_tab].read_only
+    let can_edit_mem = can_edit && !is_paged
+    let has_sel = active_has_selection(s)
+    let (cur_ln, _) = if has_doc {
+        s.tabs[s.active_tab].buf.offset_to_line_col(s.tabs[s.active_tab].cursor)
+    } else {
+        (0u64, 0u64)
+    }
+    let can_move_up = can_edit && cur_ln > 0u64
+    let can_move_dn = can_edit && (cur_ln + 1u64 < s.tabs[s.active_tab].buf.total_lines)
+    let has_undo = can_edit && !s.tabs[s.active_tab].buf.undo_stack.is_empty()
+    let has_redo = can_edit && !s.tabs[s.active_tab].buf.redo_stack.is_empty()
+    let has_bms = has_doc && !s.tabs[s.active_tab].bookmarks.is_empty()
+    let has_extra = has_doc && !s.tabs[s.active_tab].extra_carets.is_empty()
+    let has_pen = for pi in 0u64..s.pens.len() {
+        if !s.pens[pi].is_empty() { break true }
+    } else {
+        false
+    }
+    let has_query = has_doc && !s.find_query.is_empty()
+    let has_macro = !s.macro_last_lua.is_empty() && !s.macro_recording
+    let can_fold = has_doc && s.settings.code_folding
+    let has_folds = can_fold && !s.tabs[s.active_tab].fold_ranges.is_empty()
+    let has_folded = can_fold && !s.tabs[s.active_tab].folded_starts.is_empty()
+    v.col("menu_overlay", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .Start, style: layer_st }) { mut v =>
+        v.on_click(.CloseMenu)
+        v.col("menu_card", ui.Box { w: .Fixed { pt: 282.0 }, h: .Hug, gap: 2.0, style: card_st }) { mut v =>
+            v.on_click(.Noop)
+            match s.open_menu {
+                .None => {}
+                .File => {
+                    draw_menu_item(mut v, p, "mf_new", "New File", "${mk}N", false, .NewTab)
+                    draw_menu_item(mut v, p, "mf_open", "Open…", "${mk}O", false, .RequestOpenFile)
+                    draw_menu_item_when(mut v, p, "mf_reopen", "Reopen Closed Tab", "${smk}T", false, !s.closed_tabs.is_empty(), .ReopenClosedTab)
+                    draw_menu_divider(mut v, p, "mf_d_rec")
+                    v.text("mf_rec_hdr", "OPEN RECENT", sec_lbl_st)
+                    if s.recent_files.len() > 0u64 {
+                        let lim = if s.recent_files.len() > 8u64 { 8u64 } else { s.recent_files.len() }
+                        for ri in 0u64..lim {
+                            let rp = s.recent_files[ri].clone()
+                            draw_menu_item(mut v, p, "mf_r_$ri", ui.tokens.fit(bloodpad.state.basename_of(rp), 28, .Middle), "", false, .RequestOpenRecent { path: rp })
+                        }
+                        draw_menu_item(mut v, p, "mf_rec_clr", "Clear Recent Files", "", false, .ClearRecentFiles)
+                    } else {
+                        v.text("mf_rec_none", "No recent files", v.style(ui.Style { font: font_sans(11.0), color: .Some(p.muted), pad: ui.Insets.xy(24.0, 3.0) }))
+                    }
+                    draw_menu_divider(mut v, p, "mf_d1")
+                    draw_menu_item_when(mut v, p, "mf_save", "Save", "${mk}S", false, can_edit, .RequestSave)
+                    draw_menu_item_when(mut v, p, "mf_saveas", "Save As…", "${smk}S", false, has_doc, .RequestSaveAs)
+                    draw_menu_item_when(mut v, p, "mf_saveall", "Save All", "", false, has_doc, .RequestSaveAll)
+                    draw_menu_item_when(mut v, p, "mf_reload", "Reload from Disk", "", false, has_file, .RequestReload)
+                    draw_menu_item_when(mut v, p, "mf_rename", "Rename File…", "", false, has_doc, .OpenRenameFile { idx: s.active_tab })
+                    draw_menu_item(mut v, p, "mf_ws_open", "Open Folder as Workspace…", "", false, .RequestOpenWorkspaceFolder)
+                    draw_menu_item_when(mut v, p, "mf_trash", "Move to Trash", "", false, has_file, .RequestTrashTab { idx: s.active_tab })
+                    draw_menu_item_when(mut v, p, "mf_summary", "Document Summary…", "", false, has_doc, .OpenDocumentSummary)
+                    draw_menu_item_when(mut v, p, "mf_reveal", os_reveal_label(), "", false, has_file, .RequestRevealInFinder)
+                    draw_menu_divider(mut v, p, "mf_d2")
+                    draw_menu_item(mut v, p, "mf_discard_sess", "Discard Session & Start Fresh", "", false, .RequestDiscardSession)
+                    draw_menu_item(mut v, p, "mf_50mb", "Generate 50 MiB Demo Log…", "", false, .RequestGenerateLargeDemo)
+                    draw_menu_divider(mut v, p, "mf_d3")
+                    draw_menu_item_when(mut v, p, "mf_close", "Close", "${mk}W", false, has_doc, .CloseTab { idx: s.active_tab })
+                    draw_menu_item_when(mut v, p, "mf_close_oth", "Close Other Tabs", "", false, s.tabs.len() > 1u64, .CloseOtherTabs)
+                    draw_menu_item_when(mut v, p, "mf_close_all", "Close All Tabs", "", false, has_doc, .CloseAllTabs)
+                    draw_menu_divider(mut v, p, "mf_d4")
+                    draw_menu_item(mut v, p, "mf_prefs", "Settings…", "${mk},", false, .OpenSettings)
+                    let can_upd_chk = bloodpad.model.has_embedded_update_keys() && !(s.update_status is .Checking { .. }) && !(s.update_status is .Staging { .. })
+                    draw_menu_item_when(mut v, p, "mf_upd", "Check for Updates…", "", false, can_upd_chk, .RequestUpdateCheck)
+                    draw_menu_item(mut v, p, "mf_about", "About BloodPad", "", false, .OpenAbout)
+                }
+                .Edit => {
+                    draw_menu_item_when(mut v, p, "me_undo", "Undo", "${mk}Z", false, has_undo, .Undo)
+                    draw_menu_item_when(mut v, p, "me_redo", "Redo", "${smk}Z", false, has_redo, .Redo)
+                    draw_menu_divider(mut v, p, "me_d1")
+                    draw_menu_item_when(mut v, p, "me_cut", "Cut", "${mk}X", false, can_edit && has_sel, .RequestCut)
+                    draw_menu_item_when(mut v, p, "me_copy", "Copy", "${mk}C", false, has_doc && has_sel, .RequestCopy)
+                    draw_menu_item_when(mut v, p, "me_paste", "Paste", "${mk}V", false, can_edit, .RequestPaste)
+                    draw_menu_divider(mut v, p, "me_d2")
+                    draw_menu_item_when(mut v, p, "me_dup", "Duplicate Line", "${mk}D", false, can_edit, .DuplicateLine)
+                    draw_menu_item_when(mut v, p, "me_del", "Delete Line", "${smk}K", false, can_edit, .DeleteLine)
+                    draw_menu_item_when(mut v, p, "me_up", "Move Line Up", "${ok}↑", false, can_move_up, .MoveLineUp)
+                    draw_menu_item_when(mut v, p, "me_dn", "Move Line Down", "${ok}↓", false, can_move_dn, .MoveLineDown)
+                    draw_menu_item_when(mut v, p, "me_cmt", "Toggle Line Comment", "${mk}/", false, can_edit, .ToggleLineComment)
+                    draw_menu_divider(mut v, p, "me_d3")
+                    draw_menu_item_when(mut v, p, "me_ind", "Indent", "Tab", false, can_edit, .InsertTab)
+                    draw_menu_item_when(mut v, p, "me_out", "Outdent", "Shift+Tab", false, can_edit, .OutdentLine)
+                    draw_menu_item_when(mut v, p, "me_trim", "Trim Trailing Whitespace", "", false, can_edit_mem && has_text, .TrimTrailingWhitespace)
+                    draw_menu_item_when(mut v, p, "me_sort", "Sort Lines Ascending", "", false, can_edit_mem && multi_line, .SortLinesAsc)
+                    draw_menu_item_when(mut v, p, "me_sortd", "Sort Lines Descending", "", false, can_edit_mem && multi_line, .TransformLines { op: .SortDesc })
+                    draw_menu_item_when(mut v, p, "me_sortna", "Sort Lines Numerically (Asc)", "", false, can_edit_mem && multi_line, .TransformLines { op: .SortNumericAsc })
+                    draw_menu_item_when(mut v, p, "me_sortnd", "Sort Lines Numerically (Desc)", "", false, can_edit_mem && multi_line, .TransformLines { op: .SortNumericDesc })
+                    draw_menu_item_when(mut v, p, "me_dedup", "Remove Duplicate Lines", "", false, can_edit_mem && multi_line, .TransformLines { op: .RemoveDuplicates })
+                    draw_menu_item_when(mut v, p, "me_cdedup", "Remove Consecutive Duplicates", "", false, can_edit_mem && multi_line, .TransformLines { op: .RemoveConsecutiveDuplicates })
+                    draw_menu_item_when(mut v, p, "me_remp", "Remove Empty Lines", "", false, can_edit_mem && multi_line, .TransformLines { op: .RemoveEmptyLines })
+                    draw_menu_item_when(mut v, p, "me_rws", "Remove Whitespace-Only Lines", "", false, can_edit_mem && multi_line, .TransformLines { op: .RemoveWhitespaceOnlyLines })
+                    draw_menu_item_when(mut v, p, "me_join", "Join Lines", "", false, can_edit_mem && multi_line, .TransformLines { op: .JoinLines })
+                    draw_menu_item_when(mut v, p, "me_rev", "Reverse Line Order", "", false, can_edit_mem && multi_line, .TransformLines { op: .ReverseLines })
+                    draw_menu_divider(mut v, p, "me_dcase")
+                    draw_menu_item_when(mut v, p, "me_upper", "UPPERCASE", "", false, can_edit_mem && has_sel, .TransformCase { op: .Upper })
+                    draw_menu_item_when(mut v, p, "me_lower", "lowercase", "", false, can_edit_mem && has_sel, .TransformCase { op: .Lower })
+                    draw_menu_item_when(mut v, p, "me_title", "Title Case", "", false, can_edit_mem && has_sel, .TransformCase { op: .Title })
+                    draw_menu_item_when(mut v, p, "me_inv", "Invert Case", "", false, can_edit_mem && has_sel, .TransformCase { op: .Invert })
+                    draw_menu_divider(mut v, p, "me_d4")
+                    let cur_eol: bloodpad.buffer.EolMode = if has_doc { s.tabs[s.active_tab].buf.eol } else { .Lf }
+                    draw_menu_item_when(mut v, p, "me_lf", "Convert EOL to LF (Unix)", "", has_doc && (cur_eol is .Lf), can_edit_mem, .SetEol { eol: .Lf })
+                    draw_menu_item_when(mut v, p, "me_crlf", "Convert EOL to CRLF (Win)", "", has_doc && (cur_eol is .CrLf), can_edit_mem, .SetEol { eol: .CrLf })
+                    let ro_menu = has_doc && s.tabs[s.active_tab].read_only
+                    draw_menu_item_when(mut v, p, "me_ro", "Read-Only Lock", "", ro_menu, has_doc, .ToggleReadOnly)
+                    draw_menu_item_when(mut v, p, "me_enc", "Encoding…", "", false, has_doc, .OpenEncodingPicker)
+                    draw_menu_divider(mut v, p, "me_dmacro")
+                    draw_menu_item_when(mut v, p, "me_mrec", if s.macro_recording { "Stop Recording Macro (Lua)" } else { "Start Recording Macro (Lua)" }, "${smk}R", s.macro_recording, s.macro_recording || can_edit_mem, .ToggleMacroRecording)
+                    draw_menu_item_when(mut v, p, "me_mplay", "Playback Last Macro", "${smk}P", false, can_edit_mem && has_macro, .PlayLastMacro)
+                    draw_menu_item_when(mut v, p, "me_mmul", "Run Macro Multiple Times…", "", false, can_edit_mem && has_macro, .OpenRunMacroModal)
+                    draw_menu_item_when(mut v, p, "me_msave", "Save Last Macro as Lua…", "", false, has_macro, .OpenSaveMacroModal)
+                    draw_menu_item_when(mut v, p, "me_mopen", "Open Last Macro in Tab", "", false, has_macro, .OpenLastMacroInTab)
+                    draw_menu_item_when(mut v, p, "me_mrun", "Run Current Buffer as Lua", "", false, can_edit_mem && has_text, .RunCurrentBufferAsLua)
+                }
+                .Selection => {
+                    draw_menu_item_when(mut v, p, "ms_all", "Select All", "${mk}A", false, has_text, .SelectAll)
+                    draw_menu_item_when(mut v, p, "ms_line", "Select Current Line", "${mk}L", false, has_doc, .SelectLine)
+                    draw_menu_item_when(mut v, p, "ms_word", "Expand Selection to Word", "", false, has_doc, .ExpandSelectionToWord)
+                    draw_menu_item_when(mut v, p, "ms_next_occ", "Select Next Occurrence", "${mk}D", false, has_doc, .SelectNextOccurrence)
+                    draw_menu_item_when(mut v, p, "ms_clr_mc", "Clear Extra Carets", "Esc", false, has_extra, .ClearExtraCarets)
+                    draw_menu_divider(mut v, p, "ms_d1")
+                    draw_menu_item_when(mut v, p, "ms_lhome", "Select to Line Start", "${smk}←", false, has_doc, .MoveLineHome { extend: true })
+                    draw_menu_item_when(mut v, p, "ms_lend", "Select to Line End", "${smk}→", false, has_doc, .MoveLineEnd { extend: true })
+                    draw_menu_item_when(mut v, p, "ms_dstart", "Select to Start of File", "${smk}↑", false, has_doc, .MoveDocStart { extend: true })
+                    draw_menu_item_when(mut v, p, "ms_dend", "Select to End of File", "${smk}↓", false, has_doc, .MoveDocEnd { extend: true })
+                    draw_menu_divider(mut v, p, "ms_d2")
+                    draw_menu_item_when(mut v, p, "ms_br", "Jump to Matching Bracket", "${mk}M", false, has_doc, .JumpToMatchingBracket)
+                    draw_menu_divider(mut v, p, "ms_d3")
+                    draw_menu_item_when(mut v, p, "ms_bm", "Toggle Bookmark", "${mk}F2", false, has_doc, .ToggleBookmarkAtCursor)
+                    draw_menu_item_when(mut v, p, "ms_bmn", "Next Bookmark", "F2", false, has_bms, .NextBookmark)
+                    draw_menu_item_when(mut v, p, "ms_bmp", "Previous Bookmark", "Shift+F2", false, has_bms, .PrevBookmark)
+                    draw_menu_item_when(mut v, p, "ms_bmc", "Clear All Bookmarks", "", false, has_bms, .ClearBookmarks)
+                    draw_menu_item_when(mut v, p, "ms_bmcp", "Copy Bookmarked Lines", "", false, has_bms, .CopyBookmarkedLines)
+                    draw_menu_item_when(mut v, p, "ms_bmct", "Cut Bookmarked Lines", "", false, can_edit_mem && has_bms, .CutBookmarkedLines)
+                    draw_menu_item_when(mut v, p, "ms_bmrm", "Remove Bookmarked Lines", "", false, can_edit_mem && has_bms, .RemoveBookmarkedLines)
+                    draw_menu_item_when(mut v, p, "ms_bmru", "Remove Unmarked Lines", "", false, can_edit_mem && has_bms, .RemoveUnmarkedLines)
+                    draw_menu_item_when(mut v, p, "ms_bminv", "Invert Bookmarks", "", false, has_doc, .InvertBookmarks)
+                    draw_menu_divider(mut v, p, "ms_d4")
+                    draw_menu_item_when(mut v, p, "ms_p1", "Mark Token — Pen 1 (Amber)", "${mk}1", s.pens.len() > 0u64 && !s.pens[0].is_empty(), has_doc, .MarkPenAtCursor { pen: 0u64 })
+                    draw_menu_item_when(mut v, p, "ms_p2", "Mark Token — Pen 2 (Coral)", "${mk}2", s.pens.len() > 1u64 && !s.pens[1].is_empty(), has_doc, .MarkPenAtCursor { pen: 1u64 })
+                    draw_menu_item_when(mut v, p, "ms_p3", "Mark Token — Pen 3 (Sky)", "${mk}3", s.pens.len() > 2u64 && !s.pens[2].is_empty(), has_doc, .MarkPenAtCursor { pen: 2u64 })
+                    draw_menu_item_when(mut v, p, "ms_p4", "Mark Token — Pen 4 (Mint)", "${mk}4", s.pens.len() > 3u64 && !s.pens[3].is_empty(), has_doc, .MarkPenAtCursor { pen: 3u64 })
+                    draw_menu_item_when(mut v, p, "ms_p5", "Mark Token — Pen 5 (Violet)", "${mk}5", s.pens.len() > 4u64 && !s.pens[4].is_empty(), has_doc, .MarkPenAtCursor { pen: 4u64 })
+                    draw_menu_item_when(mut v, p, "ms_pc", "Clear All Highlighter Pens", "", false, has_doc && has_pen, .ClearAllPens)
+                }
+                .Search => {
+                    draw_menu_item_when(mut v, p, "mr_find", "Find…", "${mk}F", s.find_open && !s.replace_open && (s.find_scope is .ActiveTab), has_doc, .OpenFind { with_replace: false })
+                    draw_menu_item_when(mut v, p, "mr_repl", "Replace…", "${mk}H", s.find_open && s.replace_open, has_doc, .OpenFind { with_replace: true })
+                    draw_menu_item_when(mut v, p, "mr_tabs", "Find in All Open Tabs…", "${smk}F", s.find_open && (s.find_scope is .OpenTabs), has_doc, .OpenFindInTabs)
+                    draw_menu_item(mut v, p, "mr_files", "Find in Files…", "", s.find_open && (s.find_scope is .InFiles), .OpenFindInFiles)
+                    draw_menu_item_when(mut v, p, "mr_inc", "Incremental Search", if std.os.macos() { "⌃⌥I" } else { "Ctrl+Alt+I" }, s.inc_search_open, has_doc, .OpenIncrementalSearch)
+                    draw_menu_item_when(mut v, p, "mr_next", "Find Next", "", false, has_query, .FindNext)
+                    draw_menu_item_when(mut v, p, "mr_prev", "Find Previous", "", false, has_query, .FindPrev)
+                    draw_menu_item_when(mut v, p, "mr_mark", "Bookmark All Matching Lines", "", false, has_query, .BookmarkAllMatches)
+                    draw_menu_item(mut v, p, "mr_draw", "Search Results Drawer", "", s.search_drawer_open, .ToggleSearchDrawer)
+                    draw_menu_divider(mut v, p, "mr_d1")
+                    draw_menu_item_when(mut v, p, "mr_goto", "Go to Line…", "${mk}G", false, has_doc, .OpenGoToLine)
+                    draw_menu_divider(mut v, p, "mr_d2")
+                    draw_menu_item_when(mut v, p, "mr_case", "Match Case (Aa)", "", s.find_opts.case_sensitive, has_doc, .ToggleFindCase)
+                    draw_menu_item_when(mut v, p, "mr_word", "Whole Word (\\b)", "", s.find_opts.whole_word, has_doc, .ToggleFindWholeWord)
+                    draw_menu_item_when(mut v, p, "mr_ext", "Extended (\\n \\r \\t \\xNN)", "", s.find_opts.use_extended, has_doc, .ToggleFindExtended)
+                    draw_menu_item_when(mut v, p, "mr_re", "Regular Expression (.*)", "", s.find_opts.use_regex, has_doc, .ToggleFindRegex)
+                }
+                .View => {
+                    draw_menu_item(mut v, p, "mv_pal", "Command Palette…", "${mk}K", false, .OpenCommandPalette)
+                    draw_menu_item(mut v, p, "mv_wsbar", "Workspace Sidebar", "${mk}B", s.workspace.open, .ToggleWorkspaceSidebar)
+                    draw_menu_item_when(mut v, p, "mv_outline", "Symbol Outline", "${smk}O", s.outline_open, has_doc, .ToggleOutlineSidebar)
+                    draw_menu_divider(mut v, p, "mv_d0")
+                    draw_menu_item(mut v, p, "mv_wrap", "Word Wrap", "", s.word_wrap, .ToggleWordWrap)
+                    draw_menu_item(mut v, p, "mv_ws", "Show Whitespace & EOL", "", s.show_whitespace, .ToggleWhitespace)
+                    draw_menu_item(mut v, p, "mv_map", "Show Minimap", "", s.show_minimap, .ToggleMinimap)
+                    draw_menu_item(mut v, p, "mv_ln", "Show Line Numbers", "", s.settings.show_line_numbers, .ToggleShowLineNumbers)
+                    draw_menu_item(mut v, p, "mv_hl", "Highlight Current Line", "", s.settings.highlight_current_line, .ToggleHighlightCurrentLine)
+                    draw_menu_item(mut v, p, "mv_sb", "Show Status Bar", "", s.settings.show_status_bar, .ToggleShowStatusBar)
+                    let tail_m_on = has_doc && s.tabs[s.active_tab].tail_mode
+                    draw_menu_item_when(mut v, p, "mv_tail", "Monitoring (Tail -f)", "", tail_m_on, has_file, .ToggleTailMode)
+                    draw_menu_divider(mut v, p, "mv_dsplit")
+                    draw_menu_item_when(mut v, p, "mv_split", "Toggle Side-by-Side Split View", "${mk}\\", s.split_open, has_doc, .ToggleSplitView)
+                    draw_menu_item_when(mut v, p, "mv_sclone", "Clone Tab to Right Split", "", false, has_doc, .CloneTabToSplit { idx: s.active_tab })
+                    draw_menu_item_when(mut v, p, "mv_ssv", "Split: Sync Vertical Scroll", "", s.split_sync_v, has_doc && s.split_open, .ToggleSplitSyncV)
+                    draw_menu_item_when(mut v, p, "mv_ssh", "Split: Sync Horizontal Scroll", "", s.split_sync_h, has_doc && s.split_open, .ToggleSplitSyncH)
+                    draw_menu_divider(mut v, p, "mv_dfold")
+                    draw_menu_item_when(mut v, p, "mv_ftog", "Toggle Fold at Line", "${smk}[", false, can_fold, .ToggleFoldAtCursor)
+                    draw_menu_item_when(mut v, p, "mv_fall", "Fold All", "", false, has_folds, .FoldAll)
+                    draw_menu_item_when(mut v, p, "mv_ufall", "Unfold All", "", false, has_folded, .UnfoldAll)
+                    draw_menu_item_when(mut v, p, "mv_fl1", "Fold Level 1", "", false, has_folds, .FoldLevel { level: 1u64 })
+                    draw_menu_item_when(mut v, p, "mv_fl2", "Fold Level 2", "", false, has_folds, .FoldLevel { level: 2u64 })
+                    draw_menu_divider(mut v, p, "mv_d1")
+                    draw_menu_item(mut v, p, "mv_zin", "Zoom In", "${mk}=", false, .ZoomIn)
+                    draw_menu_item(mut v, p, "mv_zout", "Zoom Out", "${mk}-", false, .ZoomOut)
+                    draw_menu_item(mut v, p, "mv_zrst", "Reset Zoom (13.5 pt)", "${mk}0", false, .ZoomReset)
+                    draw_menu_divider(mut v, p, "mv_d2")
+                    draw_menu_item_when(mut v, p, "mv_sc", "Inspect Syntax Scope…", "", false, has_doc, .OpenScopeInspector)
+                    draw_menu_item(mut v, p, "mv_dt", "Developer Tools", if std.os.macos() { "⌥⌘I" } else { "Ctrl+Shift+I" }, s.devtools_open, .ToggleDevTools)
+                    draw_menu_item(mut v, p, "mv_th", "Cycle Theme (${s.theme.label()})", "", false, .CycleTheme)
+                }
+                .Language => {
+                    let active_g = if s.active_tab < s.tabs.len() { s.tabs[s.active_tab].grammar_idx } else { 0u64 }
+                    for gi in 0u64..s.grammars.len() {
+                        draw_menu_item_when(
+                            mut v,
+                            p,
+                            "ml_g_$gi",
+                            s.grammars[gi].name,
+                            s.grammars[gi].scope_name,
+                            has_doc && gi == active_g,
+                            has_doc,
+                            .SelectGrammar { idx: gi },
+                        )
+                    }
+                    draw_menu_divider(mut v, p, "ml_d1")
+                    draw_menu_item(mut v, p, "ml_load", "Load Syntax Grammar…", "", false, .RequestLoadGrammar)
+                }
+            }
+        }
+    }
+}
+
+/// Floating Notepad++-style Find & Replace bar docked at top of editor pane (with integrated Five-Pens mark chips).
+priv fn draw_find_bar(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    s: bloodpad.model.EditorState,
+) {
+    if !s.find_open || s.active_tab >= s.tabs.len() { return }
+    let tab = s.tabs[s.active_tab]
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.panel_bg)
+        border_w: 1.0
+        border: .Some(p.border_strong)
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 8.0)
+        shadow_blur: 14.0
+        shadow_dy: 4.0
+        shadow_alpha: if p.is_light { 0.14 } else { 0.42 }
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(p.input_bg)
+        border_w: 1.0
+        border: .Some(p.hairline)
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        font: font_mono(12.0)
+        color: .Some(p.ink)
+    })
+    let spec = ui.FieldSpec {
+        w: .Fixed { pt: 210.0 }
+        h: .Fixed { pt: 26.0 }
+        font: .Some(font_mono(12.0))
+        style: field_st
+    }
+    let lbl_st = v.style(ui.Style { font: font_semibold(11.0), color: .Some(p.muted) })
+
+    let count_text = if !tab.find_error.is_empty() {
+        tab.find_error.clone()
+    } else if s.find_query.is_empty() {
+        "Type to search"
+    } else if tab.find_hits.len() == 0u64 {
+        "0 matches"
+    } else if tab.find_truncated {
+        "${tab.find_active_idx + 1u64} / ${tab.find_hits.len()}+"
+    } else {
+        "${tab.find_active_idx + 1u64} / ${tab.find_hits.len()}"
+    }
+    let count_color = if !tab.find_error.is_empty() {
+        p.syn_error
+    } else if tab.find_hits.len() > 0u64 {
+        p.accent
+    } else {
+        p.muted
+    }
+
+    let wrap_st = v.style(ui.Style {
+        bg: .Some(p.toolbar_bg)
+        pad: ui.Insets.xy(12.0, 6.0)
+    })
+
+    v.row("find_dock", ui.Box { w: .Fill, h: .Hug, justify: .End, style: wrap_st }) { mut v =>
+        v.col("find_card", ui.Box { w: .Hug, h: .Hug, gap: 6.0, style: bar_st }) { mut v =>
+            let is_multi_scope = !(s.find_scope is .ActiveTab)
+            v.row("find_row1", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                draw_tb_btn(mut v, p, "f_repl_tog", if s.replace_open { "chevron.down" } else { "chevron.right" }, "", s.replace_open, .OpenFind { with_replace: !s.replace_open })
+                v.text_box("f_lbl", "Find", .Fixed { pt: 40.0 }, .Fixed { pt: 16.0 }, lbl_st)
+                v.field("find_input", "Find query", s.find_query, spec) { move txt => .SetFindQuery { text: move txt } }
+                v.on_key(.Enter, ui.Mods {}, if is_multi_scope { .RunMultiSearch } else { .FindNext })
+                v.on_key(.Enter, ui.Mods { shift: true }, .FindPrev)
+                v.on_key(.Escape, ui.Mods {}, .CloseFind)
+                draw_text_pill(mut v, p, "f_case", "Aa", s.find_opts.case_sensitive, .ToggleFindCase)
+                draw_text_pill(mut v, p, "f_word", "\\b", s.find_opts.whole_word, .ToggleFindWholeWord)
+                draw_text_pill(mut v, p, "f_ext", "\\n", s.find_opts.use_extended, .ToggleFindExtended)
+                draw_text_pill(mut v, p, "f_re", ".*", s.find_opts.use_regex, .ToggleFindRegex)
+                draw_tb_sep(mut v, p, "f_ssep")
+                draw_text_pill(mut v, p, "f_sc_tab", "Tab", s.find_scope is .ActiveTab, .SetFindScope { scope: .ActiveTab })
+                draw_text_pill(mut v, p, "f_sc_open", "Open Tabs", s.find_scope is .OpenTabs, .SetFindScope { scope: .OpenTabs })
+                draw_text_pill(mut v, p, "f_sc_files", "Files", s.find_scope is .InFiles, .SetFindScope { scope: .InFiles })
+                draw_text_pill(mut v, p, "f_mark_all", "Mark All", false, .BookmarkAllMatches)
+                if is_multi_scope {
+                    draw_text_pill(mut v, p, "f_run_multi", "Search", true, .RunMultiSearch)
+                } else {
+                    v.text_box("f_cnt", count_text, .Fixed { pt: 78.0 }, .Hug, v.style(ui.Style { font: font_mono(11.0), color: .Some(count_color) }))
+                    draw_tb_btn(mut v, p, "f_prev", "chevron.up", "", false, .FindPrev)
+                    draw_tb_btn(mut v, p, "f_next", "chevron.down", "", false, .FindNext)
+                }
+                draw_tb_sep(mut v, p, "f_psep")
+                v.row("f_pens", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                    for pi in 0u64..5u64 {
+                        let active_tok = if pi < s.pens.len() { s.pens[pi].clone() } else { "" }
+                        let is_on = !active_tok.is_empty()
+                        let bcol = bloodpad.theme.pen_badge_color(pi)
+                        let pst = v.style(ui.Style {
+                            bg: .Some(if is_on { bcol } else { bcol.with_alpha(0.18) })
+                            hover_bg: .Some(bcol.with_alpha(0.85))
+                            border_w: 1.0
+                            border: .Some(bcol.with_alpha(if is_on { 1.0 } else { 0.45 }))
+                            radius: 4.0
+                            pad: ui.Insets.xy(5.0, 2.0)
+                        })
+                        v.row("fpen_$pi", ui.Box { w: .Hug, h: .Hug, align: .Center, style: pst }) { mut v =>
+                            v.on_click(.MarkPenAtCursor { pen: pi })
+                            v.text("fpent_$pi", "${pi + 1u64}", v.style(ui.Style {
+                                font: font_mono(10.0)
+                                color: .Some(if is_on { ui.Color.srgb(18, 20, 24, 1.0) } else { p.ink_soft })
+                            }))
+                        }
+                    }
+                }
+                draw_tb_btn(mut v, p, "f_close", "xmark", "", false, .CloseFind)
+            }
+            if s.find_scope is .InFiles {
+                let dir_spec = ui.FieldSpec {
+                    w: .Fixed { pt: 290.0 }
+                    h: .Fixed { pt: 26.0 }
+                    font: .Some(font_mono(11.5))
+                    style: field_st
+                }
+                let glob_spec = ui.FieldSpec {
+                    w: .Fixed { pt: 150.0 }
+                    h: .Fixed { pt: 26.0 }
+                    font: .Some(font_mono(11.5))
+                    style: field_st
+                }
+                v.row("find_row_files", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    v.rect("rf_spacer", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 1.0 } })
+                    v.text_box("rf_dlbl", "Folder", .Fixed { pt: 40.0 }, .Fixed { pt: 16.0 }, lbl_st)
+                    v.field("search_dir_input", "/path/to/folder", s.search_dir, dir_spec) { move txt => .SetSearchDir { text: move txt } }
+                    v.on_key(.Enter, ui.Mods {}, .RunMultiSearch)
+                    v.on_key(.Escape, ui.Mods {}, .CloseFind)
+                    draw_text_pill(mut v, p, "rf_browse", "Browse…", false, .RequestPickSearchFolder)
+                    v.text_box("rf_glbl", "Filter", .Fixed { pt: 36.0 }, .Fixed { pt: 16.0 }, lbl_st)
+                    v.field("search_glob_input", "*.blood;*.ts", s.search_glob, glob_spec) { move txt => .SetSearchGlob { text: move txt } }
+                    v.on_key(.Enter, ui.Mods {}, .RunMultiSearch)
+                    v.on_key(.Escape, ui.Mods {}, .CloseFind)
+                }
+            }
+            if s.replace_open && (s.find_scope is .ActiveTab) {
+                v.row("find_row2", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    v.rect("r_spacer", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 1.0 } })
+                    v.text_box("r_lbl", "Replace", .Fixed { pt: 52.0 }, .Fixed { pt: 16.0 }, lbl_st)
+                    v.field("repl_input", "Replacement", s.replace_text, spec) { move txt => .SetReplaceText { text: move txt } }
+                    draw_tb_btn(mut v, p, "r_one", "arrow.right.arrow.left", "Replace", false, .ReplaceCurrent)
+                    draw_tb_btn(mut v, p, "r_all", "arrow.triangle.2.circlepath", "Replace All", false, .ReplaceAll)
+                }
+            }
+        }
+    }
+}
+
+/// Welcoming Home / Start Page shown when no document tabs are open.
+priv fn draw_home_view(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    s: bloodpad.model.EditorState,
+) {
+    let mk = os_mod()
+    let smk = if std.os.macos() { "⇧⌘" } else { "Ctrl+Shift+" }
+    let bg_col = if p.is_gpu_fancy { p.editor_bg.with_alpha(0.35) } else { p.editor_bg }
+    let wrap_st = v.style(ui.Style {
+        bg: .Some(bg_col)
+        pad: ui.Insets.xy(28.0, 28.0)
+        clip_children: true
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.modal_bg.with_alpha(if p.is_gpu_fancy { 0.86 } else { 0.96 }))
+        border_w: 1.0
+        border: .Some(p.border_strong)
+        radius: 10.0
+        pad: ui.Insets.all(16.0)
+        shadow_blur: 18.0
+        shadow_dy: 6.0
+        shadow_alpha: if p.is_light { 0.08 } else { 0.34 }
+    })
+    let act_st = v.style(ui.Style {
+        bg: .Some(p.toolbar_bg.with_alpha(0.60))
+        hover_bg: .Some(p.accent_soft)
+        border_w: 1.0
+        border: .Some(p.hairline)
+        radius: 7.0
+        pad: ui.Insets.xy(12.0, 8.0)
+    })
+    let kbd_st = v.style(ui.Style {
+        bg: .Some(p.editor_bg)
+        border_w: 1.0
+        border: .Some(p.hairline)
+        radius: 4.0
+        pad: ui.Insets.xy(6.0, 2.0)
+    })
+    let chip_st = v.style(ui.Style {
+        bg: .Some(p.accent_soft)
+        border_w: 1.0
+        border: .Some(p.accent.with_alpha(0.45))
+        corners: .Capsule
+        pad: ui.Insets.xy(9.0, 3.0)
+    })
+    let sec_st = v.style(ui.Style { font: font_semibold(12.5), color: .Some(p.ink) })
+    let lbl_st = v.style(ui.Style { font: font_semibold(12.0), color: .Some(p.ink) })
+    let sub_st = v.style(ui.Style { font: font_sans(11.5), color: .Some(p.muted) })
+    let kbd_txt = v.style(ui.Style { font: font_mono(10.5), color: .Some(p.muted) })
+    let chip_txt = v.style(ui.Style { font: font_mono(10.5), color: .Some(p.accent) })
+
+    v.row("editor_body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        if s.workspace.open && !s.workspace.root_path.is_empty() {
+            draw_workspace_sidebar(mut v, p, s)
+            draw_v_splitter(mut v, p, "ws_splitter", 2u8, s.drag_splitter == 2u8, false)
+        }
+        v.col("home_view", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center, style: wrap_st }) { mut v =>
+            let max_w: f32 = if s.viewport_w > 920.0 { 780.0 } else if s.viewport_w > 640.0 { s.viewport_w - 100.0 } else { 540.0 }
+            v.col("home_inner", ui.Box { w: .Fixed { pt: max_w }, h: .Hug, gap: 18.0 }) { mut v =>
+                // Hero header
+                v.row("home_hero", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 12.0 }) { mut v =>
+                    v.row("home_hl", ui.Box { w: .Hug, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                        sf_icon(mut v, "home_logo", "doc.text.fill", 28.0, p.accent)
+                        v.col("home_ht", ui.Box { w: .Hug, h: .Hug, gap: 3.0 }) { mut v =>
+                            v.text("home_name", "BloodPad", v.style(ui.Style { font: font_semibold(22.0), color: .Some(p.ink) }))
+                            v.text("home_sub", "Native Pure-Blood Code Editor · v${bloodpad.model.APP_VERSION} (${bloodpad.model.BUILD_TOOLCHAIN})", sub_st)
+                        }
+                    }
+                    v.row("home_chips", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        v.row("hc_1", ui.Box { w: .Hug, h: .Hug, style: chip_st }) { mut v => v.text("hc_1t", "64K Paged LRU", chip_txt) }
+                        v.row("hc_2", ui.Box { w: .Hug, h: .Hug, style: chip_st }) { mut v => v.text("hc_2t", "${s.grammars.len()} Grammars", chip_txt) }
+                        v.row("hc_3", ui.Box { w: .Hug, h: .Hug, style: chip_st }) { mut v => v.text("hc_3t", "Lua 5.1 Macros", chip_txt) }
+                    }
+                }
+
+                // 2-Column fixed-height Start + Recent body (zero layout jump regardless of recent count)
+                v.row("home_cols", ui.Box { w: .Fill, h: .Fixed { pt: 332.0 }, gap: 16.0, align: .Start }) { mut v =>
+                    // Left column: Suggested Actions
+                    v.col("home_actions", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: card_st }) { mut v =>
+                        v.text("ha_hdr", "Start & Suggested Actions", sec_st)
+                        v.row("ha_new", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: act_st }) { mut v =>
+                            v.on_click(.NewTab)
+                            v.row("ha_new_l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                sf_icon(mut v, "ha_new_i", "doc.badge.plus", 13.0, p.accent)
+                                v.text("ha_new_t", "New File", lbl_st)
+                            }
+                            v.row("ha_new_k", ui.Box { w: .Hug, h: .Hug, style: kbd_st }) { mut v => v.text("ha_new_kt", "${mk}N", kbd_txt) }
+                        }
+                        v.row("ha_open", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: act_st }) { mut v =>
+                            v.on_click(.RequestOpenFile)
+                            v.row("ha_open_l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                sf_icon(mut v, "ha_open_i", "folder", 13.0, p.accent)
+                                v.text("ha_open_t", "Open File…", lbl_st)
+                            }
+                            v.row("ha_open_k", ui.Box { w: .Hug, h: .Hug, style: kbd_st }) { mut v => v.text("ha_open_kt", "${mk}O", kbd_txt) }
+                        }
+                        v.row("ha_ws", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: act_st }) { mut v =>
+                            v.on_click(.RequestOpenWorkspaceFolder)
+                            v.row("ha_ws_l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                sf_icon(mut v, "ha_ws_i", "folder.fill", 13.0, p.accent)
+                                v.text("ha_ws_t", "Open Folder as Workspace…", lbl_st)
+                            }
+                            v.row("ha_ws_k", ui.Box { w: .Hug, h: .Hug, style: kbd_st }) { mut v => v.text("ha_ws_kt", "${mk}B", kbd_txt) }
+                        }
+                        v.row("ha_pal", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: act_st }) { mut v =>
+                            v.on_click(.OpenCommandPalette)
+                            v.row("ha_pal_l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                sf_icon(mut v, "ha_pal_i", "magnifyingglass", 13.0, p.accent)
+                                v.text("ha_pal_t", "Command Palette…", lbl_st)
+                            }
+                            v.row("ha_pal_k", ui.Box { w: .Hug, h: .Hug, style: kbd_st }) { mut v => v.text("ha_pal_kt", "${mk}K", kbd_txt) }
+                        }
+                        if !s.closed_tabs.is_empty() {
+                            v.row("ha_reopen", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: act_st }) { mut v =>
+                                v.on_click(.ReopenClosedTab)
+                                v.row("ha_ro_l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                    sf_icon(mut v, "ha_ro_i", "arrow.uturn.backward", 13.0, p.accent)
+                                    v.text("ha_ro_t", "Reopen Closed Tab", lbl_st)
+                                }
+                                v.row("ha_ro_k", ui.Box { w: .Hug, h: .Hug, style: kbd_st }) { mut v => v.text("ha_ro_kt", "${smk}T", kbd_txt) }
+                            }
+                        }
+                        v.row("ha_set", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: act_st }) { mut v =>
+                            v.on_click(.OpenSettings)
+                            v.row("ha_set_l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                sf_icon(mut v, "ha_set_i", "paintpalette.fill", 13.0, p.accent)
+                                v.text("ha_set_t", "Themes & Settings…", lbl_st)
+                            }
+                            v.row("ha_set_k", ui.Box { w: .Hug, h: .Hug, style: kbd_st }) { mut v => v.text("ha_set_kt", "${mk},", kbd_txt) }
+                        }
+                        v.row("ha_50mb", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: act_st }) { mut v =>
+                            v.on_click(.RequestGenerateLargeDemo)
+                            v.row("ha_50_l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                sf_icon(mut v, "ha_50_i", "externaldrive.fill", 13.0, p.paged_badge)
+                                v.text("ha_50_t", "Open 50 MiB Paged Demo Log", lbl_st)
+                            }
+                            v.text("ha_50_k", "64K LRU", v.style(ui.Style { font: font_mono(10.0), color: .Some(p.paged_badge) }))
+                        }
+                    }
+
+                    // Right column: Recent Files (fixed-height scrollable list)
+                    v.col("home_recents", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: card_st }) { mut v =>
+                        v.row("hr_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                            v.text("hr_t", "Recent Files", sec_st)
+                            if !s.recent_files.is_empty() {
+                                draw_text_pill(mut v, p, "hr_clr", "Clear", false, .ClearRecentFiles)
+                            }
+                        }
+                        if s.recent_files.is_empty() {
+                            v.col("hr_empty_box", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center, gap: 6.0 }) { mut v =>
+                                sf_icon(mut v, "hr_emp_ico", "clock", 22.0, p.muted.with_alpha(0.65))
+                                v.text("hr_empty", "No recent files yet.", lbl_st)
+                                v.text("hr_empty_sub", "Drop any file onto this window or click Open File…", sub_st)
+                            }
+                        } else {
+                            v.scroll("hr_scroll", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                                v.col("hr_list", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                                    let lim = if s.recent_files.len() > 12u64 { 12u64 } else { s.recent_files.len() }
+                                    for ri in 0u64..lim {
+                                        let rp = s.recent_files[ri].clone()
+                                        let base = bloodpad.state.basename_of(rp)
+                                        let dir_opt: Option<str> = try { .Some(std.path.parent(rp)?) } catch { NotFound => .None }
+                                        let dir_s = match dir_opt {
+                                            .Some(d) => ui.tokens.fit(d, 40, .Left)
+                                            .None => ""
+                                        }
+                                        v.col("hr_item_$ri", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: act_st }) { mut v =>
+                                            v.on_click(.RequestOpenRecent { path: move rp })
+                                            v.text("hr_n_$ri", ui.tokens.fit(base, 36, .Middle), lbl_st)
+                                            if !dir_s.is_empty() {
+                                                v.text("hr_p_$ri", dir_s, v.style(ui.Style { font: font_mono(10.0), color: .Some(p.muted) }))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Full-width anchored About strip below both cards (never shifts vertically)
+                v.row("home_about", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 16.0, style: card_st }) { mut v =>
+                    v.col("hab_l", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                        v.row("hab_lh", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                            v.text("hab_t", "About BloodPad", sec_st)
+                            v.text("hab_th", "Theme: ${s.theme.label()}", v.style(ui.Style { font: font_mono(11.0), color: .Some(p.accent) }))
+                            v.text("hab_os", if std.os.macos() { "macOS · Metal 2×" } else if std.os.windows() { "Windows · D3D12" } else { "Linux · Vulkan" }, v.style(ui.Style { font: font_mono(11.0), color: .Some(p.muted) }))
+                        }
+                        v.text("hab_desc", "Fast, zero-bloat Notepad++-inspired code editor built in 100% pure Blood with hardware GPU rendering, multi-cursor, split view, code folding, and sandboxed Lua macros.", sub_st)
+                    }
+                    draw_text_pill(mut v, p, "hab_more", "About…", false, .OpenAbout)
+                }
+            }
+        }
+    }
+}
+
+/// Slim bottom Incremental Search Bar (`Ctrl+Alt+I` / `⌃⌥I`) docked above the status bar.
+priv fn draw_incremental_search_bar(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    s: bloodpad.model.EditorState,
+) {
+    if !s.inc_search_open { return }
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.toolbar_bg)
+        pad: ui.Insets.xy(10.0, 4.0)
+    })
+    let inp_border = if s.inc_search_not_found { p.syn_error.with_alpha(0.85) } else { p.accent.with_alpha(0.75) }
+    let inp_st = v.style(ui.Style {
+        bg: .Some(p.input_bg)
+        border_w: 1.0
+        border: .Some(inp_border)
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 3.0)
+        font: font_mono(12.0)
+        color: .Some(p.ink)
+    })
+    let inp_spec = ui.FieldSpec {
+        w: .Fixed { pt: 260.0 }
+        h: .Fixed { pt: 24.0 }
+        font: .Some(font_mono(12.0))
+        style: inp_st
+    }
+    let cnt_lbl = if s.inc_search_query.is_empty() {
+        "Type to jump…"
+    } else if s.inc_search_not_found {
+        "0 matches"
+    } else {
+        "${s.inc_search_match_idx + 1u64} / ${s.inc_search_match_total}"
+    }
+    let cnt_col = if s.inc_search_not_found { p.syn_error } else { p.muted }
+
+    v.rect("inc_top_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.border_strong) }) })
+    v.row("inc_search_bar", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, justify: .SpaceBetween, align: .Center, gap: 8.0, style: bar_st }) { mut v =>
+        v.row("inc_l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            sf_icon(mut v, "inc_ico", "magnifyingglass", 12.0, p.accent)
+            v.text("inc_lbl", "Incremental:", v.style(ui.Style { font: font_semibold(11.5), color: .Some(p.ink_soft) }))
+            v.field("inc_search_input", "Jump as you type…", s.inc_search_query, inp_spec) { move txt => .SetIncSearchQuery { text: move txt } }
+            v.on_key(.Enter, ui.Mods {}, .IncSearchNext)
+            v.on_key(.Enter, ui.Mods { shift: true }, .IncSearchPrev)
+            v.on_key(.Escape, ui.Mods {}, .CloseIncrementalSearch { restore_origin: false })
+            draw_tb_btn(mut v, p, "inc_prev", "chevron.up", "", false, .IncSearchPrev)
+            draw_tb_btn(mut v, p, "inc_next", "chevron.down", "", false, .IncSearchNext)
+            draw_text_pill(mut v, p, "inc_case", "Aa", s.inc_search_case, .ToggleIncSearchCase)
+            draw_text_pill(mut v, p, "inc_hl", "Highlight All", s.inc_search_highlight_all, .ToggleIncSearchHighlightAll)
+            v.text("inc_cnt", cnt_lbl, v.style(ui.Style { font: font_mono(11.0), color: .Some(cnt_col) }))
+        }
+        draw_tb_btn(mut v, p, "inc_close", "xmark", "", false, .CloseIncrementalSearch { restore_origin: false })
+    }
+}
+
+/// Collapsible bottom Search Results Drawer for Find in All Open Tabs and Find in Files.
+priv fn draw_search_results_drawer(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    s: bloodpad.model.EditorState,
+) {
+    if !s.search_drawer_open { return }
+    let drawer_st = v.style(ui.Style {
+        bg: .Some(p.panel_bg)
+        clip_children: true
+    })
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(p.toolbar_bg)
+        pad: ui.Insets.xy(12.0, 0.0)
+    })
+    let hdr_title_st = v.style(ui.Style { font: font_semibold(10.5), color: .Some(p.ink) })
+    let q_badge_st = v.style(ui.Style {
+        bg: .Some(p.accent_soft)
+        border_w: 1.0
+        border: .Some(p.accent.with_alpha(0.45))
+        radius: 4.0
+        pad: ui.Insets.xy(6.0, 1.5)
+    })
+    let q_txt_st = v.style(ui.Style { font: font_mono(10.5), color: .Some(p.accent) })
+    let meta_st = v.style(ui.Style {
+        font: font_mono(10.5)
+        color: .Some(if !s.search_drawer_error.is_empty() { p.syn_error } else { p.muted })
+    })
+    let grp_row_st = v.style(ui.Style {
+        bg: .Some(p.toolbar_bg.with_alpha(0.55))
+        hover_bg: .Some(p.tab_hover_bg)
+        pad: ui.Insets.xy(10.0, 4.0)
+    })
+    let grp_title_st = v.style(ui.Style { font: font_semibold(11.5), color: .Some(p.ink) })
+    let grp_path_st = v.style(ui.Style { font: font_mono(10.0), color: .Some(p.muted) })
+    let cnt_pill_st = v.style(ui.Style {
+        bg: .Some(p.accent_soft)
+        corners: .Capsule
+        pad: ui.Insets.xy(6.0, 1.0)
+    })
+    let cnt_txt_st = v.style(ui.Style { font: font_mono(10.0), color: .Some(p.accent) })
+    let loc_st = v.style(ui.Style { font: font_mono(10.5), color: .Some(p.muted) })
+    let pre_txt_st = v.style(ui.Style { font: font_mono(11.5), color: .Some(p.ink_soft) })
+    let hit_hl_st = v.style(ui.Style {
+        bg: .Some(p.match_active_bg)
+        radius: 3.0
+        pad: ui.Insets.xy(2.0, 0.5)
+    })
+    let hit_hl_txt = v.style(ui.Style { font: font_semibold(11.5), color: .Some(p.ink) })
+
+    let summary_str = if !s.search_drawer_error.is_empty() {
+        s.search_drawer_error.clone()
+    } else if s.search_drawer_total == 0u64 {
+        if s.search_drawer_query.is_empty() {
+            "Run Find in Open Tabs or Find in Files"
+        } else {
+            "0 matches (${s.search_drawer_files} file(s) scanned)"
+        }
+    } else {
+        let cap_s = if s.search_drawer_truncated { "+" } else { "" }
+        "${s.search_drawer_total}${cap_s} match(es) in ${s.search_drawer_groups.len()} file(s)"
+    }
+
+    let sr_drag = s.drag_splitter == 1u8
+    let sr_split_st = v.style(ui.Style {
+        bg: .Some(if sr_drag { p.accent.with_alpha(0.32) } else { p.panel_bg })
+        hover_bg: .Some(p.accent.with_alpha(0.22))
+    })
+    v.col("sr_splitter", ui.Box { w: .Fill, h: .Fixed { pt: 5.0 }, justify: .Center, align: .Center, style: sr_split_st }) { mut v =>
+        v.on_drag { ev =>
+            match ev.kind {
+                .Start => .Some(.SplitterDragStart { target: 1u8 })
+                .Move => .Some(.SplitterDragMove { target: 1u8, delta: ev.dy })
+                .End | .Cancel => .Some(.SplitterDragEnd)
+            }
+        }
+        v.rect("sr_split_line", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: 1.0 }
+            style: v.style(ui.Style { bg: .Some(if sr_drag { p.accent } else { p.border_strong }) })
+        })
+    }
+    v.col("search_drawer", ui.Box { w: .Fill, h: .Fixed { pt: s.search_drawer_h }, gap: 0.0, style: drawer_st }) { mut v =>
+        v.on_key(.Up, ui.Mods {}, .SearchDrawerMoveSelection { delta: -1 })
+        v.on_key(.Down, ui.Mods {}, .SearchDrawerMoveSelection { delta: 1 })
+        v.on_key(.Enter, ui.Mods {}, .SearchDrawerActivateSelected)
+        v.on_key(.Escape, ui.Mods {}, .CloseSearchDrawer)
+
+        v.row("sr_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, justify: .SpaceBetween, align: .Center, style: hdr_st }) { mut v =>
+            v.row("sr_hdr_l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                sf_icon(mut v, "sr_ico", "magnifyingglass", 11.5, p.accent)
+                v.text("sr_title", "SEARCH RESULTS", hdr_title_st)
+                if !s.search_drawer_query.is_empty() {
+                    v.row("sr_qpill", ui.Box { w: .Hug, h: .Hug, style: q_badge_st }) { mut v =>
+                        v.text("sr_qt", ui.tokens.fit(s.search_drawer_query, 32, .Right), q_txt_st)
+                    }
+                }
+                v.text("sr_meta", summary_str, meta_st)
+            }
+            v.row("sr_hdr_r", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                if s.search_drawer_total > 0u64 {
+                    draw_tb_btn(mut v, p, "sr_prev", "chevron.up", "", false, .SearchDrawerMoveSelection { delta: -1 })
+                    draw_tb_btn(mut v, p, "sr_next", "chevron.down", "", false, .SearchDrawerMoveSelection { delta: 1 })
+                } else {
+                    let dis_st = v.style(ui.Style { pad: ui.Insets.xy(6.0, 4.0) })
+                    v.row("sr_prev", ui.Box { w: .Hug, h: .Hug, align: .Center, style: dis_st }) { mut v =>
+                        sf_icon(mut v, "sr_prev_ic", "chevron.up", 12.0, p.muted.with_alpha(0.38))
+                    }
+                    v.row("sr_next", ui.Box { w: .Hug, h: .Hug, align: .Center, style: dis_st }) { mut v =>
+                        sf_icon(mut v, "sr_next_ic", "chevron.down", 12.0, p.muted.with_alpha(0.38))
+                    }
+                }
+                draw_tb_btn(mut v, p, "sr_close", "xmark", "", false, .CloseSearchDrawer)
+            }
+        }
+        v.rect("sr_hdr_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+
+        let body_h = if s.search_drawer_h > 34.0 { s.search_drawer_h - 31.0 } else { 80.0 }
+        v.scroll("sr_scroll", ui.Box { w: .Fill, h: .Fixed { pt: body_h } }) { mut v =>
+            v.col("sr_list", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                if s.search_drawer_groups.is_empty() {
+                    v.text("sr_empty", "No search results to display.", v.style(ui.Style { font: font_sans(12.0), color: .Some(p.muted), pad: ui.Insets.xy(14.0, 14.0) }))
+                } else {
+                    let flat_i: u64 = 0u64
+                    let rendered_rows: u64 = 0u64
+                    for gi in 0u64..s.search_drawer_groups.len() {
+                        if rendered_rows >= 300u64 { break }
+                        let grp = s.search_drawer_groups[gi]
+                        v.row("sr_grp_$gi", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: grp_row_st }) { mut v =>
+                            v.on_click(.ToggleSearchGroup { group_idx: gi })
+                            v.row("sr_gl_$gi", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                v.text("sr_gc_$gi", if grp.collapsed { "▸" } else { "▾" }, v.style(ui.Style { font: font_mono(11.0), color: .Some(p.muted) }))
+                                v.text("sr_gt_$gi", ui.tokens.fit(grp.title, 48, .Middle), grp_title_st)
+                                if !grp.path.is_empty() && grp.path != grp.title {
+                                    v.text("sr_gp_$gi", ui.tokens.fit(grp.path, 60, .Left), grp_path_st)
+                                }
+                            }
+                            v.row("sr_gcnt_$gi", ui.Box { w: .Hug, h: .Hug, style: cnt_pill_st }) { mut v =>
+                                v.text("sr_gct_$gi", "${grp.hits.len()}", cnt_txt_st)
+                            }
+                        }
+                        rendered_rows += 1u64
+                        if grp.collapsed { continue }
+
+                        for hi in 0u64..grp.hits.len() {
+                            if rendered_rows >= 300u64 { break }
+                            let hit = grp.hits[hi]
+                            let is_sel = flat_i == s.search_drawer_selected
+                            let hit_row_st = v.style(ui.Style {
+                                bg: .Some(if is_sel { p.accent_soft } else { ui.Color.clear() })
+                                hover_bg: .Some(p.tab_hover_bg)
+                                pad: ui.Insets.xy(18.0, 3.0)
+                            })
+                            v.row("sr_hit_${gi}_${hi}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: hit_row_st }) { mut v =>
+                                v.on_click(.SearchDrawerJumpTo { group_idx: gi, hit_idx: hi })
+                                v.rect("sr_bar_${gi}_${hi}", ui.Box { w: .Fixed { pt: 2.5 }, h: .Fixed { pt: 14.0 }, style: v.style(ui.Style { bg: .Some(if is_sel { p.accent } else { ui.Color.clear() }), radius: 1.0 }) })
+                                v.text_box("sr_loc_${gi}_${hi}", "${hit.line + 1u64}:${hit.col + 1u64}", .Fixed { pt: 64.0 }, .Fixed { pt: 16.0 }, loc_st)
+                                let ptxt = hit.preview
+                                let plen = ptxt.len()
+                                let mlo = if hit.preview_match_lo <= plen { ptxt.floor_char_boundary(hit.preview_match_lo) } else { plen }
+                                let mhi = if hit.preview_match_hi <= plen && hit.preview_match_hi >= mlo { ptxt.floor_char_boundary(hit.preview_match_hi) } else { mlo }
+                                v.row("sr_pv_${gi}_${hi}", ui.Box { w: .Hug, h: .Hug, gap: 0.0, align: .Center }) { mut v =>
+                                    if mlo > 0u64 {
+                                        let bv: view str = ptxt[0u64..mlo]
+                                        v.text("sr_pb_${gi}_${hi}", bv.to_owned(), pre_txt_st)
+                                    }
+                                    if mhi > mlo {
+                                        let mv: view str = ptxt[mlo..mhi]
+                                        v.row("sr_pmw_${gi}_${hi}", ui.Box { w: .Hug, h: .Hug, style: hit_hl_st }) { mut v =>
+                                            v.text("sr_pm_${gi}_${hi}", mv.to_owned(), hit_hl_txt)
+                                        }
+                                    }
+                                    if mhi < plen {
+                                        let av: view str = ptxt[mhi..plen]
+                                        v.text("sr_pa_${gi}_${hi}", av.to_owned(), pre_txt_st)
+                                    }
+                                }
+                            }
+                            flat_i += 1u64
+                            rendered_rows += 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Notepad++-style Bottom Status Bar with live TextMate scope inspector, file length/lines,
+/// paged-mode indicator, cursor Ln/Col/Sel, EOL mode, UTF-8, and INS/OVR.
+priv fn draw_status_bar(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    s: bloodpad.model.EditorState,
+) {
+    if s.active_tab >= s.tabs.len() {
+        let bar_st = v.style(ui.Style {
+            bg: .Some(p.statusbar_bg)
+            pad: ui.Insets.xy(10.0, 0.0)
+            clip_children: true
+        })
+        let item_st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(p.tab_hover_bg)
+            radius: 4.0
+            pad: ui.Insets.xy(6.0, 3.0)
+        })
+        let muted_st = v.style(ui.Style { font: font_mono(10.5), color: .Some(p.muted) })
+        let accent_st = v.style(ui.Style { font: font_semibold(11.0), color: .Some(p.accent) })
+        v.rect("sb_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+        v.row("status_bar", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, justify: .SpaceBetween, align: .Center, gap: 8.0, style: bar_st }) { mut v =>
+            v.row("sb_left", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("sb_home", "BloodPad Home", accent_st)
+                v.text("sb_home_n", "0 open tabs", muted_st)
+                if !s.status_toast.is_empty() {
+                    v.text("sb_toast", ui.tokens.fit(s.status_toast, 48, .Right), muted_st)
+                }
+            }
+            v.row("sb_right", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.row("sb_theme", ui.Box { w: .Hug, h: .Hug, align: .Center, style: item_st }) { mut v =>
+                    v.on_click(.OpenSettings)
+                    v.text("sb_th_t", s.theme.label(), muted_st)
+                }
+                v.row("sb_about", ui.Box { w: .Hug, h: .Hug, align: .Center, style: item_st }) { mut v =>
+                    v.on_click(.OpenAbout)
+                    v.text("sb_ab_t", "v${bloodpad.model.APP_VERSION}", muted_st)
+                }
+            }
+        }
+        return
+    }
+    let tab = s.tabs[s.active_tab]
+    let (cur_ln, cur_col) = tab.buf.offset_to_line_col(tab.cursor)
+    let (sel_lo, sel_hi) = bloodpad.state.selection_range(tab)
+    let sel_bytes = if sel_hi > sel_lo { sel_hi - sel_lo } else { 0u64 }
+
+    let g_name = if tab.grammar_idx < s.grammars.len() { s.grammars[tab.grammar_idx].name.clone() } else { "Plain Text" }
+    let g_scope = if !tab.cursor_scope.is_empty() { tab.cursor_scope.clone() } else { "text.plain" }
+
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.statusbar_bg)
+        pad: ui.Insets.xy(10.0, 0.0)
+        clip_children: true
+    })
+    let item_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.tab_hover_bg)
+        radius: 4.0
+        pad: ui.Insets.xy(6.0, 3.0)
+    })
+    let txt_st = v.style(ui.Style { font: font_mono(11.0), color: .Some(p.ink_soft) })
+    let accent_st = v.style(ui.Style { font: font_semibold(11.0), color: .Some(p.accent) })
+    let muted_st = v.style(ui.Style { font: font_mono(10.5), color: .Some(p.muted) })
+    let paged_st = v.style(ui.Style {
+        bg: .Some(p.paged_badge.with_alpha(0.18))
+        border_w: 1.0
+        border: .Some(p.paged_badge.with_alpha(0.55))
+        corners: .Capsule
+        pad: ui.Insets.xy(6.0, 1.5)
+    })
+    let paged_txt_st = v.style(ui.Style { font: font_semibold(10.0), color: .Some(p.paged_badge) })
+
+    v.rect("sb_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+    v.row("status_bar", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, justify: .SpaceBetween, align: .Center, gap: 8.0, style: bar_st }) { mut v =>
+        // Left: Grammar picker + live scope + Paged 64K badge + active highlighter pens + toast
+        v.row("sb_left", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.row("sb_lang", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, style: item_st }) { mut v =>
+                v.on_click(.OpenLanguagePicker)
+                v.text("sb_gname", g_name, accent_st)
+            }
+            v.row("sb_scope", ui.Box { w: .Hug, h: .Hug, align: .Center, style: item_st }) { mut v =>
+                v.on_click(.OpenScopeInspector)
+                v.text("sb_sc_t", ui.tokens.fit(g_scope, 30, .Right), muted_st)
+            }
+            if tab.buf.is_paged() {
+                v.row("sb_paged", ui.Box { w: .Hug, h: .Hug, align: .Center, style: paged_st }) { mut v =>
+                    v.text("sb_pg_t", "PAGED 64K · ${tab.buf.cached_pages()}pg", paged_txt_st)
+                }
+            }
+            if s.macro_recording {
+                let rec_col = ui.Color.srgb(235, 58, 74, 1.0)
+                let rec_st = v.style(ui.Style {
+                    bg: .Some(rec_col.with_alpha(0.20))
+                    border_w: 1.0
+                    border: .Some(rec_col.with_alpha(0.75))
+                    corners: .Capsule
+                    pad: ui.Insets.xy(7.0, 1.5)
+                })
+                v.row("sb_macro_rec", ui.Box { w: .Hug, h: .Hug, align: .Center, style: rec_st }) { mut v =>
+                    v.on_click(.ToggleMacroRecording)
+                    v.text("sb_mrec_t", "● REC (${s.macro_steps.len()})", v.style(ui.Style { font: font_semibold(10.0), color: .Some(rec_col) }))
+                }
+            }
+            for pi in 0u64..5u64 {
+                if pi < s.pens.len() && !s.pens[pi].is_empty() {
+                    let bcol = bloodpad.theme.pen_badge_color(pi)
+                    let pst = v.style(ui.Style {
+                        bg: .Some(bcol)
+                        hover_bg: .Some(bcol.with_alpha(0.82))
+                        corners: .Capsule
+                        pad: ui.Insets.xy(6.0, 1.5)
+                    })
+                    v.row("sb_pen_$pi", ui.Box { w: .Hug, h: .Hug, align: .Center, style: pst }) { mut v =>
+                        v.on_click(.MarkPenAtCursor { pen: pi })
+                        v.text("sb_pent_$pi", "${pi + 1u64} ${ui.tokens.fit(s.pens[pi], 10, .Right)}", v.style(ui.Style {
+                            font: font_mono(10.0)
+                            color: .Some(ui.Color.srgb(18, 20, 24, 1.0))
+                        }))
+                    }
+                }
+            }
+            if !s.status_toast.is_empty() && s.viewport_w >= 1040.0 {
+                v.text("sb_toast", ui.tokens.fit(s.status_toast, 42, .Right), muted_st)
+            }
+        }
+
+        // Right: Interactive quick controls (Live Tail, Whitespace, Zoom, length/lines, Go to Line, EOL, UTF-8, INS/OVR)
+        v.row("sb_right", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            if !tab.path.is_empty() {
+                let tail_bg = if tab.tail_mode {
+                    if tab.tail_pinned { p.accent_soft } else { p.dirty_dot.with_alpha(0.18) }
+                } else {
+                    ui.Color.clear()
+                }
+                let tail_fg = if tab.tail_mode {
+                    if tab.tail_pinned { p.accent } else { p.dirty_dot }
+                } else {
+                    p.muted
+                }
+                let tail_st = v.style(ui.Style {
+                    bg: .Some(tail_bg)
+                    hover_bg: .Some(p.tab_hover_bg)
+                    border_w: if tab.tail_mode { 1.0 } else { 0.0 }
+                    border: .Some(if tab.tail_mode { tail_fg.with_alpha(0.45) } else { ui.Color.clear() })
+                    radius: 4.0
+                    pad: ui.Insets.xy(5.0, 2.0)
+                })
+                v.row("sb_tail", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: tail_st }) { mut v =>
+                    v.on_click(.ToggleTailMode)
+                    sf_icon(mut v, "sb_tail_ico", "eye", 11.0, tail_fg)
+                    if tab.tail_mode {
+                        let tlbl = if tab.tail_pinned { "TAIL" } else { "TAIL · PAUSED" }
+                        v.text("sb_tail_t", tlbl, v.style(ui.Style { font: font_semibold(9.5), color: .Some(tail_fg) }))
+                    }
+                }
+            }
+            let ws_st = v.style(ui.Style {
+                bg: .Some(if s.show_whitespace { p.accent_soft } else { ui.Color.clear() })
+                hover_bg: .Some(p.tab_hover_bg)
+                radius: 4.0
+                pad: ui.Insets.xy(5.0, 2.0)
+            })
+            v.row("sb_ws", ui.Box { w: .Hug, h: .Hug, align: .Center, style: ws_st }) { mut v =>
+                v.on_click(.ToggleWhitespace)
+                v.text("sb_ws_t", "¶", v.style(ui.Style { font: font_mono(11.0), color: .Some(if s.show_whitespace { p.accent } else { p.muted }) }))
+            }
+            v.row("sb_zoom", ui.Box { w: .Hug, h: .Hug, gap: 1.0, align: .Center }) { mut v =>
+                v.row("sb_zout", ui.Box { w: .Hug, h: .Hug, align: .Center, style: item_st }) { mut v =>
+                    v.on_click(.ZoomOut)
+                    v.text("sb_zout_t", "−", muted_st)
+                }
+                v.row("sb_zval", ui.Box { w: .Hug, h: .Hug, align: .Center, style: item_st }) { mut v =>
+                    v.on_click(.ZoomReset)
+                    v.text("sb_zval_t", "${s.font_pt.to_u64()}pt", muted_st)
+                }
+                v.row("sb_zin", ui.Box { w: .Hug, h: .Hug, align: .Center, style: item_st }) { mut v =>
+                    v.on_click(.ZoomIn)
+                    v.text("sb_zin_t", "+", muted_st)
+                }
+            }
+            v.rect("sb_d0", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 12.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+            if s.viewport_w >= 1060.0 {
+                let len_s = bloodpad.state.format_u64_commas(tab.buf.total_bytes)
+                let lines_s = bloodpad.state.format_u64_commas(tab.buf.total_lines)
+                v.text("sb_len", "length : $len_s   lines : $lines_s", txt_st)
+                v.rect("sb_d1", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 12.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+            }
+            let caret_n = 1u64 + tab.extra_carets.len()
+            let pos_s = if caret_n > 1u64 {
+                "Ln ${cur_ln + 1u64}, Col ${cur_col + 1u64} · ${caret_n} carets"
+            } else if sel_bytes > 0u64 {
+                "Ln ${cur_ln + 1u64}, Col ${cur_col + 1u64}  Sel $sel_bytes"
+            } else {
+                "Ln ${cur_ln + 1u64}, Col ${cur_col + 1u64}"
+            }
+            v.row("sb_pos", ui.Box { w: .Hug, h: .Hug, style: item_st }) { mut v =>
+                v.on_click(.OpenGoToLine)
+                v.text("sb_pos_t", pos_s, txt_st)
+            }
+            v.rect("sb_d2", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 12.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+            v.row("sb_eol", ui.Box { w: .Hug, h: .Hug, style: item_st }) { mut v =>
+                v.on_click(.CycleEol)
+                v.text("sb_eol_t", tab.buf.eol.label(), txt_st)
+            }
+            v.row("sb_enc", ui.Box { w: .Hug, h: .Hug, style: item_st }) { mut v =>
+                v.on_click(.OpenEncodingPicker)
+                v.text("sb_enc_t", tab.buf.encoding.label(), txt_st)
+            }
+            let ro_st = v.style(ui.Style {
+                bg: .Some(if tab.read_only { p.dirty_dot.with_alpha(0.18) } else { ui.Color.clear() })
+                hover_bg: .Some(p.tab_hover_bg)
+                border_w: if tab.read_only { 1.0 } else { 0.0 }
+                border: .Some(if tab.read_only { p.dirty_dot.with_alpha(0.55) } else { ui.Color.clear() })
+                radius: 4.0
+                pad: ui.Insets.xy(5.0, 2.0)
+            })
+            v.row("sb_ro", ui.Box { w: .Hug, h: .Hug, style: ro_st }) { mut v =>
+                v.on_click(.ToggleReadOnly)
+                v.text("sb_ro_t", if tab.read_only { "RO" } else { "RW" }, v.style(ui.Style {
+                    font: font_semibold(10.5)
+                    color: .Some(if tab.read_only { p.dirty_dot } else { p.muted })
+                }))
+            }
+            v.row("sb_ins", ui.Box { w: .Hug, h: .Hug, style: item_st }) { mut v =>
+                v.on_click(.ToggleOvertype)
+                v.text("sb_ins_t", if s.overtype { "OVR" } else { "INS" }, txt_st)
+            }
+        }
+    }
+}

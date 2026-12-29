@@ -1,0 +1,1019 @@
+namespace bloodpad.config
+
+/// Persisted JSON schema stored in `~/.config/bloodpad/settings.json` (macOS/Linux)
+/// or `%APPDATA%\bloodpad\settings.json` (Windows).
+@derive(std.Json, Eq)
+pub struct PersistedSettings {
+    pub theme: str = "obsidian-dark"
+    pub font_pt_tenths: u64 = 135u64
+    pub font_family: str = ""
+    pub font_weight: u8 = 0u8
+    pub font_ligatures: bool = true
+    pub word_wrap: bool = false
+    pub show_whitespace: bool = false
+    pub show_minimap: bool = true
+    pub show_line_numbers: bool = true
+    pub highlight_current_line: bool = true
+    pub highlight_selection_occurrences: bool = true
+    pub match_brackets: bool = true
+    pub show_status_bar: bool = true
+    pub indent_guides: bool = true
+    pub ruler_col: u64 = 0u64
+    pub line_height_pct: u64 = 150u64
+    pub cursor_style: str = "bar"
+    pub tab_size: u64 = 4u64
+    pub insert_spaces: bool = true
+    pub auto_indent: bool = true
+    pub auto_close_brackets: bool = true
+    pub scroll_speed_pct: u64 = 100u64
+    pub scroll_past_end: bool = true
+    pub trim_trailing_on_save: bool = false
+    pub ensure_final_newline: bool = true
+    pub remember_session: bool = true
+    pub auto_reload_external: bool = true
+    pub code_folding: bool = true
+    pub keymap_profile: str = "native"
+    pub smart_home: bool = true
+    pub subword_navigation: bool = true
+    pub macos_emacs_ctrl: bool = true
+    pub default_eol: str = "LF"
+    pub paged_threshold_mb: u64 = 4u64
+    pub max_cached_pages: u64 = 32u64
+    pub max_tokenize_bytes: u64 = 1024u64
+    pub max_search_hits: u64 = 5000u64
+    pub auto_detect_grammar: bool = true
+    pub update_check: str = "manual"
+    pub update_channel: str = "stable"
+    pub recent_files: Vec<str> = []
+}
+
+/// Resolves the cross-platform BloodPad config root directory (`~/.config/bloodpad` or `%APPDATA%\bloodpad`).
+pub fn config_dir_path() -> Option<str> needs { std.sys.Env } {
+    if std.os.windows() {
+        if std.sys.Env.var("APPDATA") is .Some(appdata) {
+            if !appdata.is_empty() {
+                return .Some(std.path.join(appdata, "bloodpad"))
+            }
+        }
+        if std.sys.Env.var("USERPROFILE") is .Some(home) {
+            if !home.is_empty() {
+                return .Some(std.path.join(home, ".bloodpad"))
+            }
+        }
+        return .None
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if !xdg.is_empty() {
+            return .Some(std.path.join(xdg, "bloodpad"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return .Some(std.path.join(std.path.join(home, ".config"), "bloodpad"))
+        }
+    }
+    .None
+}
+
+/// Resolves the cross-platform configuration file path (`macOS`, `Linux`, `Windows`).
+pub fn settings_path() -> Option<str> needs { std.sys.Env } {
+    match config_dir_path() {
+        .Some(dir) => .Some(std.path.join(dir, "settings.json"))
+        .None => .None
+    }
+}
+
+/// Resolves the cross-platform pluggable TextMate grammars directory:
+///   - macOS / Linux: `$XDG_CONFIG_HOME/bloodpad/grammars` or `~/.config/bloodpad/grammars`
+///   - Windows      : `%APPDATA%\bloodpad\grammars`
+pub fn grammars_dir_path() -> Option<str> needs { std.sys.Env } {
+    match config_dir_path() {
+        .Some(dir) => .Some(std.path.join(dir, "grammars"))
+        .None => .None
+    }
+}
+
+priv fn decode_xml_entities(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        if raw.byte(i) == '&' {
+            let rest_v: view str = raw[i..n]
+            let rest = rest_v.to_owned()
+            if rest.starts_with("&lt;") {
+                out.push_byte('<')
+                i += 4u64
+                continue
+            } else if rest.starts_with("&gt;") {
+                out.push_byte('>')
+                i += 4u64
+                continue
+            } else if rest.starts_with("&amp;") {
+                out.push_byte('&')
+                i += 5u64
+                continue
+            } else if rest.starts_with("&quot;") {
+                out.push_byte('"')
+                i += 6u64
+                continue
+            } else if rest.starts_with("&apos;") {
+                out.push_byte('\'')
+                i += 6u64
+                continue
+            }
+        }
+        out.push_byte(raw.byte(i))
+        i += 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => raw }
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b < 32u8 { out.push_byte(' ') }
+        else { out.push_byte(b) }
+    }
+    out.push_byte('"')
+}
+
+priv fn plist_skip_ws_and_meta(s: str, mut pos: u64) {
+    let n = s.len()
+    while pos < n {
+        let b = s.byte(pos)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            pos += 1u64
+        } else if b == '<' && pos + 1u64 < n {
+            let nxt = s.byte(pos + 1u64)
+            if nxt == '?' {
+                let end_opt: Option<u64> = try { .Some(s.find_from("?>", pos + 2u64)?) } catch { NotFound => .None }
+                match end_opt {
+                    .Some(e) => { pos = e + 2u64 }
+                    .None => { pos = n }
+                }
+            } else if nxt == '!' {
+                let rest_v: view str = s[pos..n]
+                if rest_v.to_owned().starts_with("<!--") {
+                    let end_opt: Option<u64> = try { .Some(s.find_from("-->", pos + 4u64)?) } catch { NotFound => .None }
+                    match end_opt {
+                        .Some(e) => { pos = e + 3u64 }
+                        .None => { pos = n }
+                    }
+                } else {
+                    let end_opt: Option<u64> = try { .Some(s.find_from(">", pos + 2u64)?) } catch { NotFound => .None }
+                    match end_opt {
+                        .Some(e) => { pos = e + 1u64 }
+                        .None => { pos = n }
+                    }
+                }
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn plist_read_tag(s: str, mut pos: u64) -> str {
+    plist_skip_ws_and_meta(s, mut pos)
+    let n = s.len()
+    if pos >= n || s.byte(pos) != '<' { return "" }
+    let end_opt: Option<u64> = try { .Some(s.find_from(">", pos + 1u64)?) } catch { NotFound => .None }
+    let .Some(e) = end_opt else { return "" }
+    let inner_v: view str = s[(pos + 1u64)..e]
+    pos = e + 1u64
+    inner_v.to_owned().trim()
+}
+
+priv fn plist_read_until_close(s: str, mut pos: u64, close_tag: str) -> str {
+    let end_opt: Option<u64> = try { .Some(s.find_from(close_tag, pos)?) } catch { NotFound => .None }
+    let .Some(e) = end_opt else {
+        pos = s.len()
+        return ""
+    }
+    let body_v: view str = s[pos..e]
+    pos = e + close_tag.len()
+    decode_xml_entities(body_v.to_owned())
+}
+
+priv fn plist_parse_value(s: str, mut pos: u64, mut out: std.bytes.Bytes, depth: u64) -> bool {
+    if depth > 48u64 { return false }
+    let tag = plist_read_tag(s, mut pos)
+    if tag.is_empty() { return false }
+    if tag == "dict" {
+        out.push_byte('{')
+        let first = true
+        loop {
+            let next_tag = plist_read_tag(s, mut pos)
+            if next_tag.is_empty() || next_tag == "/dict" { break }
+            if next_tag != "key" { return false }
+            let k = plist_read_until_close(s, mut pos, "</key>")
+            if !first { out.push_byte(',') }
+            first = false
+            push_json_escaped(mut out, k)
+            out.push_byte(':')
+            if !plist_parse_value(s, mut pos, mut out, depth + 1u64) { return false }
+        }
+        out.push_byte('}')
+        true
+    } else if tag == "dict/" || tag == "dict /" {
+        out.push_str("{}")
+        true
+    } else if tag == "array" {
+        out.push_byte('[')
+        let first = true
+        loop {
+            plist_skip_ws_and_meta(s, mut pos)
+            if pos >= s.len() { break }
+            let rest_v: view str = s[pos..s.len()]
+            if rest_v.to_owned().starts_with("</array>") {
+                pos += 8u64
+                break
+            }
+            if !first { out.push_byte(',') }
+            first = false
+            if !plist_parse_value(s, mut pos, mut out, depth + 1u64) { return false }
+        }
+        out.push_byte(']')
+        true
+    } else if tag == "array/" || tag == "array /" {
+        out.push_str("[]")
+        true
+    } else if tag == "string" {
+        let v = plist_read_until_close(s, mut pos, "</string>")
+        push_json_escaped(mut out, v)
+        true
+    } else if tag == "string/" || tag == "string /" {
+        out.push_str("\"\"")
+        true
+    } else if tag == "integer" || tag == "real" {
+        let close = if tag == "integer" { "</integer>" } else { "</real>" }
+        let v = plist_read_until_close(s, mut pos, close).trim()
+        if v.is_empty() { out.push_byte('0') } else { out.push_str(v) }
+        true
+    } else if tag == "true/" || tag == "true /" {
+        out.push_str("true")
+        true
+    } else if tag == "false/" || tag == "false /" {
+        out.push_str("false")
+        true
+    } else if tag == "data" || tag == "date" {
+        let close = if tag == "data" { "</data>" } else { "</date>" }
+        let v = plist_read_until_close(s, mut pos, close).trim()
+        push_json_escaped(mut out, v)
+        true
+    } else {
+        false
+    }
+}
+
+/// Converts a GitHub Linguist / TextMate Apple XML Plist `.tmLanguage` grammar into `.tmLanguage.json` in pure Blood.
+pub fn plist_xml_to_json(raw: str) -> Result<str, str> {
+    let pos: u64 = 0u64
+    let first_tag = plist_read_tag(raw, mut pos)
+    if first_tag.starts_with("plist") {
+        let out = std.bytes.Bytes.with_capacity(raw.len())
+        if !plist_parse_value(raw, mut pos, mut out, 0u64) {
+            return Result.Err("Malformed XML plist grammar")
+        }
+        return try { Result.Ok(out.to_str()?) } catch { std.Malformed { .. } => Result.Err("Invalid UTF-8 in converted grammar") }
+    }
+    Result.Err("Not a TextMate XML plist (<plist>) document")
+}
+
+/// Parses either `.tmLanguage.json` OR GitHub Linguist XML `.tmLanguage` plist text into a `TmGrammar`.
+pub fn parse_any_tmlanguage(raw: str) -> Result<(bloodpad.textmate.TmGrammar, str), str> {
+    let trimmed = raw.trim()
+    let json_text = if trimmed.starts_with("{") {
+        raw.clone()
+    } else if trimmed.starts_with("<?xml") || trimmed.starts_with("<plist") || trimmed.starts_with("<!DOCTYPE") {
+        match plist_xml_to_json(raw) {
+            .Ok(j) => move j
+            .Err(e) => return Result.Err(e)
+        }
+    } else {
+        return Result.Err("Unsupported grammar format (expected .tmLanguage.json or XML .tmLanguage)")
+    }
+    match bloodpad.textmate.parse_tmlanguage_json(json_text) {
+        .Ok(g) => Result.Ok((move g, json_text))
+        .Err(e) => Result.Err(e)
+    }
+}
+
+priv fn is_grammar_filename(name: str) -> bool {
+    let lo = name.lower()
+    lo.ends_with(".tmlanguage.json") || lo.ends_with(".json") || lo.ends_with(".tmlanguage") || lo.ends_with(".plist")
+}
+
+priv fn load_grammar_file_into(mut s: bloodpad.model.EditorState, file_path: str) -> bool needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(file_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let .Some(raw) = raw_opt else { return false }
+    match parse_any_tmlanguage(raw) {
+        .Ok((g, _)) => {
+            g.is_builtin = false
+            g.source_path = file_path.clone()
+            // Replace existing grammar with same scopeName (lets user drop custom grammars),
+            // or append to the registry.
+            let scope = g.scope_name.clone()
+            let found_idx: Option<u64> = .None
+            for gi in 0u64..s.grammars.len() {
+                if s.grammars[gi].scope_name == scope {
+                    found_idx = .Some(gi)
+                    break
+                }
+            }
+            match found_idx {
+                .Some(gi) => { s.grammars[gi] = move g }
+                .None => { s.grammars.push(move g) }
+            }
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+/// Installs a `.tmLanguage.json` or GitHub Linguist XML `.tmLanguage` file into BloodPad's pluggable grammars folder.
+pub fn install_grammar_file(src_path: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = grammars_dir_path() else { return Result.Err("Could not determine config grammars directory") }
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(src_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let .Some(raw) = raw_opt else { return Result.Err("Could not read grammar file: $src_path") }
+    match parse_any_tmlanguage(raw) {
+        .Err(e) => Result.Err(e)
+        .Ok((g, json_text)) => {
+            let _ = try {
+                std.sys.Fs.make_dir_all(dir)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            let safe = std.bytes.Bytes.with_capacity(g.scope_name.len() + 20u64)
+            for i in 0u64..g.scope_name.len() {
+                let b = g.scope_name.byte(i)
+                let ok_ch = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_'
+                safe.push_byte(if ok_ch { b } else { '-' })
+            }
+            safe.push_str(".tmLanguage.json")
+            let fname = try { safe.to_str()? } catch { std.Malformed { .. } => "custom.tmLanguage.json" }
+            let dest = std.path.join(dir, fname)
+            let wrote = try {
+                std.sys.Fs.write_atomic(dest, std.bytes.of_str(json_text).view_of())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if wrote {
+                Result.Ok("Installed ${g.name} (${g.scope_name}, ${g.compiled_rules} rules) -> $dest")
+            } else {
+                Result.Err("Failed writing grammar to $dest")
+            }
+        }
+    }
+}
+
+/// Scans a directory (and immediate `syntaxes/` or 1-level subdirectories, matching VS Code & GitHub Linguist layouts)
+/// for pluggable `.tmLanguage.json` / `.json` / XML `.tmLanguage` grammars and loads them into `s.grammars`.
+pub fn load_grammars_from_dir(mut s: bloodpad.model.EditorState, dir_path: str) -> u64 needs { std.sys.Fs } {
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(entries) = entries_opt else { return 0u64 }
+    let loaded: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        let full = std.path.join(dir_path, name)
+        if is_grammar_filename(name) {
+            if load_grammar_file_into(mut s, full) {
+                loaded += 1u64
+            }
+        } else {
+            // Support 1-level cloned extension/submodule folders (e.g. `grammars/go/` or `grammars/go/syntaxes/`)
+            let sub_opt: Option<Vec<std.sys.DirEntry>> = try {
+                .Some(std.sys.Fs.list(full)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if sub_opt is .Some(subs) {
+                for j in 0u64..subs.len() {
+                    let sname = subs[j].name.clone()
+                    let sfull = std.path.join(full, sname)
+                    let slower = sname.lower()
+                    if is_grammar_filename(sname) {
+                        if load_grammar_file_into(mut s, sfull) {
+                            loaded += 1u64
+                        }
+                    } else if slower == "syntaxes" || slower == "grammars" {
+                        let syn_opt: Option<Vec<std.sys.DirEntry>> = try {
+                            .Some(std.sys.Fs.list(sfull)?)
+                        } catch {
+                            std.sys.IoError { .. } => .None
+                        }
+                        if syn_opt is .Some(syns) {
+                            for k in 0u64..syns.len() {
+                                let kname = syns[k].name.clone()
+                                if is_grammar_filename(kname) {
+                                    if load_grammar_file_into(mut s, std.path.join(sfull, kname)) {
+                                        loaded += 1u64
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if loaded > 0u64 {
+        // Re-detect grammars on open tabs if auto_detect_grammar is enabled
+        if s.settings.auto_detect_grammar {
+            for tab in mut s.tabs {
+                let g_idx = bloodpad.textmate.detect_grammar_index(s.grammars.view_of(), tab.title)
+                tab.grammar_idx = g_idx
+                tab.hl_valid = false
+            }
+        }
+        if s.status_toast.starts_with("Ready") {
+            s.status_toast = "Ready · ${s.grammars.len()} languages loaded"
+        }
+        bloodpad.state.refresh_active_highlights(mut s)
+    }
+    loaded
+}
+
+/// Auto-loads pluggable `.tmLanguage.json` grammars from BloodPad's cross-platform config folder.
+pub fn load_pluggable_grammars(mut s: bloodpad.model.EditorState) -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = grammars_dir_path() else { return 0u64 }
+    load_grammars_from_dir(mut s, dir)
+}
+
+/// Removes a user-installed grammar by `scope_name` from BloodPad's pluggable grammars folder and active registry.
+/// Built-in grammars cannot be removed; if a built-in scope was overridden on disk, its file is removed and the built-in is restored.
+pub fn remove_installed_grammar(mut s: bloodpad.model.EditorState, scope_name: str) -> Result<str, str>
+    needs { std.sys.Env, std.sys.Fs }
+{
+    let target_idx: Option<u64> = .None
+    let target_name = ""
+    let target_path = ""
+    for gi in 0u64..s.grammars.len() {
+        if s.grammars[gi].scope_name == scope_name {
+            if s.grammars[gi].is_builtin {
+                return Result.Err("${s.grammars[gi].name} is a built-in grammar and cannot be removed")
+            }
+            target_idx = .Some(gi)
+            target_name = s.grammars[gi].name.clone()
+            target_path = s.grammars[gi].source_path.clone()
+            break
+        }
+    }
+    let .Some(rm_idx) = target_idx else {
+        return Result.Err("Installed grammar not found: $scope_name")
+    }
+
+    // Remove the file from disk (`source_path` and standard sanitized filename inside grammars folder).
+    if !target_path.is_empty() {
+        let _ = try { std.sys.Fs.remove(target_path)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    if grammars_dir_path() is .Some(dir) {
+        let safe = std.bytes.Bytes.with_capacity(scope_name.len() + 20u64)
+        for i in 0u64..scope_name.len() {
+            let b = scope_name.byte(i)
+            let ok_ch = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_'
+            safe.push_byte(if ok_ch { b } else { '-' })
+        }
+        safe.push_str(".tmLanguage.json")
+        let fname = bloodpad.buffer.bytes_to_utf8_lossy(safe.view_of())
+        if !fname.is_empty() {
+            let std_dest = std.path.join(dir, fname)
+            let _ = try { std.sys.Fs.remove(std_dest)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+
+    // If this was a file override of a built-in grammar, restore the built-in in-place; otherwise remove it.
+    let restored_builtin = false
+    if bloodpad.textmate.is_builtin_scope(scope_name) {
+        let builtins = bloodpad.textmate.builtin_grammars()
+        while builtins.len() > 0u64 {
+            let bg = builtins.pop() catch { NotFound => break }
+            if bg.scope_name == scope_name {
+                s.grammars[rm_idx] = move bg
+                restored_builtin = true
+                break
+            }
+        }
+    }
+    if !restored_builtin {
+        let old = std.mem.replace(mut s.grammars, [])
+        let rev_keep: Vec<bloodpad.textmate.TmGrammar> = Vec.with_capacity(if old.len() > 0u64 { old.len() - 1u64 } else { 0u64 })
+        while old.len() > 0u64 {
+            let cur_i = old.len() - 1u64
+            let g = old.pop() catch { NotFound => break }
+            if cur_i != rm_idx {
+                rev_keep.push(move g)
+            }
+        }
+        let next_gs: Vec<bloodpad.textmate.TmGrammar> = Vec.with_capacity(rev_keep.len())
+        while rev_keep.len() > 0u64 {
+            let g = rev_keep.pop() catch { NotFound => break }
+            next_gs.push(move g)
+        }
+        s.grammars = move next_gs
+        for tab in mut s.tabs {
+            if tab.grammar_idx == rm_idx {
+                tab.grammar_idx = bloodpad.textmate.detect_grammar_index(s.grammars.view_of(), tab.title)
+                tab.hl_valid = false
+            } else if tab.grammar_idx > rm_idx && tab.grammar_idx > 0u64 {
+                tab.grammar_idx -= 1u64
+                tab.hl_valid = false
+            }
+        }
+    } else {
+        for tab in mut s.tabs {
+            if tab.grammar_idx == rm_idx {
+                tab.hl_valid = false
+            }
+        }
+    }
+    bloodpad.state.refresh_active_highlights(mut s)
+    Result.Ok("Removed $target_name ($scope_name)")
+}
+
+/// Resolves a cross-platform scratch directory for large-file demos and benchmarks.
+pub fn temp_dir_path() -> str needs { std.sys.Env } {
+    if std.os.windows() {
+        if std.sys.Env.var("TEMP") is .Some(t) {
+            if !t.is_empty() { return t }
+        }
+        if std.sys.Env.var("TMP") is .Some(t) {
+            if !t.is_empty() { return t }
+        }
+        return "."
+    }
+    if std.sys.Env.var("TMPDIR") is .Some(t) {
+        if !t.is_empty() { return t }
+    }
+    "/tmp"
+}
+
+/// Serializes live `EditorState` preferences into `PersistedSettings`.
+pub fn snapshot_from_state(s: bloodpad.model.EditorState) -> PersistedSettings {
+    let theme_key = s.theme.key()
+    let cs_key = match s.settings.cursor_style {
+        .Bar => "bar"
+        .Block => "block"
+        .Underline => "underline"
+    }
+    PersistedSettings {
+        theme: theme_key
+        font_pt_tenths: (s.font_pt * 10.0).to_u64()
+        font_family: s.font_family.clone()
+        font_weight: s.settings.font_weight
+        font_ligatures: s.settings.font_ligatures
+        word_wrap: s.word_wrap
+        show_whitespace: s.show_whitespace
+        show_minimap: s.show_minimap
+        show_line_numbers: s.settings.show_line_numbers
+        highlight_current_line: s.settings.highlight_current_line
+        highlight_selection_occurrences: s.settings.highlight_selection_occurrences
+        match_brackets: s.settings.match_brackets
+        show_status_bar: s.settings.show_status_bar
+        indent_guides: s.settings.indent_guides
+        ruler_col: s.settings.ruler_col
+        line_height_pct: s.settings.line_height_pct
+        cursor_style: cs_key
+        tab_size: s.settings.tab_size
+        insert_spaces: s.settings.insert_spaces
+        auto_indent: s.settings.auto_indent
+        auto_close_brackets: s.settings.auto_close_brackets
+        scroll_speed_pct: s.settings.scroll_speed_pct
+        scroll_past_end: s.settings.scroll_past_end
+        trim_trailing_on_save: s.settings.trim_trailing_on_save
+        ensure_final_newline: s.settings.ensure_final_newline
+        remember_session: s.settings.remember_session
+        auto_reload_external: s.settings.auto_reload_external
+        code_folding: s.settings.code_folding
+        keymap_profile: if s.settings.keymap_profile is .PcStandard { "pc" } else { "native" }
+        smart_home: s.settings.smart_home
+        subword_navigation: s.settings.subword_navigation
+        macos_emacs_ctrl: s.settings.macos_emacs_ctrl
+        default_eol: s.settings.default_eol.label()
+        paged_threshold_mb: s.settings.paged_threshold_mb
+        max_cached_pages: s.settings.max_cached_pages
+        max_tokenize_bytes: s.settings.max_tokenize_bytes
+        max_search_hits: s.settings.max_search_hits
+        auto_detect_grammar: s.settings.auto_detect_grammar
+        update_check: s.settings.update_check_mode.as_str()
+        update_channel: s.settings.update_channel.as_str()
+        recent_files: s.recent_files.clone()
+    }
+}
+
+/// Applies loaded `PersistedSettings` onto an `EditorState`.
+pub fn apply_to_state(mut s: bloodpad.model.EditorState, ps: PersistedSettings) {
+    s.theme = bloodpad.theme.ThemeId.from_name(ps.theme)
+    let fpt = (ps.font_pt_tenths.to_f32()) / 10.0
+    s.font_pt = if fpt < 10.0 { 10.0 } else if fpt > 22.0 { 22.0 } else { fpt }
+    s.font_family = ps.font_family.clone()
+    s.font_input = ps.font_family.clone()
+    s.settings.font_weight = if ps.font_weight <= 3u8 { ps.font_weight } else { 0u8 }
+    s.settings.font_ligatures = ps.font_ligatures
+    s.word_wrap = ps.word_wrap
+    s.show_whitespace = ps.show_whitespace
+    s.show_minimap = ps.show_minimap
+    s.settings.show_line_numbers = ps.show_line_numbers
+    s.settings.highlight_current_line = ps.highlight_current_line
+    s.settings.highlight_selection_occurrences = ps.highlight_selection_occurrences
+    s.settings.match_brackets = ps.match_brackets
+    s.settings.show_status_bar = ps.show_status_bar
+    s.settings.indent_guides = ps.indent_guides
+    s.settings.ruler_col = if ps.ruler_col == 80u64 || ps.ruler_col == 100u64 || ps.ruler_col == 120u64 { ps.ruler_col } else { 0u64 }
+    s.settings.line_height_pct = if ps.line_height_pct < 115u64 { 115u64 } else if ps.line_height_pct > 180u64 { 180u64 } else { ps.line_height_pct }
+    s.settings.cursor_style = if ps.cursor_style == "block" {
+        .Block
+    } else if ps.cursor_style == "underline" {
+        .Underline
+    } else {
+        .Bar
+    }
+    s.settings.tab_size = if ps.tab_size == 2u64 || ps.tab_size == 4u64 || ps.tab_size == 8u64 { ps.tab_size } else { 4u64 }
+    s.settings.insert_spaces = ps.insert_spaces
+    s.settings.auto_indent = ps.auto_indent
+    s.settings.auto_close_brackets = ps.auto_close_brackets
+    s.settings.scroll_speed_pct = if ps.scroll_speed_pct < 25u64 { 25u64 } else if ps.scroll_speed_pct > 300u64 { 300u64 } else { ps.scroll_speed_pct }
+    s.settings.scroll_past_end = ps.scroll_past_end
+    s.settings.trim_trailing_on_save = ps.trim_trailing_on_save
+    s.settings.ensure_final_newline = ps.ensure_final_newline
+    s.settings.remember_session = ps.remember_session
+    s.settings.auto_reload_external = ps.auto_reload_external
+    s.settings.code_folding = ps.code_folding
+    s.settings.keymap_profile = if ps.keymap_profile == "pc" { .PcStandard } else { .Native }
+    s.settings.smart_home = ps.smart_home
+    s.settings.subword_navigation = ps.subword_navigation
+    s.settings.macos_emacs_ctrl = ps.macos_emacs_ctrl
+    s.settings.default_eol = if ps.default_eol == "CRLF" {
+        .CrLf
+    } else if ps.default_eol == "CR" {
+        .Cr
+    } else {
+        .Lf
+    }
+    s.settings.paged_threshold_mb = if ps.paged_threshold_mb < 1u64 { 1u64 } else if ps.paged_threshold_mb > 256u64 { 256u64 } else { ps.paged_threshold_mb }
+    s.settings.max_cached_pages = if ps.max_cached_pages < 8u64 { 8u64 } else if ps.max_cached_pages > 128u64 { 128u64 } else { ps.max_cached_pages }
+    s.settings.max_tokenize_bytes = if ps.max_tokenize_bytes < 256u64 { 256u64 } else if ps.max_tokenize_bytes > 8192u64 { 8192u64 } else { ps.max_tokenize_bytes }
+    s.settings.max_search_hits = if ps.max_search_hits < 100u64 { 100u64 } else if ps.max_search_hits > 50_000u64 { 50_000u64 } else { ps.max_search_hits }
+    s.settings.auto_detect_grammar = ps.auto_detect_grammar
+    s.settings.update_check_mode = bloodpad.updates.UpdateCheckMode.from_str(ps.update_check)
+    s.settings.update_channel = bloodpad.updates.UpdateChannel.from_str_lossy(ps.update_channel)
+    let rec: Vec<str> = []
+    for ri in 0u64..ps.recent_files.len() {
+        let rp = ps.recent_files[ri].trim()
+        if !rp.is_empty() && rec.len() < 12u64 {
+            rec.push(move rp)
+        }
+    }
+    s.recent_files = move rec
+}
+
+/// Encodes settings to pretty JSON.
+pub fn encode_json(ps: PersistedSettings) -> str {
+    let raw = std.json.encode(ps)
+    let pretty: Option<str> = try {
+        .Some(std.json.format_pretty(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    pretty ?? raw
+}
+
+/// Decodes settings from JSON text.
+pub fn decode_json(text: str) -> Result<PersistedSettings, str> {
+    try {
+        Result.Ok(std.json.decode<PersistedSettings>(text)?)
+    } catch {
+        std.json.Bad { .. } => Result.Err("Invalid settings JSON")
+    }
+}
+
+/// Loads persisted settings from disk if present.
+pub fn load_into_state(mut s: bloodpad.model.EditorState) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(p) = settings_path() else { return }
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(p)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    if raw_opt is .Some(raw) {
+        if decode_json(raw) is .Ok(ps) {
+            apply_to_state(mut s, ps)
+        }
+    }
+}
+
+/// Atomically persists current `EditorState` settings to disk.
+pub fn save_from_state(s: bloodpad.model.EditorState) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(p) = settings_path() else { return false }
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(p)?)
+    } catch {
+        NotFound => .None
+    }
+    if parent_opt is .Some(dir) {
+        let _ = try {
+            std.sys.Fs.make_dir_all(dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    let json = encode_json(snapshot_from_state(s))
+    try {
+        std.sys.Fs.write_atomic(p, std.bytes.of_str(json).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+// =============================================================================
+// Session Restore & Unsaved Scratchpad Persistence (`session.json` + `backup/*.bak`)
+// =============================================================================
+
+/// Persisted metadata for one open tab in `session.json`.
+@derive(std.Json, Eq)
+pub struct PersistedTabSession {
+    pub id: u64 = 1u64
+    pub title: str = "untitled.txt"
+    pub path: str = ""
+    /// Relative filename inside `backup/` when holding an unsaved or dirty in-memory buffer.
+    /// Empty for clean file-backed tabs and paged large files (never copies gigabytes).
+    pub backup_file: str = ""
+    pub dirty: bool = false
+    pub grammar_scope: str = "text.plain"
+    pub eol: str = "LF"
+    pub cursor: u64 = 0u64
+    pub anchor: u64 = 0u64
+    pub scroll_line: u64 = 0u64
+    pub scroll_col: u64 = 0u64
+    pub bookmarks: Vec<u64> = []
+}
+
+/// Top-level persisted workspace session written atomically to `$CONFIG/bloodpad/session.json`.
+@derive(std.Json, Eq)
+pub struct PersistedSession {
+    pub active_tab: u64 = 0u64
+    pub next_tab_id: u64 = 1u64
+    pub tabs: Vec<PersistedTabSession> = []
+    pub workspace_root: str = ""
+    pub workspace_open: bool = false
+}
+
+/// Saves the current open tabs, caret/scroll positions, bookmarks, grammar overrides,
+/// and unsaved/dirty in-memory scratch buffers into `base_dir/session.json` and `base_dir/backup/*.bak`.
+pub fn save_session_to_dir(s: bloodpad.model.EditorState, base_dir: str) -> bool needs { std.sys.Fs } {
+    if s.tabs.len() == 0u64 { return false }
+    let backup_dir = std.path.join(base_dir, "backup")
+    let _ = try { std.sys.Fs.make_dir_all(backup_dir)?; true } catch { std.sys.IoError { .. } => false }
+
+    let kept_backups: Vec<str> = []
+    let persisted_tabs: Vec<PersistedTabSession> = Vec.with_capacity(s.tabs.len())
+    for ti in 0u64..s.tabs.len() {
+        let tab = s.tabs[ti]
+        let scope = if tab.grammar_idx < s.grammars.len() {
+            s.grammars[tab.grammar_idx].scope_name.clone()
+        } else {
+            "text.plain"
+        }
+        let backup_name = ""
+        // Never copy paged large files; only persist unsaved untitled tabs or dirty in-memory buffers.
+        if !tab.buf.is_paged() && (tab.path.is_empty() || tab.buf.dirty) {
+            let bname = "tab_${tab.id}.bak"
+            let bpath = std.path.join(backup_dir, bname)
+            let raw = tab.buf.read_range_cached(0u64, tab.buf.total_bytes)
+            let ok_bak = try {
+                std.sys.Fs.write_atomic(bpath, raw.view_of())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if ok_bak {
+                backup_name = bname.clone()
+                kept_backups.push(move bname)
+            }
+        }
+        persisted_tabs.push(PersistedTabSession {
+            id: tab.id
+            title: tab.title.clone()
+            path: tab.path.clone()
+            backup_file: move backup_name
+            dirty: tab.buf.dirty
+            grammar_scope: move scope
+            eol: tab.buf.eol.label()
+            cursor: tab.cursor
+            anchor: tab.anchor
+            scroll_line: tab.scroll_line
+            scroll_col: tab.scroll_col
+            bookmarks: tab.bookmarks.clone()
+        })
+    }
+
+    // Remove orphaned `.bak` files from previous sessions so backup/ stays tidy.
+    let existing_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(backup_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if existing_opt is .Some(entries) {
+        for ei in 0u64..entries.len() {
+            let ename = entries[ei].name.clone()
+            if ename.ends_with(".bak") {
+                let is_kept = for ki in 0u64..kept_backups.len() {
+                    if kept_backups[ki] == ename { break true }
+                } else {
+                    false
+                }
+                if !is_kept {
+                    let _ = try { std.sys.Fs.remove(std.path.join(backup_dir, ename))?; true } catch { std.sys.IoError { .. } => false }
+                }
+            }
+        }
+    }
+
+    let ps = PersistedSession {
+        active_tab: s.active_tab
+        next_tab_id: s.next_tab_id
+        tabs: move persisted_tabs
+        workspace_root: s.workspace.root_path.clone()
+        workspace_open: s.workspace.open
+    }
+    let raw_json = std.json.encode(ps)
+    let pretty_opt: Option<str> = try { .Some(std.json.format_pretty(raw_json)?) } catch { std.json.Bad { .. } => .None }
+    let json = pretty_opt ?? raw_json
+    let spath = std.path.join(base_dir, "session.json")
+    try {
+        std.sys.Fs.write_atomic(spath, std.bytes.of_str(json).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Restores a previously saved session from `base_dir/session.json` into `s`.
+/// Returns `true` if at least one tab was restored.
+pub fn restore_session_from_dir(mut s: bloodpad.model.EditorState, base_dir: str) -> bool needs { std.sys.Fs } {
+    let spath = std.path.join(base_dir, "session.json")
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(spath)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let .Some(raw) = raw_opt else { return false }
+    let ps_opt: Option<PersistedSession> = try {
+        .Some(std.json.decode<PersistedSession>(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(ps) = ps_opt else { return false }
+    if ps.tabs.len() == 0u64 { return false }
+
+    let backup_dir = std.path.join(base_dir, "backup")
+    let threshold = s.settings.paged_threshold_mb * 1_048_576u64
+    let restored: Vec<bloodpad.model.TabDoc> = Vec.with_capacity(ps.tabs.len())
+    let max_id: u64 = 0u64
+
+    for ti in 0u64..ps.tabs.len() {
+        let ts = ps.tabs[ti]
+        let buf_opt: Option<bloodpad.buffer.TextBuffer> = .None
+        if !ts.backup_file.is_empty() {
+            let bpath = std.path.join(backup_dir, ts.backup_file)
+            let raw_bak: Option<Vec<u8>> = try {
+                .Some(std.sys.Fs.read(bpath)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if move raw_bak is .Some(bytes) {
+                let b = bloodpad.buffer.TextBuffer.from_bytes(move bytes)
+                b.dirty = ts.dirty
+                buf_opt = .Some(move b)
+            }
+        }
+        if buf_opt is .None {
+            if !ts.path.is_empty() {
+                let opened: Option<bloodpad.buffer.TextBuffer> = try {
+                    .Some(bloodpad.buffer.TextBuffer.open_file_with_threshold(ts.path, threshold)?)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                if move opened is .Some(b) {
+                    buf_opt = .Some(move b)
+                }
+            } else {
+                buf_opt = .Some(bloodpad.buffer.TextBuffer.empty())
+            }
+        }
+        let .Some(buf) = move buf_opt else { continue }
+        buf.eol = if ts.eol == "CRLF" { .CrLf } else if ts.eol == "CR" { .Cr } else { .Lf }
+
+        // Resolve grammar by persisted scope_name, falling back to filename auto-detection.
+        let g_idx: Option<u64> = .None
+        if !ts.grammar_scope.is_empty() {
+            for gi in 0u64..s.grammars.len() {
+                if s.grammars[gi].scope_name == ts.grammar_scope {
+                    g_idx = .Some(gi)
+                    break
+                }
+            }
+        }
+        let resolved_g = g_idx ?? bloodpad.textmate.detect_grammar_index(s.grammars.view_of(), ts.title)
+
+        let tid = if ts.id > 0u64 { ts.id } else { max_id + 1u64 }
+        if tid > max_id { max_id = tid }
+        let tab = bloodpad.state.make_tab(tid, ts.title.clone(), ts.path.clone(), move buf, resolved_g)
+        let max_off = tab.buf.total_bytes
+        tab.cursor = if ts.cursor <= max_off { ts.cursor } else { max_off }
+        tab.anchor = if ts.anchor <= max_off { ts.anchor } else { max_off }
+        let max_ln = if tab.buf.total_lines > 0u64 { tab.buf.total_lines - 1u64 } else { 0u64 }
+        tab.scroll_line = if ts.scroll_line <= max_ln { ts.scroll_line } else { max_ln }
+        tab.scroll_col = ts.scroll_col
+        let bms: Vec<u64> = []
+        for bi in 0u64..ts.bookmarks.len() {
+            let bl = ts.bookmarks[bi]
+            if bl <= max_ln { bms.push(bl) }
+        }
+        tab.bookmarks = move bms
+        tab.needs_prefetch = tab.buf.is_paged()
+        restored.push(move tab)
+    }
+
+    if restored.len() == 0u64 { return false }
+    s.tabs = move restored
+    s.active_tab = if ps.active_tab < s.tabs.len() { ps.active_tab } else { 0u64 }
+    let min_next = max_id + 1u64
+    s.next_tab_id = if ps.next_tab_id > min_next { ps.next_tab_id } else { min_next }
+    if !ps.workspace_root.is_empty() {
+        let ws = bloodpad.folder_tree.open_workspace(ps.workspace_root, false)
+        ws.open = ps.workspace_open
+        s.workspace = move ws
+        bloodpad.state.rebuild_workspace_rows(mut s)
+    }
+    s.session_dirty = false
+    bloodpad.state.refresh_active_highlights(mut s)
+    true
+}
+
+/// Removes `session.json` and all scratchpad `.bak` files from `base_dir`.
+pub fn clear_session_in_dir(base_dir: str) needs { std.sys.Fs } {
+    let spath = std.path.join(base_dir, "session.json")
+    let _ = try { std.sys.Fs.remove(spath)?; true } catch { std.sys.IoError { .. } => false }
+    let backup_dir = std.path.join(base_dir, "backup")
+    let existing_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(backup_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if existing_opt is .Some(entries) {
+        for ei in 0u64..entries.len() {
+            let ename = entries[ei].name.clone()
+            if ename.ends_with(".bak") {
+                let _ = try { std.sys.Fs.remove(std.path.join(backup_dir, ename))?; true } catch { std.sys.IoError { .. } => false }
+            }
+        }
+    }
+}
+
+/// Saves the current session to the default cross-platform BloodPad config directory.
+pub fn save_session(s: bloodpad.model.EditorState) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = config_dir_path() else { return false }
+    save_session_to_dir(s, dir)
+}
+
+/// Restores the saved session from the default cross-platform BloodPad config directory.
+pub fn restore_session(mut s: bloodpad.model.EditorState) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = config_dir_path() else { return false }
+    restore_session_from_dir(mut s, dir)
+}
+
+/// Deletes the saved session and unsaved scratchpad backups from the default config directory.
+pub fn clear_session() needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = config_dir_path() else { return }
+    clear_session_in_dir(dir)
+}

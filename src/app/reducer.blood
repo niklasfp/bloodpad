@@ -1,0 +1,3702 @@
+/// Pure deterministic BloodPad state reducer (`reduce`).
+namespace bloodpad.state
+
+/// Pure deterministic BloodPad state reducer.
+pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
+    // Auto-close any open dropdown menu or context menu on non-menu commands.
+    let keep_menu = msg is .ToggleMenu || msg is .Noop || msg is .SetViewportRows || msg is .SetViewportSize || msg is .SetViewportCols
+    if !keep_menu {
+        s.open_menu = .None
+    }
+    let keep_ctx = msg is .OpenTabContextMenu || msg is .OpenEditorContextMenu || msg is .Noop || msg is .SetViewportRows || msg is .SetViewportSize || msg is .SetViewportCols
+    if !keep_ctx {
+        s.ctx_menu = .None
+    }
+    let is_edit_msg = msg is .InsertText || msg is .InsertNewline || msg is .InsertTab || msg is .OutdentLine ||
+        msg is .Backspace || msg is .DeleteForward || msg is .DeleteWordLeft || msg is .DeleteWordRight ||
+        msg is .DeleteToLineStart || msg is .DeleteToLineEnd || msg is .DuplicateLine || msg is .MoveLineUp ||
+        msg is .MoveLineDown || msg is .ToggleLineComment || msg is .DeleteLine || msg is .TrimTrailingWhitespace ||
+        msg is .SortLinesAsc || msg is .TransformCase || msg is .TransformLines || msg is .CutBookmarkedLines ||
+        msg is .RemoveBookmarkedLines || msg is .RemoveUnmarkedLines || msg is .RequestCut || msg is .PasteReceived ||
+        msg is .ReplaceCurrent || msg is .ReplaceAll || msg is .Undo || msg is .Redo
+    if is_edit_msg && s.active_tab < s.tabs.len() && s.tabs[s.active_tab].read_only {
+        s.status_toast = "Tab is Read-Only — unlock to edit"
+        return
+    }
+    if s.macro_recording {
+        maybe_record_macro_step(mut s, msg)
+    }
+
+    match move msg {
+        .Noop => {}
+
+        // ---- Menus & Context Menus ----
+        .ToggleMenu { id } => {
+            if s.open_menu == id {
+                s.open_menu = .None
+            } else {
+                s.open_menu = id
+            }
+        }
+        .CloseMenu => {
+            s.open_menu = .None
+        }
+        .OpenTabContextMenu { tab_idx, x, y } => {
+            if tab_idx < s.tabs.len() {
+                s.open_menu = .None
+                s.tooltip_visible = false
+                s.ctx_menu = .Tab { tab_idx, x, y }
+            }
+        }
+        .OpenEditorContextMenu { x, y } => {
+            s.open_menu = .None
+            s.tooltip_visible = false
+            s.ctx_menu = .Editor { x, y }
+        }
+        .CloseContextMenu => {
+            s.ctx_menu = .None
+        }
+
+        // ---- Tabs & File Menu ----
+        .NewTab => {
+            let id = s.next_tab_id
+            s.next_tab_id += 1u64
+            let title = next_untitled_title(s.tabs.view_of())
+            let plain_g = if s.grammars.len() > 0u64 { s.grammars.len() - 1u64 } else { 0u64 }
+            let buf = bloodpad.buffer.TextBuffer.empty()
+            buf.eol = s.settings.default_eol
+            let tab = make_tab(id, title, "", move buf, plain_g)
+            s.tabs.push(move tab)
+            s.active_tab = s.tabs.len() - 1u64
+            s.status_toast = "New tab created"
+            refresh_active_highlights(mut s)
+        }
+        .SelectTab { idx } => {
+            if idx < s.tabs.len() {
+                s.active_tab = idx
+                s.tabs[idx].hl_valid = false
+                if !s.find_query.is_empty() && s.find_open {
+                    recompute_search(mut s)
+                }
+                refresh_active_highlights(mut s)
+            }
+        }
+        .CloseTab { idx } => {
+            if idx >= s.tabs.len() { return }
+            if s.tabs.len() == 1u64 {
+                if !is_empty_clean_untitled(s.tabs[0]) {
+                    remember_closed_tab(mut s, s.tabs[0])
+                }
+                s.tabs.clear()
+                s.active_tab = 0u64
+                s.find_open = false
+                s.replace_open = false
+                s.inc_search_open = false
+                s.split_open = false
+                s.outline_symbols.clear()
+                s.session_dirty = true
+                s.status_toast = "Closed last tab — Home"
+                if s.workspace.open { rebuild_workspace_rows(mut s) }
+                return
+            }
+            remember_closed_tab(mut s, s.tabs[idx])
+            let old_tabs = std.mem.replace(mut s.tabs, [])
+            let rev_keep: Vec<bloodpad.model.TabDoc> = Vec.with_capacity(old_tabs.len() - 1u64)
+            while old_tabs.len() > 0u64 {
+                let cur_i = old_tabs.len() - 1u64
+                let t = old_tabs.pop() catch { NotFound => break }
+                if cur_i != idx {
+                    rev_keep.push(move t)
+                }
+            }
+            let next_tabs: Vec<bloodpad.model.TabDoc> = Vec.with_capacity(rev_keep.len())
+            while rev_keep.len() > 0u64 {
+                let t = rev_keep.pop() catch { NotFound => break }
+                next_tabs.push(move t)
+            }
+            s.tabs = move next_tabs
+            if s.active_tab >= s.tabs.len() {
+                s.active_tab = s.tabs.len() - 1u64
+            }
+            s.tabs[s.active_tab].hl_valid = false
+            refresh_active_highlights(mut s)
+        }
+        .CloseOtherTabs => {
+            if s.tabs.len() <= 1u64 || s.active_tab >= s.tabs.len() { return }
+            let keep_idx = s.active_tab
+            let old_tabs = std.mem.replace(mut s.tabs, [])
+            let kept: Vec<bloodpad.model.TabDoc> = []
+            while old_tabs.len() > 0u64 {
+                let cur_i = old_tabs.len() - 1u64
+                let t = old_tabs.pop() catch { NotFound => break }
+                if cur_i == keep_idx {
+                    kept.push(move t)
+                } else {
+                    remember_closed_tab(mut s, t)
+                }
+            }
+            s.tabs = move kept
+            s.active_tab = 0u64
+            s.tabs[0].hl_valid = false
+            s.status_toast = "Closed other tabs"
+            refresh_active_highlights(mut s)
+        }
+        .CloseOtherTabsKeeping { idx } => {
+            if s.tabs.len() <= 1u64 || idx >= s.tabs.len() { return }
+            let old_tabs = std.mem.replace(mut s.tabs, [])
+            let kept: Vec<bloodpad.model.TabDoc> = []
+            while old_tabs.len() > 0u64 {
+                let cur_i = old_tabs.len() - 1u64
+                let t = old_tabs.pop() catch { NotFound => break }
+                if cur_i == idx {
+                    kept.push(move t)
+                } else {
+                    remember_closed_tab(mut s, t)
+                }
+            }
+            s.tabs = move kept
+            s.active_tab = 0u64
+            s.tabs[0].hl_valid = false
+            s.status_toast = "Closed other tabs"
+            refresh_active_highlights(mut s)
+        }
+        .CloseTabsToRight { idx } => {
+            if idx + 1u64 >= s.tabs.len() { return }
+            let old_tabs = std.mem.replace(mut s.tabs, [])
+            let rev_keep: Vec<bloodpad.model.TabDoc> = Vec.with_capacity(idx + 1u64)
+            let closed_n: u64 = 0u64
+            while old_tabs.len() > 0u64 {
+                let cur_i = old_tabs.len() - 1u64
+                let t = old_tabs.pop() catch { NotFound => break }
+                if cur_i > idx {
+                    remember_closed_tab(mut s, t)
+                    closed_n += 1u64
+                } else {
+                    rev_keep.push(move t)
+                }
+            }
+            let next_tabs: Vec<bloodpad.model.TabDoc> = Vec.with_capacity(rev_keep.len())
+            while rev_keep.len() > 0u64 {
+                let t = rev_keep.pop() catch { NotFound => break }
+                next_tabs.push(move t)
+            }
+            s.tabs = move next_tabs
+            if s.active_tab >= s.tabs.len() {
+                s.active_tab = s.tabs.len() - 1u64
+            }
+            s.tabs[s.active_tab].hl_valid = false
+            s.status_toast = "Closed $closed_n tab(s) to the right"
+            refresh_active_highlights(mut s)
+        }
+        .CloseAllTabs => {
+            if s.tabs.is_empty() { return }
+            let old_tabs = std.mem.replace(mut s.tabs, [])
+            while old_tabs.len() > 0u64 {
+                let t = old_tabs.pop() catch { NotFound => break }
+                if !is_empty_clean_untitled(t) {
+                    remember_closed_tab(mut s, t)
+                }
+            }
+            s.active_tab = 0u64
+            s.find_open = false
+            s.replace_open = false
+            s.inc_search_open = false
+            s.split_open = false
+            s.outline_symbols.clear()
+            s.session_dirty = true
+            s.status_toast = "Closed all tabs — Home"
+            if s.workspace.open { rebuild_workspace_rows(mut s) }
+        }
+        .ReopenClosedTab => {
+            let item = s.closed_tabs.pop() catch {
+                NotFound => {
+                    s.status_toast = "No recently closed tabs"
+                    return
+                }
+            }
+            if !item.path.is_empty() && item.content.is_empty() {
+                s.pending_io = .OpenSpecificPath { path: item.path }
+                return
+            }
+            let id = s.next_tab_id
+            s.next_tab_id += 1u64
+            let g = if item.grammar_idx < s.grammars.len() { item.grammar_idx } else { 0u64 }
+            let tab = make_tab(id, item.title, item.path, bloodpad.buffer.TextBuffer.from_str(item.content), g)
+            s.tabs.push(move tab)
+            s.active_tab = s.tabs.len() - 1u64
+            s.status_toast = "Reopened ${item.title}"
+            refresh_active_highlights(mut s)
+        }
+        .NextTab => {
+            if s.tabs.len() > 1u64 {
+                s.active_tab = (s.active_tab + 1u64) % s.tabs.len()
+                s.tabs[s.active_tab].hl_valid = false
+                refresh_active_highlights(mut s)
+            }
+        }
+        .PrevTab => {
+            if s.tabs.len() > 1u64 {
+                s.active_tab = if s.active_tab == 0u64 { s.tabs.len() - 1u64 } else { s.active_tab - 1u64 }
+                s.tabs[s.active_tab].hl_valid = false
+                refresh_active_highlights(mut s)
+            }
+        }
+
+        // ---- Host I/O triggers & callbacks ----
+        .RequestOpenFile => { s.pending_io = .OpenFileDialog }
+        .RequestOpenRecent { path } => { s.pending_io = .OpenSpecificPath { path } }
+        .ClearRecentFiles => {
+            s.recent_files.clear()
+            s.settings_dirty = true
+            s.status_toast = "Cleared recent files"
+        }
+        .RequestSave => { s.pending_io = .SaveActiveTab }
+        .RequestSaveAs => { s.pending_io = .SaveActiveTabAs }
+        .RequestSaveAll => { s.pending_io = .SaveAllTabs }
+        .RequestReload => { s.pending_io = .ReloadActiveTab }
+        .RequestReloadTab { idx } => {
+            if idx < s.tabs.len() {
+                s.active_tab = idx
+                s.pending_io = .ReloadTabAt { idx }
+            }
+        }
+        .RequestRevealInFinder => { s.pending_io = .RevealActiveFile }
+        .RequestRevealTab { idx } => {
+            if idx < s.tabs.len() {
+                let tp = s.tabs[idx].path.clone()
+                if tp.is_empty() {
+                    s.status_toast = "Save the file first to reveal it"
+                } else {
+                    s.pending_io = .RevealPath { path: move tp }
+                }
+            }
+        }
+        .RequestCopyTabPath { idx } => {
+            if idx < s.tabs.len() {
+                let target = if !s.tabs[idx].path.is_empty() {
+                    s.tabs[idx].path.clone()
+                } else {
+                    s.tabs[idx].title.clone()
+                }
+                s.status_toast = "Copied path: $target"
+                s.pending_io = .ClipboardCopy { text: move target }
+            }
+        }
+        .RequestLoadGrammar => { s.pending_io = .LoadGrammarDialog }
+        .RequestReloadGrammars => { s.pending_io = .ReloadGrammarsFolder }
+        .RequestSyncLinguist => { s.pending_io = .SyncLinguistCatalog }
+        .RequestInstallCatalogGrammar { idx } => { s.pending_io = .InstallCatalogGrammar { idx } }
+        .RequestRemoveGrammar { scope_name } => { s.pending_io = .RemoveGrammar { scope_name } }
+        .SetCatalogSearch { text } => { s.catalog_search = text }
+        .RequestGenerateLargeDemo => { s.pending_io = .GenerateLargeDemo }
+        .RequestDiscardSession => {
+            s.open_menu = .None
+            s.ctx_menu = .None
+            s.modal = .None
+            let id = s.next_tab_id
+            s.next_tab_id += 1u64
+            let plain_g = if s.grammars.len() > 0u64 { s.grammars.len() - 1u64 } else { 0u64 }
+            let buf = bloodpad.buffer.TextBuffer.empty()
+            buf.eol = s.settings.default_eol
+            s.tabs = [make_tab(id, "untitled-$id.txt", "", move buf, plain_g)]
+            s.active_tab = 0u64
+            s.closed_tabs = []
+            s.session_dirty = false
+            s.pending_io = .DiscardSession
+            s.status_toast = "Session discarded — started fresh"
+            refresh_active_highlights(mut s)
+        }
+        .OpenFileLoaded { title, path, buf } => {
+            let g_idx = if s.settings.auto_detect_grammar {
+                bloodpad.textmate.detect_grammar_index(s.grammars.view_of(), title)
+            } else if s.grammars.len() > 0u64 {
+                s.grammars.len() - 1u64
+            } else {
+                0u64
+            }
+            push_recent_file(mut s, path)
+            let id = s.next_tab_id
+            s.next_tab_id += 1u64
+            let mode_tag = if buf.is_paged() { "PAGED 64K" } else { "RAM" }
+            let sz = format_byte_size(buf.total_bytes)
+            let lines_s = format_u64_commas(buf.total_lines)
+            let tab = make_tab(id, title, path, move buf, g_idx)
+            s.tabs.push(move tab)
+            s.active_tab = s.tabs.len() - 1u64
+            s.status_toast = "Opened $title ($sz · $lines_s lines · $mode_tag)"
+            refresh_active_highlights(mut s)
+        }
+        .ReloadLoaded { buf } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let paged = buf.is_paged()
+            s.tabs[idx].buf = move buf
+            s.tabs[idx].cursor = 0u64
+            s.tabs[idx].anchor = 0u64
+            s.tabs[idx].scroll_line = 0u64
+            s.tabs[idx].external_changed = false
+            s.tabs[idx].needs_prefetch = paged
+            s.tabs[idx].hl_valid = false
+            s.status_toast = "Reloaded ${s.tabs[idx].title} from disk"
+            refresh_active_highlights(mut s)
+        }
+        .GrammarLoaded { grammar } => {
+            let gname = grammar.name.clone()
+            let gscope = grammar.scope_name.clone()
+            let compiled = grammar.compiled_rules
+            let existing_idx: Option<u64> = .None
+            for gi in 0u64..s.grammars.len() {
+                if s.grammars[gi].scope_name == gscope {
+                    existing_idx = .Some(gi)
+                    break
+                }
+            }
+            let target_idx: u64 = match existing_idx {
+                .Some(gi) => {
+                    s.grammars[gi] = move grammar
+                    gi
+                }
+                .None => {
+                    s.grammars.push(move grammar)
+                    s.grammars.len() - 1u64
+                }
+            }
+            if s.active_tab < s.tabs.len() {
+                s.tabs[s.active_tab].grammar_idx = target_idx
+                s.tabs[s.active_tab].hl_valid = false
+            }
+            s.status_toast = "Loaded syntax grammar: $gname ($gscope · $compiled rules)"
+            refresh_active_highlights(mut s)
+        }
+        .FileSaved { path, title } => {
+            if s.active_tab < s.tabs.len() {
+                push_recent_file(mut s, path)
+                s.tabs[s.active_tab].path = path
+                s.tabs[s.active_tab].title = title.clone()
+                s.tabs[s.active_tab].buf.dirty = false
+                s.status_toast = "Saved $title"
+            }
+        }
+        .SetToast { text } => {
+            s.status_toast = text
+        }
+
+        // ---- Editing ----
+        .InsertText { text } => {
+            if s.active_tab >= s.tabs.len() || text.is_empty() { return }
+            let idx = s.active_tab
+            if !s.tabs[idx].extra_carets.is_empty() {
+                let prim = bloodpad.multicursor.CaretSpan {
+                    cursor: s.tabs[idx].cursor
+                    anchor: s.tabs[idx].anchor
+                    preferred_col: s.tabs[idx].preferred_col
+                }
+                let extras = std.mem.take(mut s.tabs[idx].extra_carets)
+                let (np, ne) = bloodpad.multicursor.apply_multi_insert(mut s.tabs[idx].buf, prim, extras.view_of(), text)
+                s.tabs[idx].cursor = np.cursor
+                s.tabs[idx].anchor = np.anchor
+                s.tabs[idx].preferred_col = np.preferred_col
+                s.tabs[idx].extra_carets = move ne
+                ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+                if s.find_open && !s.find_query.is_empty() { recompute_search(mut s) }
+                refresh_active_highlights(mut s)
+                return
+            }
+            let cur_before = s.tabs[idx].cursor
+            let (lo, hi) = selection_range(s.tabs[idx])
+            let has_sel = has_selection(s.tabs[idx])
+            let close_pair = if s.settings.auto_close_brackets && !has_sel && !s.overtype && text.len() == 1u64 {
+                if text == "(" { ")" }
+                else if text == "[" { "]" }
+                else if text == "{" { "}" }
+                else if text == "\"" { "\"" }
+                else if text == "'" { "'" }
+                else { "" }
+            } else {
+                ""
+            }
+            let payload = if !close_pair.is_empty() { "${text}${close_pair}" } else { text.clone() }
+            let after = lo + text.len()
+            if has_sel {
+                s.tabs[idx].buf.replace_range(lo, hi, text, cur_before, after)
+            } else if s.overtype {
+                let (ln, _) = s.tabs[idx].buf.offset_to_line_col(lo)
+                let (_, line_end) = s.tabs[idx].buf.line_byte_bounds(ln)
+                if lo < line_end {
+                    let nxt = next_utf8_offset(s.tabs[idx].buf, lo)
+                    s.tabs[idx].buf.replace_range(lo, nxt, text, cur_before, after)
+                } else {
+                    s.tabs[idx].buf.insert_str(lo, text, cur_before, after)
+                }
+            } else {
+                s.tabs[idx].buf.insert_str(lo, payload, cur_before, after)
+            }
+            s.tabs[idx].cursor = after
+            s.tabs[idx].anchor = after
+            let (_, c) = s.tabs[idx].buf.offset_to_line_col(after)
+            s.tabs[idx].preferred_col = c
+            ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+            if s.find_open && !s.find_query.is_empty() { recompute_search(mut s) }
+            refresh_active_highlights(mut s)
+        }
+        .InsertNewline => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let (lo, hi) = selection_range(s.tabs[idx])
+            let (ln, _) = s.tabs[idx].buf.offset_to_line_col(lo)
+            let line_str = s.tabs[idx].buf.line_text(ln)
+            let indent_end: u64 = 0u64
+            if s.settings.auto_indent {
+                while indent_end < line_str.len() {
+                    let b = line_str.byte(indent_end)
+                    if b == ' ' || b == '\t' {
+                        indent_end += 1u64
+                    } else {
+                        break
+                    }
+                }
+            }
+            let eol_s = s.tabs[idx].buf.eol.bytes()
+            let indent_v: view str = line_str[0u64..indent_end]
+            let payload = "$eol_s${indent_v.to_owned()}"
+            let cur_before = s.tabs[idx].cursor
+            let after = lo + payload.len()
+            if hi > lo {
+                s.tabs[idx].buf.replace_range(lo, hi, payload, cur_before, after)
+            } else {
+                s.tabs[idx].buf.insert_str(lo, payload, cur_before, after)
+            }
+            s.tabs[idx].cursor = after
+            s.tabs[idx].anchor = after
+            s.tabs[idx].preferred_col = indent_end
+            ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+            if s.find_open && !s.find_query.is_empty() { recompute_search(mut s) }
+            refresh_active_highlights(mut s)
+        }
+        .InsertTab => {
+            if s.settings.insert_spaces {
+                let sp = std.bytes.Bytes.with_capacity(s.settings.tab_size)
+                for _ in 0u64..s.settings.tab_size { sp.push_byte(' ') }
+                let tab_s = try { sp.to_str()? } catch { std.Malformed { .. } => "    " }
+                reduce(mut s, .InsertText { text: tab_s })
+            } else {
+                reduce(mut s, .InsertText { text: "\t" })
+            }
+        }
+        .OutdentLine => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let cur_before = s.tabs[idx].cursor
+            let (ln, _) = s.tabs[idx].buf.offset_to_line_col(cur_before)
+            let (ls, _) = s.tabs[idx].buf.line_byte_bounds(ln)
+            let txt = s.tabs[idx].buf.line_text(ln)
+            if txt.len() == 0u64 { return }
+            let remove_n: u64 = if txt.byte(0u64) == '\t' {
+                1u64
+            } else {
+                let k: u64 = 0u64
+                while k < s.settings.tab_size && k < txt.len() && txt.byte(k) == ' ' {
+                    k += 1u64
+                }
+                k
+            }
+            if remove_n > 0u64 {
+                let new_cur = if cur_before >= ls + remove_n { cur_before - remove_n } else { ls }
+                s.tabs[idx].buf.delete_range(ls, ls + remove_n, cur_before, new_cur)
+                s.tabs[idx].cursor = new_cur
+                s.tabs[idx].anchor = new_cur
+                refresh_active_highlights(mut s)
+            }
+        }
+        .Backspace => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            if !s.tabs[idx].extra_carets.is_empty() {
+                let prim = bloodpad.multicursor.CaretSpan {
+                    cursor: s.tabs[idx].cursor
+                    anchor: s.tabs[idx].anchor
+                    preferred_col: s.tabs[idx].preferred_col
+                }
+                let extras = std.mem.take(mut s.tabs[idx].extra_carets)
+                let (np, ne) = bloodpad.multicursor.apply_multi_backspace(mut s.tabs[idx].buf, prim, extras.view_of())
+                s.tabs[idx].cursor = np.cursor
+                s.tabs[idx].anchor = np.anchor
+                s.tabs[idx].preferred_col = np.preferred_col
+                s.tabs[idx].extra_carets = move ne
+                ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+                if s.find_open && !s.find_query.is_empty() { recompute_search(mut s) }
+                refresh_active_highlights(mut s)
+                return
+            }
+            let cur_before = s.tabs[idx].cursor
+            let (lo, hi) = selection_range(s.tabs[idx])
+            if hi > lo {
+                s.tabs[idx].buf.delete_range(lo, hi, cur_before, lo)
+                s.tabs[idx].cursor = lo
+                s.tabs[idx].anchor = lo
+            } else if lo > 0u64 {
+                let prev = prev_utf8_offset(s.tabs[idx].buf, lo)
+                s.tabs[idx].buf.delete_range(prev, lo, cur_before, prev)
+                s.tabs[idx].cursor = prev
+                s.tabs[idx].anchor = prev
+            } else {
+                return
+            }
+            let (_, c) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
+            s.tabs[idx].preferred_col = c
+            ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+            if s.find_open && !s.find_query.is_empty() { recompute_search(mut s) }
+            refresh_active_highlights(mut s)
+        }
+        .DeleteForward => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            if !s.tabs[idx].extra_carets.is_empty() {
+                let prim = bloodpad.multicursor.CaretSpan {
+                    cursor: s.tabs[idx].cursor
+                    anchor: s.tabs[idx].anchor
+                    preferred_col: s.tabs[idx].preferred_col
+                }
+                let extras = std.mem.take(mut s.tabs[idx].extra_carets)
+                let (np, ne) = bloodpad.multicursor.apply_multi_delete_forward(mut s.tabs[idx].buf, prim, extras.view_of())
+                s.tabs[idx].cursor = np.cursor
+                s.tabs[idx].anchor = np.anchor
+                s.tabs[idx].preferred_col = np.preferred_col
+                s.tabs[idx].extra_carets = move ne
+                ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+                if s.find_open && !s.find_query.is_empty() { recompute_search(mut s) }
+                refresh_active_highlights(mut s)
+                return
+            }
+            let cur_before = s.tabs[idx].cursor
+            let (lo, hi) = selection_range(s.tabs[idx])
+            if hi > lo {
+                s.tabs[idx].buf.delete_range(lo, hi, cur_before, lo)
+                s.tabs[idx].cursor = lo
+                s.tabs[idx].anchor = lo
+            } else if lo < s.tabs[idx].buf.total_bytes {
+                let nxt = next_utf8_offset(s.tabs[idx].buf, lo)
+                s.tabs[idx].buf.delete_range(lo, nxt, cur_before, lo)
+                s.tabs[idx].cursor = lo
+                s.tabs[idx].anchor = lo
+            } else {
+                return
+            }
+            let (_, c) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
+            s.tabs[idx].preferred_col = c
+            ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+            if s.find_open && !s.find_query.is_empty() { recompute_search(mut s) }
+            refresh_active_highlights(mut s)
+        }
+        .DeleteWordLeft => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let (lo, hi) = selection_range(s.tabs[idx])
+            let cur_before = s.tabs[idx].cursor
+            if hi > lo {
+                s.tabs[idx].buf.delete_range(lo, hi, cur_before, lo)
+                s.tabs[idx].cursor = lo
+                s.tabs[idx].anchor = lo
+            } else if cur_before > 0u64 {
+                let target = word_left_offset(s.tabs[idx].buf, cur_before)
+                if target < cur_before {
+                    s.tabs[idx].buf.delete_range(target, cur_before, cur_before, target)
+                    s.tabs[idx].cursor = target
+                    s.tabs[idx].anchor = target
+                }
+            }
+            let (_, c) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
+            s.tabs[idx].preferred_col = c
+            ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows, s.viewport_cols, s.word_wrap)
+            if s.find_open && !s.find_query.is_empty() { recompute_search(mut s) }
+            refresh_active_highlights(mut s)
+        }
+        .DeleteWordRight => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let (lo, hi) = selection_range(s.tabs[idx])
+            let cur_before = s.tabs[idx].cursor
+            if hi > lo {
+                s.tabs[idx].buf.delete_range(lo, hi, cur_before, lo)
+                s.tabs[idx].cursor = lo
+                s.tabs[idx].anchor = lo
+            } else if cur_before < s.tabs[idx].buf.total_bytes {
+                let target = word_right_offset(s.tabs[idx].buf, cur_before)
+                if target > cur_before {
+                    s.tabs[idx].buf.delete_range(cur_before, target, cur_before, cur_before)
+                }
+            }
+            let (_, c) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
+            s.tabs[idx].preferred_col = c
+            ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows, s.viewport_cols, s.word_wrap)
+            if s.find_open && !s.find_query.is_empty() { recompute_search(mut s) }
+            refresh_active_highlights(mut s)
+        }
+        .DeleteToLineStart => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let (lo, hi) = selection_range(s.tabs[idx])
+            let cur_before = s.tabs[idx].cursor
+            if hi > lo {
+                s.tabs[idx].buf.delete_range(lo, hi, cur_before, lo)
+                s.tabs[idx].cursor = lo
+                s.tabs[idx].anchor = lo
+            } else {
+                let (ln, _) = s.tabs[idx].buf.offset_to_line_col(cur_before)
+                let (s_off, _) = s.tabs[idx].buf.line_byte_bounds(ln)
+                if cur_before > s_off {
+                    s.tabs[idx].buf.delete_range(s_off, cur_before, cur_before, s_off)
+                    s.tabs[idx].cursor = s_off
+                    s.tabs[idx].anchor = s_off
+                } else if cur_before > 0u64 {
+                    let prev = prev_utf8_offset(s.tabs[idx].buf, cur_before)
+                    s.tabs[idx].buf.delete_range(prev, cur_before, cur_before, prev)
+                    s.tabs[idx].cursor = prev
+                    s.tabs[idx].anchor = prev
+                }
+            }
+            let (_, c) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
+            s.tabs[idx].preferred_col = c
+            ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows, s.viewport_cols, s.word_wrap)
+            if s.find_open && !s.find_query.is_empty() { recompute_search(mut s) }
+            refresh_active_highlights(mut s)
+        }
+        .DeleteToLineEnd => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let (lo, hi) = selection_range(s.tabs[idx])
+            let cur_before = s.tabs[idx].cursor
+            if hi > lo {
+                s.tabs[idx].buf.delete_range(lo, hi, cur_before, lo)
+                s.tabs[idx].cursor = lo
+                s.tabs[idx].anchor = lo
+            } else {
+                let (ln, _) = s.tabs[idx].buf.offset_to_line_col(cur_before)
+                let (_, e_off) = s.tabs[idx].buf.line_byte_bounds(ln)
+                if e_off > cur_before {
+                    s.tabs[idx].buf.delete_range(cur_before, e_off, cur_before, cur_before)
+                } else if cur_before < s.tabs[idx].buf.total_bytes {
+                    let nxt = next_utf8_offset(s.tabs[idx].buf, cur_before)
+                    s.tabs[idx].buf.delete_range(cur_before, nxt, cur_before, cur_before)
+                }
+            }
+            let (_, c) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
+            s.tabs[idx].preferred_col = c
+            ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows, s.viewport_cols, s.word_wrap)
+            if s.find_open && !s.find_query.is_empty() { recompute_search(mut s) }
+            refresh_active_highlights(mut s)
+        }
+        .DuplicateLine => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let cur_before = s.tabs[idx].cursor
+            let (ln, col) = s.tabs[idx].buf.offset_to_line_col(cur_before)
+            let (_, line_end) = s.tabs[idx].buf.line_byte_bounds(ln)
+            let line_str = s.tabs[idx].buf.line_text(ln)
+            let eol_s = s.tabs[idx].buf.eol.bytes()
+            let ins = "$eol_s$line_str"
+            let after = line_end + eol_s.len() + col
+            s.tabs[idx].buf.insert_str(line_end, ins, cur_before, after)
+            s.tabs[idx].cursor = after
+            s.tabs[idx].anchor = after
+            ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+            refresh_active_highlights(mut s)
+        }
+        .MoveLineUp => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let cur_before = s.tabs[idx].cursor
+            let (ln, col) = s.tabs[idx].buf.offset_to_line_col(cur_before)
+            if ln == 0u64 { return }
+            let prev_ln = ln - 1u64
+            let (p_start, _) = s.tabs[idx].buf.line_byte_bounds(prev_ln)
+            let (_, c_end) = s.tabs[idx].buf.line_byte_bounds(ln)
+            let prev_txt = s.tabs[idx].buf.line_text(prev_ln)
+            let cur_txt = s.tabs[idx].buf.line_text(ln)
+            let eol_s = s.tabs[idx].buf.eol.bytes()
+            let swapped = "$cur_txt$eol_s$prev_txt"
+            let after = p_start + (if col <= cur_txt.len() { col } else { cur_txt.len() })
+            s.tabs[idx].buf.replace_range(p_start, c_end, swapped, cur_before, after)
+            s.tabs[idx].cursor = after
+            s.tabs[idx].anchor = after
+            ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+            refresh_active_highlights(mut s)
+        }
+        .MoveLineDown => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let cur_before = s.tabs[idx].cursor
+            let (ln, col) = s.tabs[idx].buf.offset_to_line_col(cur_before)
+            if ln + 1u64 >= s.tabs[idx].buf.total_lines { return }
+            let nxt_ln = ln + 1u64
+            let (c_start, _) = s.tabs[idx].buf.line_byte_bounds(ln)
+            let (_, n_end) = s.tabs[idx].buf.line_byte_bounds(nxt_ln)
+            let cur_txt = s.tabs[idx].buf.line_text(ln)
+            let nxt_txt = s.tabs[idx].buf.line_text(nxt_ln)
+            let eol_s = s.tabs[idx].buf.eol.bytes()
+            let swapped = "$nxt_txt$eol_s$cur_txt"
+            let after = c_start + nxt_txt.len() + eol_s.len() + (if col <= cur_txt.len() { col } else { cur_txt.len() })
+            s.tabs[idx].buf.replace_range(c_start, n_end, swapped, cur_before, after)
+            s.tabs[idx].cursor = after
+            s.tabs[idx].anchor = after
+            ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+            refresh_active_highlights(mut s)
+        }
+        .ToggleLineComment => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let cur_before = s.tabs[idx].cursor
+            let (ln, _) = s.tabs[idx].buf.offset_to_line_col(cur_before)
+            let (line_start, _) = s.tabs[idx].buf.line_byte_bounds(ln)
+            let line_str = s.tabs[idx].buf.line_text(ln)
+            let g_idx = s.tabs[idx].grammar_idx
+            let g_scope = if g_idx < s.grammars.len() { s.grammars[g_idx].scope_name.clone() } else { "source.blood" }
+            let prefix = comment_prefix_for_scope(g_scope)
+            let indent: u64 = 0u64
+            while indent < line_str.len() && (line_str.byte(indent) == ' ' || line_str.byte(indent) == '\t') {
+                indent += 1u64
+            }
+            let rest_v: view str = line_str[indent..line_str.len()]
+            let rest = rest_v.to_owned()
+            let ins_at = line_start + indent
+            if rest.starts_with(prefix) {
+                let new_cur = if cur_before >= ins_at + prefix.len() { cur_before - prefix.len() } else { ins_at }
+                s.tabs[idx].buf.delete_range(ins_at, ins_at + prefix.len(), cur_before, new_cur)
+                s.tabs[idx].cursor = new_cur
+                s.tabs[idx].anchor = new_cur
+            } else {
+                let new_cur = cur_before + prefix.len()
+                s.tabs[idx].buf.insert_str(ins_at, prefix, cur_before, new_cur)
+                s.tabs[idx].cursor = new_cur
+                s.tabs[idx].anchor = new_cur
+            }
+            refresh_active_highlights(mut s)
+        }
+        .DeleteLine => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let cur_before = s.tabs[idx].cursor
+            let (ln, _) = s.tabs[idx].buf.offset_to_line_col(cur_before)
+            let start = s.tabs[idx].buf.line_start_offset(ln)
+            let end = if ln + 1u64 < s.tabs[idx].buf.total_lines {
+                s.tabs[idx].buf.line_start_offset(ln + 1u64)
+            } else {
+                s.tabs[idx].buf.total_bytes
+            }
+            if end > start {
+                s.tabs[idx].buf.delete_range(start, end, cur_before, start)
+                s.tabs[idx].cursor = start
+                s.tabs[idx].anchor = start
+                ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+                refresh_active_highlights(mut s)
+            }
+        }
+        .TrimTrailingWhitespace => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            if s.tabs[idx].buf.is_paged() || s.tabs[idx].buf.total_bytes > 2_097_152u64 {
+                s.status_toast = "Trim whitespace skipped for huge paged file"
+                return
+            }
+            let raw = s.tabs[idx].buf.read_range_cached(0u64, s.tabs[idx].buf.total_bytes)
+            let txt = bloodpad.buffer.bytes_to_utf8_lossy(raw.view_of())
+            let lines = txt.lines()
+            let eol_s = s.tabs[idx].buf.eol.bytes()
+            let out = std.bytes.Bytes.with_capacity(txt.len())
+            let trimmed_count: u64 = 0u64
+            for i in 0u64..lines.len() {
+                let ln = lines[i]
+                let end = ln.len()
+                while end > 0u64 && (ln.byte(end - 1u64) == ' ' || ln.byte(end - 1u64) == '\t' || ln.byte(end - 1u64) == '\r') {
+                    end -= 1u64
+                }
+                if end < ln.len() { trimmed_count += 1u64 }
+                let v: view str = ln[0u64..end]
+                out.push_str(v.to_owned())
+                if i + 1u64 < lines.len() || txt.ends_with("\n") {
+                    out.push_str(eol_s)
+                }
+            }
+            let next_str = try { out.to_str()? } catch { std.Malformed { .. } => return }
+            if next_str != txt {
+                let total = s.tabs[idx].buf.total_bytes
+                s.tabs[idx].buf.replace_range(0u64, total, next_str, s.tabs[idx].cursor, 0u64)
+                s.tabs[idx].cursor = 0u64
+                s.tabs[idx].anchor = 0u64
+                refresh_active_highlights(mut s)
+                s.status_toast = "Trimmed trailing whitespace on $trimmed_count lines"
+            } else {
+                s.status_toast = "No trailing whitespace found"
+            }
+        }
+        .SortLinesAsc => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            if s.tabs[idx].buf.is_paged() || s.tabs[idx].buf.total_bytes > 2_097_152u64 {
+                s.status_toast = "Sort lines skipped for huge paged file"
+                return
+            }
+            let (sel_lo, sel_hi) = selection_range(s.tabs[idx])
+            let (start_ln, end_ln) = if sel_hi > sel_lo {
+                let (l0, _) = s.tabs[idx].buf.offset_to_line_col(sel_lo)
+                let (l1, _) = s.tabs[idx].buf.offset_to_line_col(sel_hi)
+                (l0, l1)
+            } else {
+                let last = if s.tabs[idx].buf.total_lines > 0u64 { s.tabs[idx].buf.total_lines - 1u64 } else { 0u64 }
+                // Exclude the empty trailing sentinel line after a final newline so it doesn't sort to line 0.
+                let adj_last = if last > 0u64 && s.tabs[idx].buf.line_text(last).is_empty() { last - 1u64 } else { last }
+                (0u64, adj_last)
+            }
+            if end_ln <= start_ln { return }
+            let (rep_start, _) = s.tabs[idx].buf.line_byte_bounds(start_ln)
+            let (_, rep_end) = s.tabs[idx].buf.line_byte_bounds(end_ln)
+            let rows: Vec<str> = []
+            let li = start_ln
+            while li <= end_ln {
+                rows.push(s.tabs[idx].buf.line_text(li))
+                li += 1u64
+            }
+            rows.sort()
+            let eol_s = s.tabs[idx].buf.eol.bytes()
+            let out = std.bytes.Bytes.with_capacity(rep_end - rep_start + 16u64)
+            for ri in 0u64..rows.len() {
+                out.push_str(rows[ri])
+                if ri + 1u64 < rows.len() { out.push_str(eol_s) }
+            }
+            let joined = try { out.to_str()? } catch { std.Malformed { .. } => return }
+            s.tabs[idx].buf.replace_range(rep_start, rep_end, joined, s.tabs[idx].cursor, rep_start)
+            s.tabs[idx].cursor = rep_start
+            s.tabs[idx].anchor = rep_start
+            refresh_active_highlights(mut s)
+            s.status_toast = "Sorted ${rows.len()} lines ascending"
+        }
+        .TransformCase { op } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let toast = bloodpad.ops.apply_case_op(mut s.tabs[idx], op)
+            refresh_active_highlights(mut s)
+            if !s.find_query.is_empty() { recompute_search(mut s) }
+            s.status_toast = move toast
+        }
+        .TransformLines { op } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let toast = bloodpad.ops.apply_line_op(mut s.tabs[idx], op)
+            refresh_active_highlights(mut s)
+            if !s.find_query.is_empty() { recompute_search(mut s) }
+            s.status_toast = move toast
+        }
+        .Undo => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            match s.tabs[idx].buf.undo() {
+                .Some(pos) => {
+                    let clamped = if pos > s.tabs[idx].buf.total_bytes { s.tabs[idx].buf.total_bytes } else { pos }
+                    s.tabs[idx].cursor = clamped
+                    s.tabs[idx].anchor = clamped
+                    let (_, c) = s.tabs[idx].buf.offset_to_line_col(clamped)
+                    s.tabs[idx].preferred_col = c
+                    ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+                    if s.find_open && !s.find_query.is_empty() { recompute_search(mut s) }
+                    refresh_active_highlights(mut s)
+                    s.status_toast = "Undo"
+                }
+                .None => { s.status_toast = "Nothing to undo" }
+            }
+        }
+        .Redo => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            match s.tabs[idx].buf.redo() {
+                .Some(pos) => {
+                    let clamped = if pos > s.tabs[idx].buf.total_bytes { s.tabs[idx].buf.total_bytes } else { pos }
+                    s.tabs[idx].cursor = clamped
+                    s.tabs[idx].anchor = clamped
+                    let (_, c) = s.tabs[idx].buf.offset_to_line_col(clamped)
+                    s.tabs[idx].preferred_col = c
+                    ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+                    if s.find_open && !s.find_query.is_empty() { recompute_search(mut s) }
+                    refresh_active_highlights(mut s)
+                    s.status_toast = "Redo"
+                }
+                .None => { s.status_toast = "Nothing to redo" }
+            }
+        }
+
+        // ---- Clipboard ----
+        .RequestCopy => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let txt = if !s.tabs[idx].extra_carets.is_empty() {
+                let prim = bloodpad.multicursor.CaretSpan {
+                    cursor: s.tabs[idx].cursor
+                    anchor: s.tabs[idx].anchor
+                    preferred_col: s.tabs[idx].preferred_col
+                }
+                bloodpad.multicursor.collect_multi_copy(s.tabs[idx].buf, prim, s.tabs[idx].extra_carets.view_of())
+            } else {
+                selected_text(s.tabs[idx])
+            }
+            if !txt.is_empty() {
+                s.pending_io = .ClipboardCopy { text: txt }
+                s.status_toast = "Copied selection"
+            }
+        }
+        .RequestCut => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            if !s.tabs[idx].extra_carets.is_empty() {
+                let prim = bloodpad.multicursor.CaretSpan {
+                    cursor: s.tabs[idx].cursor
+                    anchor: s.tabs[idx].anchor
+                    preferred_col: s.tabs[idx].preferred_col
+                }
+                let txt = bloodpad.multicursor.collect_multi_copy(s.tabs[idx].buf, prim, s.tabs[idx].extra_carets.view_of())
+                if !txt.is_empty() {
+                    let extras = std.mem.take(mut s.tabs[idx].extra_carets)
+                    let (np, ne) = bloodpad.multicursor.apply_multi_insert(mut s.tabs[idx].buf, prim, extras.view_of(), "")
+                    s.tabs[idx].cursor = np.cursor
+                    s.tabs[idx].anchor = np.anchor
+                    s.tabs[idx].preferred_col = np.preferred_col
+                    s.tabs[idx].extra_carets = move ne
+                    s.pending_io = .ClipboardCut { text: txt }
+                    refresh_active_highlights(mut s)
+                    s.status_toast = "Cut multi-selection"
+                }
+                return
+            }
+            let txt = selected_text(s.tabs[idx])
+            if !txt.is_empty() {
+                let (lo, hi) = selection_range(s.tabs[idx])
+                let cur_before = s.tabs[idx].cursor
+                s.tabs[idx].buf.delete_range(lo, hi, cur_before, lo)
+                s.tabs[idx].cursor = lo
+                s.tabs[idx].anchor = lo
+                s.pending_io = .ClipboardCut { text: txt }
+                s.status_toast = "Cut selection"
+                refresh_active_highlights(mut s)
+            }
+        }
+        .RequestPaste => {
+            s.pending_io = .ClipboardPaste
+        }
+        .PasteReceived { text } => {
+            reduce(mut s, .InsertText { text })
+        }
+
+        // ---- Cursor & Selection ----
+        .MoveLeft { extend } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let (lo, hi) = selection_range(s.tabs[idx])
+            let next_pos = if !extend && hi > lo {
+                lo
+            } else {
+                prev_utf8_offset(s.tabs[idx].buf, s.tabs[idx].cursor)
+            }
+            s.tabs[idx].cursor = next_pos
+            if !extend { s.tabs[idx].anchor = next_pos }
+            let (_, c) = s.tabs[idx].buf.offset_to_line_col(next_pos)
+            s.tabs[idx].preferred_col = c
+            ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows, s.viewport_cols, s.word_wrap)
+            refresh_active_highlights(mut s)
+        }
+        .MoveRight { extend } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let (lo, hi) = selection_range(s.tabs[idx])
+            let next_pos = if !extend && hi > lo {
+                hi
+            } else {
+                next_utf8_offset(s.tabs[idx].buf, s.tabs[idx].cursor)
+            }
+            s.tabs[idx].cursor = next_pos
+            if !extend { s.tabs[idx].anchor = next_pos }
+            let (_, c) = s.tabs[idx].buf.offset_to_line_col(next_pos)
+            s.tabs[idx].preferred_col = c
+            ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows, s.viewport_cols, s.word_wrap)
+            refresh_active_highlights(mut s)
+        }
+        .MoveWordLeft { extend } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let next_pos = word_left_offset(s.tabs[idx].buf, s.tabs[idx].cursor)
+            s.tabs[idx].cursor = next_pos
+            if !extend { s.tabs[idx].anchor = next_pos }
+            let (_, c) = s.tabs[idx].buf.offset_to_line_col(next_pos)
+            s.tabs[idx].preferred_col = c
+            ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows, s.viewport_cols, s.word_wrap)
+            refresh_active_highlights(mut s)
+        }
+        .MoveWordRight { extend } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let next_pos = word_right_offset(s.tabs[idx].buf, s.tabs[idx].cursor)
+            s.tabs[idx].cursor = next_pos
+            if !extend { s.tabs[idx].anchor = next_pos }
+            let (_, c) = s.tabs[idx].buf.offset_to_line_col(next_pos)
+            s.tabs[idx].preferred_col = c
+            ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows, s.viewport_cols, s.word_wrap)
+            refresh_active_highlights(mut s)
+        }
+        .MoveSubwordLeft { extend } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let next_pos = subword_left_offset(s.tabs[idx].buf, s.tabs[idx].cursor)
+            s.tabs[idx].cursor = next_pos
+            if !extend { s.tabs[idx].anchor = next_pos }
+            let (_, c) = s.tabs[idx].buf.offset_to_line_col(next_pos)
+            s.tabs[idx].preferred_col = c
+            ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows, s.viewport_cols, s.word_wrap)
+            refresh_active_highlights(mut s)
+        }
+        .MoveSubwordRight { extend } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let next_pos = subword_right_offset(s.tabs[idx].buf, s.tabs[idx].cursor)
+            s.tabs[idx].cursor = next_pos
+            if !extend { s.tabs[idx].anchor = next_pos }
+            let (_, c) = s.tabs[idx].buf.offset_to_line_col(next_pos)
+            s.tabs[idx].preferred_col = c
+            ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows, s.viewport_cols, s.word_wrap)
+            refresh_active_highlights(mut s)
+        }
+        .MoveUp { extend } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let (lo, hi) = selection_range(s.tabs[idx])
+            let base = if !extend && hi > lo { lo } else { s.tabs[idx].cursor }
+            let (ln, _) = s.tabs[idx].buf.offset_to_line_col(base)
+            let next_pos = if ln > 0u64 {
+                let prev_ln = bloodpad.folding.prev_visible_line(ln, s.tabs[idx].fold_hidden.view_of())
+                s.tabs[idx].buf.line_col_to_offset(prev_ln, s.tabs[idx].preferred_col)
+            } else {
+                s.tabs[idx].preferred_col = 0u64
+                0u64
+            }
+            s.tabs[idx].cursor = next_pos
+            if !extend { s.tabs[idx].anchor = next_pos }
+            ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows, s.viewport_cols, s.word_wrap)
+            refresh_active_highlights(mut s)
+        }
+        .MoveDown { extend } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let (lo, hi) = selection_range(s.tabs[idx])
+            let base = if !extend && hi > lo { hi } else { s.tabs[idx].cursor }
+            let (ln, _) = s.tabs[idx].buf.offset_to_line_col(base)
+            let total = s.tabs[idx].buf.total_lines
+            let next_ln = bloodpad.folding.next_visible_line(ln, total, s.tabs[idx].fold_hidden.view_of())
+            let next_pos = if next_ln > ln {
+                s.tabs[idx].buf.line_col_to_offset(next_ln, s.tabs[idx].preferred_col)
+            } else {
+                let end_off = s.tabs[idx].buf.total_bytes
+                let (_, ec) = s.tabs[idx].buf.offset_to_line_col(end_off)
+                s.tabs[idx].preferred_col = ec
+                end_off
+            }
+            s.tabs[idx].cursor = next_pos
+            if !extend { s.tabs[idx].anchor = next_pos }
+            ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows, s.viewport_cols, s.word_wrap)
+            refresh_active_highlights(mut s)
+        }
+        .MoveLineHome { extend } => {
+            // Smart Home (when enabled): toggles between first non-whitespace and column 0.
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let cur = s.tabs[idx].cursor
+            let (ln, _) = s.tabs[idx].buf.offset_to_line_col(cur)
+            let (s_off, _) = s.tabs[idx].buf.line_byte_bounds(ln)
+            let target = if s.settings.smart_home {
+                let line = s.tabs[idx].buf.line_text(ln)
+                let indent: u64 = 0u64
+                while indent < line.len() && (line.byte(indent) == ' ' || line.byte(indent) == '\t') {
+                    indent += 1u64
+                }
+                let indent_off = s_off + indent
+                if indent > 0u64 && cur != indent_off { indent_off } else { s_off }
+            } else {
+                s_off
+            }
+            s.tabs[idx].cursor = target
+            if !extend { s.tabs[idx].anchor = target }
+            s.tabs[idx].preferred_col = if target >= s_off { target - s_off } else { 0u64 }
+            ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows, s.viewport_cols, s.word_wrap)
+            refresh_active_highlights(mut s)
+        }
+        .MoveLineEnd { extend } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let (ln, _) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
+            let (s_off, e_off) = s.tabs[idx].buf.line_byte_bounds(ln)
+            s.tabs[idx].cursor = e_off
+            if !extend { s.tabs[idx].anchor = e_off }
+            s.tabs[idx].preferred_col = if e_off >= s_off { e_off - s_off } else { 0u64 }
+            ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows, s.viewport_cols, s.word_wrap)
+            refresh_active_highlights(mut s)
+        }
+        .MoveDocStart { extend } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            s.tabs[idx].cursor = 0u64
+            if !extend { s.tabs[idx].anchor = 0u64 }
+            s.tabs[idx].preferred_col = 0u64
+            s.tabs[idx].scroll_line = 0u64
+            if s.tabs[idx].buf.is_paged() { s.tabs[idx].needs_prefetch = true }
+            refresh_active_highlights(mut s)
+        }
+        .MoveDocEnd { extend } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let end_off = s.tabs[idx].buf.total_bytes
+            s.tabs[idx].cursor = end_off
+            if !extend { s.tabs[idx].anchor = end_off }
+            let last_ln = if s.tabs[idx].buf.total_lines > 0u64 { s.tabs[idx].buf.total_lines - 1u64 } else { 0u64 }
+            let rows = if s.viewport_rows > 2u64 { s.viewport_rows } else { 20u64 }
+            s.tabs[idx].scroll_line = if last_ln >= rows { last_ln - rows + 1u64 } else { 0u64 }
+            if s.tabs[idx].buf.is_paged() { s.tabs[idx].needs_prefetch = true }
+            refresh_active_highlights(mut s)
+        }
+        .PageUp { extend } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let step = if s.viewport_rows > 4u64 { s.viewport_rows - 2u64 } else { 10u64 }
+            let total = s.tabs[idx].buf.total_lines
+            let (ln, _) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
+            let next_ln = if s.tabs[idx].fold_hidden.is_empty() {
+                s.tabs[idx].scroll_line = if s.tabs[idx].scroll_line >= step { s.tabs[idx].scroll_line - step } else { 0u64 }
+                if ln >= step { ln - step } else { 0u64 }
+            } else {
+                let cv = bloodpad.folding.logical_to_visible(ln, s.tabs[idx].fold_hidden.view_of())
+                let sv = bloodpad.folding.logical_to_visible(s.tabs[idx].scroll_line, s.tabs[idx].fold_hidden.view_of())
+                let nsv = if sv >= step { sv - step } else { 0u64 }
+                s.tabs[idx].scroll_line = bloodpad.folding.visible_to_logical(nsv, total, s.tabs[idx].fold_hidden.view_of())
+                let ncv = if cv >= step { cv - step } else { 0u64 }
+                bloodpad.folding.visible_to_logical(ncv, total, s.tabs[idx].fold_hidden.view_of())
+            }
+            if s.tabs[idx].buf.is_paged() { s.tabs[idx].needs_prefetch = true }
+            let next_pos = s.tabs[idx].buf.line_col_to_offset(next_ln, s.tabs[idx].preferred_col)
+            s.tabs[idx].cursor = next_pos
+            if !extend { s.tabs[idx].anchor = next_pos }
+            refresh_active_highlights(mut s)
+        }
+        .PageDown { extend } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let step = if s.viewport_rows > 4u64 { s.viewport_rows - 2u64 } else { 10u64 }
+            let total = s.tabs[idx].buf.total_lines
+            let max_ln = if total > 0u64 { total - 1u64 } else { 0u64 }
+            let (ln, _) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
+            let next_ln = if s.tabs[idx].fold_hidden.is_empty() {
+                let max_scroll = if max_ln >= s.viewport_rows / 2u64 { max_ln - s.viewport_rows / 2u64 } else { 0u64 }
+                let ns = s.tabs[idx].scroll_line + step
+                s.tabs[idx].scroll_line = if ns > max_scroll { max_scroll } else { ns }
+                if ln + step < max_ln { ln + step } else { max_ln }
+            } else {
+                let vis_total = bloodpad.folding.visible_line_count(total, s.tabs[idx].fold_hidden.view_of())
+                let max_v = if vis_total > 0u64 { vis_total - 1u64 } else { 0u64 }
+                let cv = bloodpad.folding.logical_to_visible(ln, s.tabs[idx].fold_hidden.view_of())
+                let sv = bloodpad.folding.logical_to_visible(s.tabs[idx].scroll_line, s.tabs[idx].fold_hidden.view_of())
+                let max_sv = if max_v >= s.viewport_rows / 2u64 { max_v - s.viewport_rows / 2u64 } else { 0u64 }
+                let nsv = if sv + step > max_sv { max_sv } else { sv + step }
+                s.tabs[idx].scroll_line = bloodpad.folding.visible_to_logical(nsv, total, s.tabs[idx].fold_hidden.view_of())
+                let ncv = if cv + step < max_v { cv + step } else { max_v }
+                bloodpad.folding.visible_to_logical(ncv, total, s.tabs[idx].fold_hidden.view_of())
+            }
+            if s.tabs[idx].buf.is_paged() { s.tabs[idx].needs_prefetch = true }
+            let next_pos = s.tabs[idx].buf.line_col_to_offset(next_ln, s.tabs[idx].preferred_col)
+            s.tabs[idx].cursor = next_pos
+            if !extend { s.tabs[idx].anchor = next_pos }
+            refresh_active_highlights(mut s)
+        }
+        .SelectAll => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            s.tabs[idx].anchor = 0u64
+            s.tabs[idx].cursor = s.tabs[idx].buf.total_bytes
+            refresh_active_highlights(mut s)
+        }
+        .SelectLine => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let (ln, _) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
+            let start = s.tabs[idx].buf.line_start_offset(ln)
+            let end = if ln + 1u64 < s.tabs[idx].buf.total_lines {
+                s.tabs[idx].buf.line_start_offset(ln + 1u64)
+            } else {
+                s.tabs[idx].buf.total_bytes
+            }
+            s.tabs[idx].anchor = start
+            s.tabs[idx].cursor = end
+            refresh_active_highlights(mut s)
+        }
+        .ExpandSelectionToWord => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let (ln, col) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
+            reduce(mut s, .DoubleClickWord { line: ln, col })
+        }
+        .JumpToMatchingBracket => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            match find_matching_bracket(s.tabs[idx]) {
+                .Some(pair) => {
+                    let cur = s.tabs[idx].cursor
+                    let target = if cur == pair.0 || (cur > 0u64 && cur - 1u64 == pair.0) { pair.1 } else { pair.0 }
+                    s.tabs[idx].cursor = target
+                    s.tabs[idx].anchor = target
+                    ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+                    refresh_active_highlights(mut s)
+                }
+                .None => { s.status_toast = "No matching bracket at caret" }
+            }
+        }
+        .ClickPosition { line, col, extend } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            s.split_focused = false
+            s.col_select_active = false
+            s.tabs[idx].extra_carets.clear()
+            let off = s.tabs[idx].buf.line_col_to_offset(line, col)
+            s.tabs[idx].cursor = off
+            if !extend { s.tabs[idx].anchor = off }
+            let (_, c) = s.tabs[idx].buf.offset_to_line_col(off)
+            s.tabs[idx].preferred_col = c
+            s.mouse_selecting = true
+            refresh_active_highlights(mut s)
+        }
+        .DragSelectPosition { line, col } => {
+            if s.active_tab >= s.tabs.len() || !s.mouse_selecting { return }
+            let idx = s.active_tab
+            let off = s.tabs[idx].buf.line_col_to_offset(line, col)
+            if off != s.tabs[idx].cursor {
+                s.tabs[idx].cursor = off
+                let (_, c) = s.tabs[idx].buf.offset_to_line_col(off)
+                s.tabs[idx].preferred_col = c
+                ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+                refresh_active_highlights(mut s)
+            }
+        }
+        .EndMouseSelect => {
+            s.mouse_selecting = false
+            s.col_select_active = false
+        }
+        .DoubleClickWord { line, col } => {
+            if s.active_tab >= s.tabs.len() { return }
+            s.mouse_selecting = false
+            let idx = s.active_tab
+            let txt = s.tabs[idx].buf.line_text(line)
+            let (line_start, _) = s.tabs[idx].buf.line_byte_bounds(line)
+            if txt.len() == 0u64 { return }
+            let p = if col < txt.len() { col } else { txt.len() - 1u64 }
+            let lo = p
+            while lo > 0u64 && is_ident_byte(txt.byte(lo - 1u64)) { lo -= 1u64 }
+            let hi = p
+            while hi < txt.len() && is_ident_byte(txt.byte(hi)) { hi += 1u64 }
+            if hi == lo && p < txt.len() { hi = p + 1u64 }
+            s.tabs[idx].anchor = line_start + lo
+            s.tabs[idx].cursor = line_start + hi
+            s.tabs[idx].preferred_col = hi
+            refresh_active_highlights(mut s)
+        }
+        .TripleClickLine { line } => {
+            if s.active_tab >= s.tabs.len() { return }
+            s.mouse_selecting = false
+            let idx = s.active_tab
+            let start = s.tabs[idx].buf.line_start_offset(line)
+            let end = if line + 1u64 < s.tabs[idx].buf.total_lines {
+                s.tabs[idx].buf.line_start_offset(line + 1u64)
+            } else {
+                s.tabs[idx].buf.total_bytes
+            }
+            s.tabs[idx].anchor = start
+            s.tabs[idx].cursor = end
+            refresh_active_highlights(mut s)
+        }
+
+        // ---- Scrolling ----
+        .ScrollLines { delta } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let total = s.tabs[idx].buf.total_lines
+            let has_folds = !s.tabs[idx].fold_hidden.is_empty()
+            let vis_total = if has_folds { bloodpad.folding.visible_line_count(total, s.tabs[idx].fold_hidden.view_of()) } else { total }
+            let max_top = if s.settings.scroll_past_end {
+                if vis_total > 1u64 { vis_total - 1u64 } else { 0u64 }
+            } else {
+                if vis_total > s.viewport_rows { vis_total - s.viewport_rows } else { 0u64 }
+            }
+            let cur_v = if has_folds { bloodpad.folding.logical_to_visible(s.tabs[idx].scroll_line, s.tabs[idx].fold_hidden.view_of()) } else { s.tabs[idx].scroll_line }
+            let next_v = if delta < 0 {
+                let back = (0 - delta).to_u64()
+                if cur_v > back { cur_v - back } else { 0u64 }
+            } else {
+                let fwd = delta.to_u64()
+                if cur_v + fwd > max_top { max_top } else { cur_v + fwd }
+            }
+            let next = if has_folds { bloodpad.folding.visible_to_logical(next_v, total, s.tabs[idx].fold_hidden.view_of()) } else { next_v }
+            if next != s.tabs[idx].scroll_line {
+                s.tabs[idx].scroll_line = next
+                if s.split_open && s.split_sync_v {
+                    s.split_scroll_line = next
+                }
+                if s.tabs[idx].tail_mode {
+                    s.tabs[idx].tail_pinned = next + s.viewport_rows >= total
+                }
+                if s.tabs[idx].buf.is_paged() {
+                    s.tabs[idx].needs_prefetch = true
+                } else {
+                    refresh_active_highlights(mut s)
+                }
+            }
+        }
+        .ScrollWheel { dx, dy, row_h, char_w, precise } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let step_h = if row_h < 12.0 { 20.0 } else { row_h }
+            let step_w = if char_w < 5.0 { 8.0 } else { char_w }
+            let speed_scale = (s.settings.scroll_speed_pct.to_f32()) / 100.0
+            let sdy = dy * speed_scale
+            let sdx = dx * speed_scale
+            let lines_delta: i64 = if precise {
+                let acc = s.tabs[idx].scroll_px_acc + sdy
+                let whole = (acc / step_h).to_i64()
+                s.tabs[idx].scroll_px_acc = acc - (whole.to_f32() * step_h)
+                whole
+            } else {
+                s.tabs[idx].scroll_px_acc = 0.0
+                if sdy > 0.0 {
+                    let d = (sdy / step_h).to_i64()
+                    if d < 1 { 3 } else if d > 12 { 12 } else { d }
+                } else if sdy < 0.0 {
+                    let d = (sdy / step_h).to_i64()
+                    if d > -1 { -3 } else if d < -12 { -12 } else { d }
+                } else {
+                    0
+                }
+            }
+            if lines_delta != 0 {
+                let total = s.tabs[idx].buf.total_lines
+                let has_folds = !s.tabs[idx].fold_hidden.is_empty()
+                let vis_total = if has_folds { bloodpad.folding.visible_line_count(total, s.tabs[idx].fold_hidden.view_of()) } else { total }
+                let max_top = if s.settings.scroll_past_end {
+                    if vis_total > 1u64 { vis_total - 1u64 } else { 0u64 }
+                } else {
+                    if vis_total > s.viewport_rows { vis_total - s.viewport_rows } else { 0u64 }
+                }
+                let cur_v = if has_folds { bloodpad.folding.logical_to_visible(s.tabs[idx].scroll_line, s.tabs[idx].fold_hidden.view_of()) } else { s.tabs[idx].scroll_line }
+                let next_v = if lines_delta < 0 {
+                    let back = (0 - lines_delta).to_u64()
+                    if cur_v > back { cur_v - back } else { 0u64 }
+                } else {
+                    let fwd = lines_delta.to_u64()
+                    if cur_v + fwd > max_top { max_top } else { cur_v + fwd }
+                }
+                if next_v == 0u64 || next_v == max_top {
+                    s.tabs[idx].scroll_px_acc = 0.0
+                }
+                let next = if has_folds { bloodpad.folding.visible_to_logical(next_v, total, s.tabs[idx].fold_hidden.view_of()) } else { next_v }
+                if next != s.tabs[idx].scroll_line {
+                    s.tabs[idx].scroll_line = next
+                    if s.split_open && s.split_sync_v {
+                        s.split_scroll_line = next
+                    }
+                    if s.tabs[idx].tail_mode {
+                        s.tabs[idx].tail_pinned = next + s.viewport_rows >= total
+                    }
+                    if s.tabs[idx].buf.is_paged() {
+                        s.tabs[idx].needs_prefetch = true
+                    } else {
+                        refresh_active_highlights(mut s)
+                    }
+                }
+            }
+            if !s.word_wrap && sdx != 0.0 {
+                let cols_delta: i64 = if precise {
+                    let acc_x = s.tabs[idx].scroll_col_px_acc + sdx
+                    let whole_x = (acc_x / step_w).to_i64()
+                    s.tabs[idx].scroll_col_px_acc = acc_x - (whole_x.to_f32() * step_w)
+                    whole_x
+                } else {
+                    s.tabs[idx].scroll_col_px_acc = 0.0
+                    if sdx > 0.0 { 4 } else { -4 }
+                }
+                if cols_delta != 0 {
+                    let max_c = max_scroll_col(s.tabs[idx], s.viewport_cols)
+                    let cur_c = s.tabs[idx].scroll_col
+                    let next_c = if cols_delta < 0 {
+                        let back = (0 - cols_delta).to_u64()
+                        if cur_c > back { cur_c - back } else { 0u64 }
+                    } else {
+                        let fwd = cols_delta.to_u64()
+                        if cur_c + fwd > max_c { max_c } else { cur_c + fwd }
+                    }
+                    if next_c == 0u64 || next_c == max_c { s.tabs[idx].scroll_col_px_acc = 0.0 }
+                    s.tabs[idx].scroll_col = next_c
+                    if s.split_open && s.split_sync_h {
+                        s.split_scroll_col = next_c
+                    }
+                }
+            }
+        }
+        .ScrollToLine { line } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let total = s.tabs[idx].buf.total_lines
+            let clamped = if s.tabs[idx].fold_hidden.is_empty() {
+                let max_top = if total > 1u64 { total - 1u64 } else { 0u64 }
+                if line > max_top { max_top } else { line }
+            } else {
+                let vis_total = bloodpad.folding.visible_line_count(total, s.tabs[idx].fold_hidden.view_of())
+                let max_v = if vis_total > 1u64 { vis_total - 1u64 } else { 0u64 }
+                let clamped_v = if line > max_v { max_v } else { line }
+                bloodpad.folding.visible_to_logical(clamped_v, total, s.tabs[idx].fold_hidden.view_of())
+            }
+            if clamped != s.tabs[idx].scroll_line {
+                s.tabs[idx].scroll_line = clamped
+                if s.split_open && s.split_sync_v {
+                    s.split_scroll_line = clamped
+                }
+                if s.tabs[idx].tail_mode {
+                    s.tabs[idx].tail_pinned = clamped + s.viewport_rows >= total
+                }
+                if s.tabs[idx].buf.is_paged() {
+                    s.tabs[idx].needs_prefetch = true
+                } else {
+                    refresh_active_highlights(mut s)
+                }
+            }
+        }
+        .ScrollCols { delta } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let max_c = max_scroll_col(s.tabs[idx], s.viewport_cols)
+            let cur = s.tabs[idx].scroll_col
+            let next = if delta < 0 {
+                let back = (0 - delta).to_u64()
+                if cur > back { cur - back } else { 0u64 }
+            } else {
+                let fwd = delta.to_u64()
+                if cur + fwd > max_c { max_c } else { cur + fwd }
+            }
+            s.tabs[idx].scroll_col = next
+        }
+        .ScrollToCol { col } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let max_c = max_scroll_col(s.tabs[s.active_tab], s.viewport_cols)
+            let clamped = if col > max_c { max_c } else { col }
+            s.tabs[s.active_tab].scroll_col = clamped
+            s.tabs[s.active_tab].scroll_col_px_acc = 0.0
+        }
+
+        // ---- Bookmarks ----
+        .ToggleBookmark { line } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let next_bm: Vec<u64> = []
+            let removed = false
+            for i in 0u64..s.tabs[idx].bookmarks.len() {
+                let b = s.tabs[idx].bookmarks[i]
+                if b == line {
+                    removed = true
+                } else {
+                    next_bm.push(b)
+                }
+            }
+            if !removed {
+                next_bm.push(line)
+                next_bm.sort()
+            }
+            s.tabs[idx].bookmarks = move next_bm
+            s.status_toast = if removed { "Bookmark removed (Ln ${line + 1u64})" } else { "Bookmarked Ln ${line + 1u64}" }
+        }
+        .ToggleBookmarkAtCursor => {
+            if s.active_tab >= s.tabs.len() { return }
+            let (ln, _) = s.tabs[s.active_tab].buf.offset_to_line_col(s.tabs[s.active_tab].cursor)
+            reduce(mut s, .ToggleBookmark { line: ln })
+        }
+        .NextBookmark => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let bms = s.tabs[idx].bookmarks.view_of()
+            if bms.len() == 0u64 {
+                s.status_toast = "No bookmarks in current tab"
+                return
+            }
+            let (cur_ln, _) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
+            let target = bms[0]
+            for i in 0u64..bms.len() {
+                if bms[i] > cur_ln {
+                    target = bms[i]
+                    break
+                }
+            }
+            let off = s.tabs[idx].buf.line_col_to_offset(target, 0u64)
+            s.tabs[idx].cursor = off
+            s.tabs[idx].anchor = off
+            ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+            refresh_active_highlights(mut s)
+            s.status_toast = "Jumped to bookmark Ln ${target + 1u64}"
+        }
+        .PrevBookmark => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let bms = s.tabs[idx].bookmarks.view_of()
+            if bms.len() == 0u64 {
+                s.status_toast = "No bookmarks in current tab"
+                return
+            }
+            let (cur_ln, _) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
+            let target = bms[bms.len() - 1u64]
+            let i = bms.len()
+            while i > 0u64 {
+                i -= 1u64
+                if bms[i] < cur_ln {
+                    target = bms[i]
+                    break
+                }
+            }
+            let off = s.tabs[idx].buf.line_col_to_offset(target, 0u64)
+            s.tabs[idx].cursor = off
+            s.tabs[idx].anchor = off
+            ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+            refresh_active_highlights(mut s)
+            s.status_toast = "Jumped to bookmark Ln ${target + 1u64}"
+        }
+        .ClearBookmarks => {
+            if s.active_tab >= s.tabs.len() { return }
+            s.tabs[s.active_tab].bookmarks.clear()
+            s.status_toast = "Cleared all bookmarks in current tab"
+        }
+        .CopyBookmarkedLines => {
+            if s.active_tab >= s.tabs.len() { return }
+            match bloodpad.ops.copy_bookmarked_lines(s.tabs[s.active_tab]) {
+                .Ok((text, count)) => {
+                    s.pending_io = .ClipboardCopy { text: move text }
+                    s.status_toast = "Copied $count bookmarked line(s)"
+                }
+                .Err(err) => { s.status_toast = move err }
+            }
+        }
+        .CutBookmarkedLines => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            match bloodpad.ops.cut_bookmarked_lines(mut s.tabs[idx]) {
+                .Ok((text, count)) => {
+                    refresh_active_highlights(mut s)
+                    if !s.find_query.is_empty() { recompute_search(mut s) }
+                    s.pending_io = .ClipboardCut { text: move text }
+                    s.status_toast = "Cut $count bookmarked line(s)"
+                }
+                .Err(err) => { s.status_toast = move err }
+            }
+        }
+        .RemoveBookmarkedLines => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let toast = bloodpad.ops.remove_bookmarked_lines(mut s.tabs[idx])
+            refresh_active_highlights(mut s)
+            if !s.find_query.is_empty() { recompute_search(mut s) }
+            s.status_toast = move toast
+        }
+        .RemoveUnmarkedLines => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let toast = bloodpad.ops.remove_unmarked_lines(mut s.tabs[idx])
+            refresh_active_highlights(mut s)
+            if !s.find_query.is_empty() { recompute_search(mut s) }
+            s.status_toast = move toast
+        }
+        .InvertBookmarks => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            s.status_toast = bloodpad.ops.invert_bookmarks(mut s.tabs[idx])
+        }
+        .MarkPenAtCursor { pen } => {
+            if pen >= 5u64 || s.active_tab >= s.tabs.len() { return }
+            let tab = s.tabs[s.active_tab]
+            let token = if has_selection(tab) {
+                selected_text(tab)
+            } else {
+                let (ln, col) = tab.buf.offset_to_line_col(tab.cursor)
+                let txt = tab.buf.line_text(ln)
+                if txt.len() == 0u64 {
+                    ""
+                } else {
+                    let p = if col < txt.len() { col } else { txt.len() - 1u64 }
+                    let lo = p
+                    while lo > 0u64 && is_ident_byte(txt.byte(lo - 1u64)) { lo -= 1u64 }
+                    let hi = p
+                    while hi < txt.len() && is_ident_byte(txt.byte(hi)) { hi += 1u64 }
+                    if hi > lo {
+                        let v: view str = txt[lo..hi]
+                        v.to_owned()
+                    } else {
+                        ""
+                    }
+                }
+            }
+            if token.is_empty() || token.contains("\n") {
+                s.status_toast = "Place caret on a word or select text to mark with Pen ${pen + 1u64}"
+                return
+            }
+            if s.pens.len() < 5u64 {
+                s.pens = ["", "", "", "", ""]
+            }
+            if s.pens[pen] == token {
+                s.pens[pen] = ""
+                s.status_toast = "Cleared Pen ${pen + 1u64}"
+            } else {
+                s.pens[pen] = token.clone()
+                s.status_toast = "Pen ${pen + 1u64} marked \"$token\""
+            }
+        }
+        .ClearPen { pen } => {
+            if pen < s.pens.len() {
+                s.pens[pen] = ""
+                s.status_toast = "Cleared Pen ${pen + 1u64}"
+            }
+        }
+        .ClearAllPens => {
+            s.pens = ["", "", "", "", ""]
+            s.status_toast = "Cleared all 5 highlighter pens"
+        }
+
+        // ---- Find & Replace ----
+        .OpenFind { with_replace } => {
+            if s.tabs.is_empty() { return }
+            s.inc_search_open = false
+            s.find_open = true
+            s.replace_open = with_replace
+            s.find_scope = .ActiveTab
+            if s.active_tab < s.tabs.len() {
+                let sel = selected_text(s.tabs[s.active_tab])
+                if !sel.is_empty() && !sel.contains("\n") && sel.len() <= 128u64 {
+                    s.find_query = sel
+                }
+            }
+            if !s.find_query.is_empty() {
+                recompute_search(mut s)
+            }
+        }
+        .OpenFindInTabs => {
+            s.find_open = true
+            s.replace_open = false
+            s.find_scope = .OpenTabs
+            if s.active_tab < s.tabs.len() {
+                let sel = selected_text(s.tabs[s.active_tab])
+                if !sel.is_empty() && !sel.contains("\n") && sel.len() <= 128u64 {
+                    s.find_query = sel
+                }
+            }
+            if !s.find_query.is_empty() {
+                let out = bloodpad.search.search_open_tabs(s.tabs.view_of(), s.find_query, s.find_opts, s.settings.max_search_hits)
+                s.search_drawer_groups = move out.groups
+                s.search_drawer_total = out.total_hits
+                s.search_drawer_files = out.files_scanned
+                s.search_drawer_truncated = out.truncated
+                s.search_drawer_error = move out.error
+                s.search_drawer_query = s.find_query.clone()
+                s.search_drawer_selected = 0u64
+                s.search_drawer_open = true
+            }
+        }
+        .OpenFindInFiles => {
+            s.find_open = true
+            s.replace_open = false
+            s.find_scope = .InFiles
+            if s.search_dir.is_empty() && s.active_tab < s.tabs.len() && !s.tabs[s.active_tab].path.is_empty() {
+                let p_opt: Option<str> = try { .Some(std.path.parent(s.tabs[s.active_tab].path)?) } catch { NotFound => .None }
+                if p_opt is .Some(dir) { s.search_dir = move dir }
+            }
+            if s.active_tab < s.tabs.len() {
+                let sel = selected_text(s.tabs[s.active_tab])
+                if !sel.is_empty() && !sel.contains("\n") && sel.len() <= 128u64 {
+                    s.find_query = sel
+                }
+            }
+        }
+        .SetFindScope { scope } => {
+            s.find_scope = scope
+            if scope is .InFiles {
+                s.replace_open = false
+                if s.search_dir.is_empty() && s.active_tab < s.tabs.len() && !s.tabs[s.active_tab].path.is_empty() {
+                    let p_opt: Option<str> = try { .Some(std.path.parent(s.tabs[s.active_tab].path)?) } catch { NotFound => .None }
+                    if p_opt is .Some(dir) { s.search_dir = move dir }
+                }
+            } else if scope is .OpenTabs {
+                s.replace_open = false
+                if !s.find_query.is_empty() {
+                    let out = bloodpad.search.search_open_tabs(s.tabs.view_of(), s.find_query, s.find_opts, s.settings.max_search_hits)
+                    s.search_drawer_groups = move out.groups
+                    s.search_drawer_total = out.total_hits
+                    s.search_drawer_files = out.files_scanned
+                    s.search_drawer_truncated = out.truncated
+                    s.search_drawer_error = move out.error
+                    s.search_drawer_query = s.find_query.clone()
+                    s.search_drawer_selected = 0u64
+                    s.search_drawer_open = true
+                }
+            }
+        }
+        .SetSearchDir { text } => {
+            s.search_dir = move text
+        }
+        .SetSearchGlob { text } => {
+            s.search_glob = move text
+        }
+        .RequestPickSearchFolder => {
+            s.pending_io = .PickSearchFolder
+        }
+        .RunMultiSearch => {
+            if s.find_query.is_empty() {
+                s.status_toast = "Enter a search query first"
+                return
+            }
+            match s.find_scope {
+                .ActiveTab => {
+                    recompute_search(mut s)
+                    if s.active_tab < s.tabs.len() && s.tabs[s.active_tab].find_hits.len() > 0u64 {
+                        let next_i = (s.tabs[s.active_tab].find_active_idx + 1u64) % s.tabs[s.active_tab].find_hits.len()
+                        jump_to_hit(mut s.tabs[s.active_tab], next_i, s.viewport_rows)
+                        refresh_active_highlights(mut s)
+                    }
+                }
+                .OpenTabs => {
+                    let out = bloodpad.search.search_open_tabs(s.tabs.view_of(), s.find_query, s.find_opts, s.settings.max_search_hits)
+                    let hits_n = out.total_hits
+                    let groups_n = out.groups.len()
+                    s.search_drawer_groups = move out.groups
+                    s.search_drawer_total = hits_n
+                    s.search_drawer_files = out.files_scanned
+                    s.search_drawer_truncated = out.truncated
+                    s.search_drawer_error = move out.error
+                    s.search_drawer_query = s.find_query.clone()
+                    s.search_drawer_selected = 0u64
+                    s.search_drawer_open = true
+                    s.status_toast = "Found $hits_n match(es) across $groups_n open tab(s)"
+                }
+                .InFiles => {
+                    let dir = s.search_dir.trim()
+                    if dir.is_empty() {
+                        s.status_toast = "Select or type a folder for Find in Files"
+                        return
+                    }
+                    s.search_drawer_open = true
+                    s.search_drawer_query = s.find_query.clone()
+                    s.pending_io = .RunFindInFiles {
+                        dir: move dir
+                        glob: s.search_glob.clone()
+                        query: s.find_query.clone()
+                        opts: s.find_opts
+                    }
+                }
+            }
+        }
+        .ApplyMultiSearchResults { out, query } => {
+            let hits_n = out.total_hits
+            let files_n = out.files_scanned
+            let groups_n = out.groups.len()
+            let err_s = out.error.clone()
+            s.search_drawer_groups = move out.groups
+            s.search_drawer_total = hits_n
+            s.search_drawer_files = files_n
+            s.search_drawer_truncated = out.truncated
+            s.search_drawer_error = move out.error
+            s.search_drawer_query = move query
+            s.search_drawer_selected = 0u64
+            s.search_drawer_open = true
+            s.status_toast = if !err_s.is_empty() {
+                err_s
+            } else {
+                "Found $hits_n match(es) in $groups_n file(s) ($files_n scanned)"
+            }
+        }
+        .BookmarkAllMatches => {
+            if s.active_tab >= s.tabs.len() { return }
+            if s.find_query.is_empty() {
+                s.status_toast = "Enter a search query to bookmark matches"
+                return
+            }
+            let idx = s.active_tab
+            if s.tabs[idx].find_hits.is_empty() {
+                recompute_search(mut s)
+            }
+            let added = bloodpad.search.bookmark_all_matches(mut s.tabs[idx])
+            s.status_toast = if added > 0u64 {
+                "Bookmarked $added matching line(s) (${s.tabs[idx].bookmarks.len()} total)"
+            } else if s.tabs[idx].find_hits.is_empty() {
+                "No matches to bookmark"
+            } else {
+                "All matching lines already bookmarked"
+            }
+        }
+        .ToggleSearchDrawer => {
+            s.search_drawer_open = !s.search_drawer_open
+        }
+        .CloseSearchDrawer => {
+            s.search_drawer_open = false
+        }
+        .SplitterDragStart { target } => {
+            s.drag_splitter = target
+            s.drag_splitter_origin = if target == 1u8 {
+                s.search_drawer_h
+            } else if target == 2u8 {
+                s.workspace_w
+            } else if target == 3u8 {
+                s.outline_w
+            } else if target == 4u8 {
+                s.split_ratio
+            } else {
+                0.0
+            }
+        }
+        .SplitterDragMove { target, delta } => {
+            let origin = if s.drag_splitter == target {
+                s.drag_splitter_origin
+            } else if target == 1u8 {
+                s.search_drawer_h
+            } else if target == 2u8 {
+                s.workspace_w
+            } else if target == 3u8 {
+                s.outline_w
+            } else {
+                s.split_ratio
+            }
+            if target == 1u8 {
+                let nh = origin - delta
+                let max_h = if s.viewport_h > 300.0 { s.viewport_h * 0.65 } else { 240.0 }
+                s.search_drawer_h = if nh < 100.0 { 100.0 } else if nh > max_h { max_h } else { nh }
+            } else if target == 2u8 {
+                let nw = origin + delta
+                let cap_w = if s.viewport_w > 600.0 { s.viewport_w * 0.45 } else { 260.0 }
+                let max_w = if cap_w > 520.0 { 520.0 } else { cap_w }
+                s.workspace_w = if nw < 150.0 { 150.0 } else if nw > max_w { max_w } else { nw }
+            } else if target == 3u8 {
+                let nw = origin - delta
+                let cap_w = if s.viewport_w > 600.0 { s.viewport_w * 0.45 } else { 260.0 }
+                let max_w = if cap_w > 520.0 { 520.0 } else { cap_w }
+                s.outline_w = if nw < 160.0 { 160.0 } else if nw > max_w { max_w } else { nw }
+            } else if target == 4u8 {
+                let ws_w: f32 = if s.workspace.open && !s.workspace.root_path.is_empty() { s.workspace_w + 5.0 } else { 0.0 }
+                let out_w: f32 = if s.outline_open { s.outline_w + 5.0 } else { 0.0 }
+                let avail = if s.viewport_w > ws_w + out_w + 240.0 { s.viewport_w - ws_w - out_w - 5.0 } else { 240.0 }
+                let nr = origin + (delta / avail)
+                s.split_ratio = if nr < 0.20 { 0.20 } else if nr > 0.80 { 0.80 } else { nr }
+            }
+        }
+        .SplitterDragEnd => {
+            s.drag_splitter = 0u8
+        }
+        .ToggleSearchGroup { group_idx } => {
+            if group_idx < s.search_drawer_groups.len() {
+                s.search_drawer_groups[group_idx].collapsed = !s.search_drawer_groups[group_idx].collapsed
+            }
+        }
+        .SearchDrawerMoveSelection { delta } => {
+            let total_vis: u64 = 0u64
+            for gi in 0u64..s.search_drawer_groups.len() {
+                if !s.search_drawer_groups[gi].collapsed {
+                    total_vis += s.search_drawer_groups[gi].hits.len()
+                }
+            }
+            if total_vis == 0u64 {
+                // If all groups were collapsed, expand the first non-empty group so prev/next still navigates.
+                for gi in 0u64..s.search_drawer_groups.len() {
+                    if !s.search_drawer_groups[gi].hits.is_empty() {
+                        s.search_drawer_groups[gi].collapsed = false
+                        total_vis = s.search_drawer_groups[gi].hits.len()
+                        break
+                    }
+                }
+            }
+            if total_vis == 0u64 { return }
+            let cur = s.search_drawer_selected
+            let next: u64 = if delta < 0 {
+                let d = (0 - delta).to_u64()
+                if cur >= d { cur - d } else { total_vis - 1u64 }
+            } else {
+                (cur + delta.to_u64()) % total_vis
+            }
+            s.search_drawer_selected = next
+            reduce(mut s, .SearchDrawerActivateSelected)
+        }
+        .SearchDrawerActivateSelected => {
+            let want = s.search_drawer_selected
+            let flat: u64 = 0u64
+            for gi in 0u64..s.search_drawer_groups.len() {
+                if s.search_drawer_groups[gi].collapsed { continue }
+                let hn = s.search_drawer_groups[gi].hits.len()
+                if want < flat + hn {
+                    let hi = want - flat
+                    reduce(mut s, .SearchDrawerJumpTo { group_idx: gi, hit_idx: hi })
+                    return
+                }
+                flat += hn
+            }
+        }
+        .SearchDrawerJumpTo { group_idx, hit_idx } => {
+            if group_idx >= s.search_drawer_groups.len() { return }
+            if hit_idx >= s.search_drawer_groups[group_idx].hits.len() { return }
+            // Keep selected flat index in sync with clicked row
+            let flat: u64 = 0u64
+            for gi in 0u64..group_idx {
+                if !s.search_drawer_groups[gi].collapsed {
+                    flat += s.search_drawer_groups[gi].hits.len()
+                }
+            }
+            s.search_drawer_selected = flat + hit_idx
+            let h_path = s.search_drawer_groups[group_idx].hits[hit_idx].path.clone()
+            let h_tab = s.search_drawer_groups[group_idx].hits[hit_idx].tab_idx
+            let h_line = s.search_drawer_groups[group_idx].hits[hit_idx].line
+            let h_col = s.search_drawer_groups[group_idx].hits[hit_idx].col
+            let h_len = s.search_drawer_groups[group_idx].hits[hit_idx].match_len
+
+            let target_tab: Option<u64> = match h_tab {
+                .Some(ti) => if ti < s.tabs.len() && (h_path.is_empty() || s.tabs[ti].path == h_path) {
+                    .Some(ti)
+                } else {
+                    .None
+                }
+                .None => .None
+            }
+            let resolved_tab: Option<u64> = match target_tab {
+                .Some(ti) => .Some(ti)
+                .None => if !h_path.is_empty() {
+                    for ti in 0u64..s.tabs.len() {
+                        if s.tabs[ti].path == h_path { break .Some(ti) }
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            }
+            match resolved_tab {
+                .Some(ti) => {
+                    s.active_tab = ti
+                    let start_off = s.tabs[ti].buf.line_col_to_offset(h_line, h_col)
+                    let end_off = if start_off + h_len <= s.tabs[ti].buf.total_bytes { start_off + h_len } else { s.tabs[ti].buf.total_bytes }
+                    s.tabs[ti].anchor = start_off
+                    s.tabs[ti].cursor = end_off
+                    s.tabs[ti].preferred_col = h_col + h_len
+                    ensure_cursor_visible(mut s.tabs[ti], s.viewport_rows, s.viewport_cols, s.word_wrap)
+                    s.tabs[ti].hl_valid = false
+                    refresh_active_highlights(mut s)
+                    s.status_toast = "Jumped to ${s.tabs[ti].title}:${h_line + 1u64}:${h_col + 1u64}"
+                }
+                .None => {
+                    if !h_path.is_empty() {
+                        s.pending_io = .OpenAndJump { path: move h_path, line: h_line, col: h_col, match_len: h_len }
+                    }
+                }
+            }
+        }
+        .OpenFileLoadedAndJump { title, path, buf, line, col, match_len } => {
+            reduce(mut s, .OpenFileLoaded { title, path, buf: move buf })
+            if s.active_tab < s.tabs.len() {
+                let ti = s.active_tab
+                let start_off = s.tabs[ti].buf.line_col_to_offset(line, col)
+                let end_off = if start_off + match_len <= s.tabs[ti].buf.total_bytes { start_off + match_len } else { s.tabs[ti].buf.total_bytes }
+                s.tabs[ti].anchor = start_off
+                s.tabs[ti].cursor = end_off
+                s.tabs[ti].preferred_col = col + match_len
+                ensure_cursor_visible(mut s.tabs[ti], s.viewport_rows, s.viewport_cols, s.word_wrap)
+                s.tabs[ti].hl_valid = false
+                refresh_active_highlights(mut s)
+                s.status_toast = "Opened ${s.tabs[ti].title}:${line + 1u64}:${col + 1u64}"
+            }
+        }
+        .CloseFind => {
+            s.find_open = false
+            s.replace_open = false
+        }
+        .SetFindQuery { text } => {
+            s.find_query = text
+            recompute_search(mut s)
+            if s.find_scope is .OpenTabs {
+                let out = bloodpad.search.search_open_tabs(s.tabs.view_of(), s.find_query, s.find_opts, s.settings.max_search_hits)
+                s.search_drawer_groups = move out.groups
+                s.search_drawer_total = out.total_hits
+                s.search_drawer_files = out.files_scanned
+                s.search_drawer_truncated = out.truncated
+                s.search_drawer_error = move out.error
+                s.search_drawer_query = s.find_query.clone()
+                s.search_drawer_selected = 0u64
+                if !s.find_query.is_empty() {
+                    s.search_drawer_open = true
+                }
+            } else if s.active_tab < s.tabs.len() && s.tabs[s.active_tab].find_hits.len() > 0u64 {
+                jump_to_hit(mut s.tabs[s.active_tab], 0u64, s.viewport_rows)
+                refresh_active_highlights(mut s)
+            }
+        }
+        .SetReplaceText { text } => {
+            s.replace_text = text
+        }
+        .ToggleFindCase => {
+            s.find_opts.case_sensitive = !s.find_opts.case_sensitive
+            recompute_search(mut s)
+        }
+        .ToggleFindWholeWord => {
+            s.find_opts.whole_word = !s.find_opts.whole_word
+            recompute_search(mut s)
+        }
+        .ToggleFindRegex => {
+            s.find_opts.use_regex = !s.find_opts.use_regex
+            if s.find_opts.use_regex { s.find_opts.use_extended = false }
+            recompute_search(mut s)
+        }
+        .ToggleFindExtended => {
+            s.find_opts.use_extended = !s.find_opts.use_extended
+            if s.find_opts.use_extended { s.find_opts.use_regex = false }
+            recompute_search(mut s)
+            s.status_toast = if s.find_opts.use_extended { "Search Mode: Extended (\\n \\r \\t \\xNN)" } else { "Search Mode: Plain" }
+        }
+        .FindNext => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            if s.tabs[idx].find_hits.len() == 0u64 && !s.find_query.is_empty() {
+                recompute_search(mut s)
+            }
+            let n = s.tabs[idx].find_hits.len()
+            if n == 0u64 { return }
+            let next_i = (s.tabs[idx].find_active_idx + 1u64) % n
+            jump_to_hit(mut s.tabs[idx], next_i, s.viewport_rows)
+            refresh_active_highlights(mut s)
+        }
+        .FindPrev => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let n = s.tabs[idx].find_hits.len()
+            if n == 0u64 { return }
+            let prev_i = if s.tabs[idx].find_active_idx == 0u64 { n - 1u64 } else { s.tabs[idx].find_active_idx - 1u64 }
+            jump_to_hit(mut s.tabs[idx], prev_i, s.viewport_rows)
+            refresh_active_highlights(mut s)
+        }
+        .ReplaceCurrent => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let n = s.tabs[idx].find_hits.len()
+            if n == 0u64 { return }
+            let ai = if s.tabs[idx].find_active_idx < n { s.tabs[idx].find_active_idx } else { 0u64 }
+            let hit = s.tabs[idx].find_hits[ai]
+            let rep_str = if s.find_opts.use_extended {
+                bloodpad.encoding.unescape_extended(s.replace_text)
+            } else {
+                s.replace_text.clone()
+            }
+            let after = hit.start + rep_str.len()
+            s.tabs[idx].buf.replace_range(hit.start, hit.end, rep_str, s.tabs[idx].cursor, after)
+            s.tabs[idx].cursor = after
+            s.tabs[idx].anchor = after
+            recompute_search(mut s)
+            if s.tabs[idx].find_hits.len() > 0u64 {
+                let next_i = if ai < s.tabs[idx].find_hits.len() { ai } else { 0u64 }
+                jump_to_hit(mut s.tabs[idx], next_i, s.viewport_rows)
+            }
+            refresh_active_highlights(mut s)
+            s.status_toast = "Replaced 1 occurrence"
+        }
+        .ReplaceAll => {
+            if s.active_tab >= s.tabs.len() || s.find_query.is_empty() { return }
+            let idx = s.active_tab
+            let n = s.tabs[idx].find_hits.len()
+            if n == 0u64 { return }
+            let rep_str = if s.find_opts.use_extended {
+                bloodpad.encoding.unescape_extended(s.replace_text)
+            } else {
+                s.replace_text.clone()
+            }
+            // Replace back-to-front so earlier offsets stay valid.
+            let hits = s.tabs[idx].find_hits.clone()
+            let i = hits.len()
+            while i > 0u64 {
+                i -= 1u64
+                let h = hits[i]
+                let after = h.start + rep_str.len()
+                s.tabs[idx].buf.replace_range(h.start, h.end, rep_str, h.end, after)
+            }
+            recompute_search(mut s)
+            refresh_active_highlights(mut s)
+            s.status_toast = "Replaced $n occurrences"
+        }
+        .ApplyPagedSearch { hits, truncated, error } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            s.tabs[idx].find_hits = move hits
+            s.tabs[idx].find_truncated = truncated
+            s.tabs[idx].find_error = error
+            s.tabs[idx].find_active_idx = 0u64
+            s.tabs[idx].needs_paged_search = false
+            if s.tabs[idx].find_hits.len() > 0u64 {
+                jump_to_hit(mut s.tabs[idx], 0u64, s.viewport_rows)
+                refresh_active_highlights(mut s)
+            }
+        }
+
+        // ---- Modals & Go To Line ----
+        .OpenGoToLine => {
+            s.modal = .GoToLine
+            if s.active_tab < s.tabs.len() {
+                let (ln, _) = s.tabs[s.active_tab].buf.offset_to_line_col(s.tabs[s.active_tab].cursor)
+                s.goto_input = "${ln + 1u64}"
+            } else {
+                s.goto_input = "1"
+            }
+        }
+        .SetGoToInput { text } => {
+            s.goto_input = text
+        }
+        .SubmitGoToLine => {
+            if s.active_tab >= s.tabs.len() {
+                s.modal = .None
+                return
+            }
+            let raw = s.goto_input.trim()
+            let line_part = raw.clone()
+            let col_part = ""
+            for k in 0u64..raw.len() {
+                if raw.byte(k) == ':' {
+                    let lv: view str = raw[0u64..k]
+                    let cv: view str = raw[(k + 1u64)..raw.len()]
+                    line_part = lv.to_owned()
+                    col_part = cv.to_owned()
+                    break
+                }
+            }
+            let parsed_ln: u64 = try {
+                std.num.parse_u64(line_part)?
+            } catch {
+                std.Malformed { .. } => 1u64
+                std.Overflow { .. } => 1u64
+            }
+            let parsed_col: u64 = if col_part.is_empty() {
+                0u64
+            } else {
+                let c = try {
+                    std.num.parse_u64(col_part)?
+                } catch {
+                    std.Malformed { .. } => 1u64
+                    std.Overflow { .. } => 1u64
+                }
+                if c > 0u64 { c - 1u64 } else { 0u64 }
+            }
+            let idx = s.active_tab
+            let target_ln = if parsed_ln > 0u64 { parsed_ln - 1u64 } else { 0u64 }
+            let max_ln = if s.tabs[idx].buf.total_lines > 0u64 { s.tabs[idx].buf.total_lines - 1u64 } else { 0u64 }
+            let clamped_ln = if target_ln > max_ln { max_ln } else { target_ln }
+            if !s.tabs[idx].fold_hidden.is_empty() && bloodpad.folding.is_line_hidden(clamped_ln, s.tabs[idx].fold_hidden.view_of()) {
+                if bloodpad.folding.unfold_containing(mut s.tabs[idx].folded_starts, s.tabs[idx].fold_ranges.view_of(), clamped_ln) {
+                    rebuild_fold_hidden(mut s.tabs[idx])
+                }
+            }
+            let half = s.viewport_rows / 3u64
+            s.tabs[idx].scroll_line = if clamped_ln > half { clamped_ln - half } else { 0u64 }
+            if s.tabs[idx].buf.is_paged() {
+                s.tabs[idx].needs_prefetch = true
+                s.tabs[idx].pending_goto_line = .Some(clamped_ln)
+                s.tabs[idx].pending_goto_col = parsed_col
+            } else {
+                let off = s.tabs[idx].buf.line_col_to_offset(clamped_ln, parsed_col)
+                s.tabs[idx].cursor = off
+                s.tabs[idx].anchor = off
+                s.tabs[idx].preferred_col = parsed_col
+            }
+            s.modal = .None
+            s.status_toast = "Jumped to Ln ${clamped_ln + 1u64}"
+            refresh_active_highlights(mut s)
+        }
+        .OpenLanguagePicker => {
+            s.modal = .LanguagePicker
+        }
+        .SelectGrammar { idx } => {
+            if idx < s.grammars.len() && s.active_tab < s.tabs.len() {
+                s.tabs[s.active_tab].grammar_idx = idx
+                s.tabs[s.active_tab].hl_valid = false
+                s.status_toast = "Syntax: ${s.grammars[idx].name} (${s.grammars[idx].scope_name})"
+                s.modal = .None
+                refresh_active_highlights(mut s)
+            }
+        }
+        .OpenScopeInspector => {
+            s.modal = .ScopeInspector
+        }
+        .OpenSettings => {
+            if !(s.modal is .Settings) {
+                s.settings_snapshot = .Some(bloodpad.model.SettingsSnapshot {
+                    settings: s.settings.clone()
+                    theme: s.theme
+                    font_pt: s.font_pt
+                    font_family: s.font_family.clone()
+                    word_wrap: s.word_wrap
+                    show_whitespace: s.show_whitespace
+                    show_minimap: s.show_minimap
+                })
+                s.font_input = s.font_family.clone()
+            }
+            s.modal = .Settings
+        }
+        .OpenAbout => {
+            s.open_menu = .None
+            s.ctx_menu = .None
+            s.modal = .About
+        }
+        .ToggleDevTools => {
+            s.open_menu = .None
+            s.ctx_menu = .None
+            s.devtools_open = !s.devtools_open
+            s.status_toast = if s.devtools_open { "Developer Tools opened" } else { "Developer Tools closed" }
+        }
+        .CloseDevTools => {
+            s.devtools_open = false
+            s.status_toast = "Developer Tools closed"
+        }
+        .DevForceRepaint => {
+            s.status_toast = "Forced full rebuild frame"
+        }
+        .DevResetStats => {
+            bloodpad.devtools.reset_metrics(mut s.dev)
+            s.status_toast = "DevTools frame stats reset"
+        }
+        .OpenCommandPalette => {
+            s.open_menu = .None
+            s.ctx_menu = .None
+            if s.modal is .CommandPalette {
+                s.modal = .None
+            } else {
+                s.palette_query = ""
+                s.palette_selected = 0u64
+                s.modal = .CommandPalette
+            }
+        }
+        .SetPaletteQuery { text } => {
+            s.palette_query = text
+            s.palette_selected = 0u64
+        }
+        .PaletteMoveSelection { delta } => {
+            let cmds = filter_palette_commands(s, s.palette_query)
+            let n = cmds.len()
+            if n == 0u64 {
+                s.palette_selected = 0u64
+            } else if delta < 0 {
+                let step = (0 - delta).to_u64() % n
+                s.palette_selected = (s.palette_selected + n - step) % n
+            } else if delta > 0 {
+                let step = delta.to_u64() % n
+                s.palette_selected = (s.palette_selected + step) % n
+            }
+        }
+        .PaletteExecuteSelected => {
+            let idx = s.palette_selected
+            reduce(mut s, .PaletteExecuteIndex { idx })
+        }
+        .PaletteExecuteIndex { idx } => {
+            let trimmed = s.palette_query.trim()
+            if idx == 0u64 && trimmed.len() >= 2u64 && trimmed.byte(0u64) == ':' {
+                let arg: view str = trimmed[1u64..trimmed.len()]
+                s.goto_input = arg.to_owned()
+                s.modal = .None
+                reduce(mut s, .SubmitGoToLine)
+                return
+            }
+            let cmds = filter_palette_commands(s, s.palette_query)
+            if idx >= cmds.len() {
+                s.modal = .None
+                return
+            }
+            let chosen_msg = bloodpad.model.Msg.Noop
+            while !cmds.is_empty() {
+                let cmd = try { cmds.pop()? } catch { std.NotFound { .. } => break }
+                if cmds.len() == idx {
+                    chosen_msg = move cmd.msg
+                }
+            }
+            s.modal = .None
+            reduce(mut s, move chosen_msg)
+        }
+        .SelectSettingsCategory { cat } => {
+            s.settings_cat = cat
+            s.font_combo_open = false
+        }
+        .CancelModal => {
+            if s.modal is .Settings {
+                if s.settings_snapshot is .Some(snap) {
+                    let prev_ch = s.settings.update_channel
+                    let snap_ch = snap.settings.update_channel
+                    s.settings = snap.settings.clone()
+                    s.theme = snap.theme
+                    s.font_pt = snap.font_pt
+                    s.font_family = snap.font_family.clone()
+                    s.font_input = snap.font_family.clone()
+                    s.word_wrap = snap.word_wrap
+                    s.show_whitespace = snap.show_whitespace
+                    s.show_minimap = snap.show_minimap
+                    s.settings_dirty = false
+                    if !(prev_ch == snap_ch) {
+                        s.update_request_gen += 1u64
+                        let stale_dir = match s.update_status {
+                            .StagedReady { staged } => staged.staged_dir.clone()
+                            _ => ""
+                        }
+                        s.update_status = .Idle
+                        if !stale_dir.is_empty() {
+                            s.pending_io = .CleanupStagedDir { path: stale_dir }
+                        }
+                    }
+                    s.status_toast = "Settings changes canceled"
+                }
+            }
+            s.settings_snapshot = .None
+            s.modal = .None
+        }
+        .ConfirmModal => {
+            match s.modal {
+                .Settings => {
+                    s.settings_snapshot = .None
+                    s.settings_dirty = true
+                    s.modal = .None
+                    s.status_toast = "Settings saved"
+                }
+                .GoToLine => {
+                    reduce(mut s, .SubmitGoToLine)
+                }
+                .CommandPalette => {
+                    reduce(mut s, .PaletteExecuteSelected)
+                }
+                .RenameFile => {
+                    reduce(mut s, .SubmitRenameFile)
+                }
+                .RunMacroMultiple => {
+                    reduce(mut s, .SubmitRunMacroMultiple)
+                }
+                .SaveMacro => {
+                    reduce(mut s, .SubmitSaveMacro)
+                }
+                .UpdateRestartConfirm => {
+                    reduce(mut s, .ConfirmRestartToUpdate { save_dirty_first: true })
+                }
+                .LanguagePicker | .ScopeInspector | .About | .EncodingPicker | .DocumentSummary | .None => {
+                    s.modal = .None
+                }
+            }
+        }
+        .CloseModal => {
+            s.settings_snapshot = .None
+            s.modal = .None
+        }
+
+        // ---- Settings & View / Theme / Preferences ----
+        .CycleTheme => {
+            s.theme = s.theme.next()
+            s.settings_dirty = true
+            s.status_toast = "Theme: ${s.theme.label()}"
+        }
+        .SetTheme { id } => {
+            s.theme = id
+            s.settings_dirty = true
+            s.status_toast = "Theme: ${s.theme.label()}"
+        }
+        .ZoomIn => {
+            if s.font_pt < 22.0 {
+                s.font_pt += 1.0
+                s.settings_dirty = true
+            }
+        }
+        .ZoomOut => {
+            if s.font_pt > 10.0 {
+                s.font_pt -= 1.0
+                s.settings_dirty = true
+            }
+        }
+        .ZoomReset => {
+            s.font_pt = 13.5
+            s.settings_dirty = true
+        }
+        .ToggleWordWrap => {
+            s.word_wrap = !s.word_wrap
+            s.settings_dirty = true
+            if s.word_wrap && s.active_tab < s.tabs.len() {
+                s.tabs[s.active_tab].scroll_col = 0u64
+                s.tabs[s.active_tab].scroll_col_px_acc = 0.0
+            }
+            s.status_toast = if s.word_wrap { "Word Wrap: ON" } else { "Word Wrap: OFF" }
+        }
+        .ToggleWhitespace => {
+            s.show_whitespace = !s.show_whitespace
+            s.settings_dirty = true
+        }
+        .ToggleMinimap => {
+            s.show_minimap = !s.show_minimap
+            s.settings_dirty = true
+        }
+        .ToggleOvertype => {
+            s.overtype = !s.overtype
+        }
+        // ---- Code Folding ----
+        .ToggleFoldAtLine { line } => {
+            if !s.settings.code_folding {
+                s.status_toast = "Code folding is disabled in Settings"
+                return
+            }
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            sync_tab_folds(mut s.tabs[idx], s.grammars.view_of())
+            match bloodpad.folding.toggle_fold_at_line(mut s.tabs[idx].folded_starts, s.tabs[idx].fold_ranges.view_of(), line) {
+                .Some(start_ln) => {
+                    rebuild_fold_hidden(mut s.tabs[idx])
+                    let now_folded = bloodpad.folding.is_folded_start(s.tabs[idx].folded_starts.view_of(), start_ln)
+                    let (cur_ln, _) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
+                    if now_folded && bloodpad.folding.is_line_hidden(cur_ln, s.tabs[idx].fold_hidden.view_of()) {
+                        let off = s.tabs[idx].buf.line_start_offset(start_ln)
+                        s.tabs[idx].cursor = off
+                        s.tabs[idx].anchor = off
+                        s.tabs[idx].preferred_col = 0u64
+                    }
+                    refresh_active_highlights(mut s)
+                    if now_folded {
+                        let hn = bloodpad.folding.hidden_lines_for_start(s.tabs[idx].fold_ranges.view_of(), start_ln)
+                        s.status_toast = "Folded Ln ${start_ln + 1u64} ($hn lines)"
+                    } else {
+                        s.status_toast = "Unfolded Ln ${start_ln + 1u64}"
+                    }
+                }
+                .None => {
+                    s.status_toast = "No foldable block at Ln ${line + 1u64}"
+                }
+            }
+        }
+        .ToggleFoldAtCursor => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let (cur_ln, _) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
+            reduce(mut s, .ToggleFoldAtLine { line: cur_ln })
+        }
+        .FoldAll => {
+            if !s.settings.code_folding {
+                s.status_toast = "Code folding is disabled in Settings"
+                return
+            }
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            sync_tab_folds(mut s.tabs[idx], s.grammars.view_of())
+            s.tabs[idx].folded_starts = bloodpad.folding.fold_all(s.tabs[idx].fold_ranges.view_of())
+            rebuild_fold_hidden(mut s.tabs[idx])
+            let (cur_ln, _) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
+            if bloodpad.folding.is_line_hidden(cur_ln, s.tabs[idx].fold_hidden.view_of()) {
+                let vis = bloodpad.folding.logical_to_visible(cur_ln, s.tabs[idx].fold_hidden.view_of())
+                let vis_ln = bloodpad.folding.visible_to_logical(vis, s.tabs[idx].buf.total_lines, s.tabs[idx].fold_hidden.view_of())
+                let off = s.tabs[idx].buf.line_start_offset(vis_ln)
+                s.tabs[idx].cursor = off
+                s.tabs[idx].anchor = off
+            }
+            refresh_active_highlights(mut s)
+            s.status_toast = "Folded all (${s.tabs[idx].folded_starts.len()} block(s))"
+        }
+        .UnfoldAll => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            s.tabs[idx].folded_starts.clear()
+            rebuild_fold_hidden(mut s.tabs[idx])
+            refresh_active_highlights(mut s)
+            s.status_toast = "Unfolded all blocks"
+        }
+        .FoldLevel { level } => {
+            if !s.settings.code_folding {
+                s.status_toast = "Code folding is disabled in Settings"
+                return
+            }
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            sync_tab_folds(mut s.tabs[idx], s.grammars.view_of())
+            s.tabs[idx].folded_starts = bloodpad.folding.fold_level(s.tabs[idx].fold_ranges.view_of(), level)
+            rebuild_fold_hidden(mut s.tabs[idx])
+            let (cur_ln, _) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
+            if bloodpad.folding.is_line_hidden(cur_ln, s.tabs[idx].fold_hidden.view_of()) {
+                let vis = bloodpad.folding.logical_to_visible(cur_ln, s.tabs[idx].fold_hidden.view_of())
+                let vis_ln = bloodpad.folding.visible_to_logical(vis, s.tabs[idx].buf.total_lines, s.tabs[idx].fold_hidden.view_of())
+                let off = s.tabs[idx].buf.line_start_offset(vis_ln)
+                s.tabs[idx].cursor = off
+                s.tabs[idx].anchor = off
+            }
+            refresh_active_highlights(mut s)
+            s.status_toast = "Folded level $level (${s.tabs[idx].folded_starts.len()} block(s))"
+        }
+        // ---- Tier 2: Split View & Multi-Cursor ----
+        .ToggleSplitView => {
+            if s.split_open {
+                s.split_open = false
+                s.split_focused = false
+                s.split_hl_lines.clear()
+                s.status_toast = "Closed Split View"
+            } else if !s.tabs.is_empty() {
+                s.split_open = true
+                s.split_tab = if s.tabs.len() > 1u64 {
+                    (s.active_tab + 1u64) % s.tabs.len()
+                } else {
+                    s.active_tab
+                }
+                s.split_scroll_line = s.tabs[s.split_tab].scroll_line
+                s.split_scroll_col = s.tabs[s.split_tab].scroll_col
+                s.split_cursor = s.tabs[s.split_tab].cursor
+                s.split_anchor = s.tabs[s.split_tab].anchor
+                s.split_focused = false
+                refresh_split_highlights(mut s)
+                s.status_toast = "Split View opened (${s.tabs[s.split_tab].title})"
+            }
+        }
+        .CloneTabToSplit { idx } => {
+            if idx >= s.tabs.len() { return }
+            s.split_open = true
+            s.split_tab = idx
+            s.split_scroll_line = s.tabs[idx].scroll_line
+            s.split_scroll_col = s.tabs[idx].scroll_col
+            s.split_cursor = s.tabs[idx].cursor
+            s.split_anchor = s.tabs[idx].anchor
+            s.split_focused = false
+            refresh_split_highlights(mut s)
+            s.status_toast = "Cloned ${s.tabs[idx].title} to right split pane"
+        }
+        .MoveTabToSplit { idx } => {
+            if idx >= s.tabs.len() { return }
+            s.split_open = true
+            s.split_tab = idx
+            s.split_scroll_line = s.tabs[idx].scroll_line
+            s.split_scroll_col = s.tabs[idx].scroll_col
+            s.split_cursor = s.tabs[idx].cursor
+            s.split_anchor = s.tabs[idx].anchor
+            if s.active_tab == idx && s.tabs.len() > 1u64 {
+                s.active_tab = if idx > 0u64 { idx - 1u64 } else { 1u64 }
+                s.tabs[s.active_tab].hl_valid = false
+            }
+            refresh_active_highlights(mut s)
+            s.status_toast = "Opened ${s.tabs[idx].title} in right split pane"
+        }
+        .CloseSplitView => {
+            s.split_open = false
+            s.split_focused = false
+            s.split_hl_lines.clear()
+            s.status_toast = "Closed Split View"
+        }
+        .FocusSplitPane { right } => {
+            s.split_focused = right && s.split_open
+        }
+        .ToggleSplitSyncV => {
+            s.split_sync_v = !s.split_sync_v
+            if s.split_sync_v && s.split_open && s.active_tab < s.tabs.len() {
+                s.split_scroll_line = s.tabs[s.active_tab].scroll_line
+                refresh_split_highlights(mut s)
+            }
+            s.status_toast = if s.split_sync_v { "Split View: Synchronized Vertical Scroll ON" } else { "Split View: Synchronized Vertical Scroll OFF" }
+        }
+        .ToggleSplitSyncH => {
+            s.split_sync_h = !s.split_sync_h
+            if s.split_sync_h && s.split_open && s.active_tab < s.tabs.len() {
+                s.split_scroll_col = s.tabs[s.active_tab].scroll_col
+            }
+            s.status_toast = if s.split_sync_h { "Split View: Synchronized Horizontal Scroll ON" } else { "Split View: Synchronized Horizontal Scroll OFF" }
+        }
+        .SplitScrollWheel { dx, dy, row_h, char_w, precise } => {
+            if !s.split_open || s.split_tab >= s.tabs.len() { return }
+            let idx = s.split_tab
+            let step_h = if row_h < 12.0 { 20.0 } else { row_h }
+            let speed_scale = (s.settings.scroll_speed_pct.to_f32()) / 100.0
+            let sdy = dy * speed_scale
+            let sdx = dx * speed_scale
+            let lines_delta: i64 = if precise {
+                let acc = s.split_scroll_px_acc + sdy
+                let whole = (acc / step_h).to_i64()
+                s.split_scroll_px_acc = acc - (whole.to_f32() * step_h)
+                whole
+            } else {
+                s.split_scroll_px_acc = 0.0
+                if sdy > 0.0 { 3 } else if sdy < 0.0 { -3 } else { 0 }
+            }
+            if lines_delta != 0 {
+                let total = s.tabs[idx].buf.total_lines
+                let max_top = if total > 1u64 { total - 1u64 } else { 0u64 }
+                let cur = s.split_scroll_line
+                let next = if lines_delta < 0 {
+                    let back = (0 - lines_delta).to_u64()
+                    if cur > back { cur - back } else { 0u64 }
+                } else {
+                    let fwd = lines_delta.to_u64()
+                    if cur + fwd > max_top { max_top } else { cur + fwd }
+                }
+                if next != cur {
+                    s.split_scroll_line = next
+                    if s.split_sync_v && s.active_tab < s.tabs.len() {
+                        let lt = s.tabs[s.active_tab].buf.total_lines
+                        let lmax = if lt > 1u64 { lt - 1u64 } else { 0u64 }
+                        s.tabs[s.active_tab].scroll_line = if next > lmax { lmax } else { next }
+                        refresh_active_highlights(mut s)
+                    } else {
+                        refresh_split_highlights(mut s)
+                    }
+                }
+            }
+            if !s.word_wrap && sdx != 0.0 {
+                let cols_d: i64 = if sdx > 0.0 { 4 } else { -4 }
+                let cur_c = s.split_scroll_col
+                let next_c = if cols_d < 0 {
+                    let back = (0 - cols_d).to_u64()
+                    if cur_c > back { cur_c - back } else { 0u64 }
+                } else {
+                    cur_c + cols_d.to_u64()
+                }
+                s.split_scroll_col = next_c
+                if s.split_sync_h && s.active_tab < s.tabs.len() {
+                    s.tabs[s.active_tab].scroll_col = next_c
+                }
+            }
+        }
+        .SplitClickPosition { line, col, extend } => {
+            if !s.split_open || s.split_tab >= s.tabs.len() { return }
+            s.split_focused = true
+            let off = s.tabs[s.split_tab].buf.line_col_to_offset(line, col)
+            s.split_cursor = off
+            if !extend { s.split_anchor = off }
+        }
+        .SelectNextOccurrence => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let prim = bloodpad.multicursor.CaretSpan {
+                cursor: s.tabs[idx].cursor
+                anchor: s.tabs[idx].anchor
+                preferred_col: s.tabs[idx].preferred_col
+            }
+            let extras = std.mem.take(mut s.tabs[idx].extra_carets)
+            match bloodpad.multicursor.select_next_occurrence(s.tabs[idx].buf, prim, mut extras) {
+                .Some((np, ne)) => {
+                    s.tabs[idx].cursor = np.cursor
+                    s.tabs[idx].anchor = np.anchor
+                    s.tabs[idx].preferred_col = np.preferred_col
+                    s.tabs[idx].extra_carets = move ne
+                    let total_c = 1u64 + s.tabs[idx].extra_carets.len()
+                    ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+                    refresh_active_highlights(mut s)
+                    s.status_toast = if total_c > 1u64 { "Selected $total_c occurrences" } else { "Selected word under caret" }
+                }
+                .None => {
+                    s.tabs[idx].extra_carets = move extras
+                    s.status_toast = "No additional occurrences found"
+                }
+            }
+        }
+        .AddCaretAt { line, col } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let off = s.tabs[idx].buf.line_col_to_offset(line, col)
+            let prim = bloodpad.multicursor.CaretSpan {
+                cursor: s.tabs[idx].cursor
+                anchor: s.tabs[idx].anchor
+                preferred_col: s.tabs[idx].preferred_col
+            }
+            let added = bloodpad.multicursor.add_caret_at(prim, mut s.tabs[idx].extra_carets, off, col)
+            s.col_select_active = true
+            s.col_select_anchor_line = line
+            s.col_select_anchor_col = col
+            s.mouse_selecting = true
+            let total_c = 1u64 + s.tabs[idx].extra_carets.len()
+            s.status_toast = if added { "$total_c active carets" } else { "Removed caret ($total_c active)" }
+            refresh_active_highlights(mut s)
+        }
+        .UpdateColumnSelect { line, col } => {
+            if s.active_tab >= s.tabs.len() || !s.col_select_active { return }
+            let idx = s.active_tab
+            let (np, ne) = bloodpad.multicursor.build_column_selection(
+                s.tabs[idx].buf,
+                s.col_select_anchor_line,
+                s.col_select_anchor_col,
+                line,
+                col,
+            )
+            s.tabs[idx].cursor = np.cursor
+            s.tabs[idx].anchor = np.anchor
+            s.tabs[idx].preferred_col = np.preferred_col
+            s.tabs[idx].extra_carets = move ne
+            let total_c = 1u64 + s.tabs[idx].extra_carets.len()
+            s.status_toast = "Column selection ($total_c line(s))"
+            refresh_active_highlights(mut s)
+        }
+        .ClearExtraCarets => {
+            if s.active_tab >= s.tabs.len() { return }
+            s.tabs[s.active_tab].extra_carets.clear()
+            s.col_select_active = false
+            s.status_toast = "Cleared extra carets"
+            refresh_active_highlights(mut s)
+        }
+        // ---- Tier 2: Encoding, Document Summary, Read-Only & Tab Power Actions ----
+        .OpenEncodingPicker => {
+            s.modal = .EncodingPicker
+        }
+        .ConvertEncoding { enc } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            if s.tabs[idx].buf.is_paged() {
+                s.status_toast = "Encoding conversion unavailable on paged (>4 MiB) files"
+                s.modal = .None
+                return
+            }
+            s.tabs[idx].buf.encoding = enc
+            s.tabs[idx].buf.has_bom = enc is .Utf8Bom
+            s.tabs[idx].buf.dirty = true
+            s.modal = .None
+            s.status_toast = "Converted encoding to ${enc.label()} (save to write)"
+        }
+        .RequestReloadWithEncoding { enc } => {
+            s.modal = .None
+            if s.active_tab >= s.tabs.len() { return }
+            if s.tabs[s.active_tab].path.is_empty() {
+                s.status_toast = "Save or open a file on disk to reload with ${enc.label()}"
+                return
+            }
+            s.pending_io = .ReloadWithEncoding { enc }
+        }
+        .OpenDocumentSummary => {
+            s.modal = .DocumentSummary
+        }
+        .ToggleReadOnly => {
+            if s.active_tab >= s.tabs.len() { return }
+            reduce(mut s, .ToggleReadOnlyTab { idx: s.active_tab })
+        }
+        .ToggleReadOnlyTab { idx } => {
+            if idx >= s.tabs.len() { return }
+            s.tabs[idx].read_only = !s.tabs[idx].read_only
+            s.status_toast = if s.tabs[idx].read_only {
+                "Locked ${s.tabs[idx].title} (Read-Only)"
+            } else {
+                "Unlocked ${s.tabs[idx].title} (Editable)"
+            }
+        }
+        .OpenRenameFile { idx } => {
+            if idx >= s.tabs.len() { return }
+            s.rename_tab_idx = idx
+            s.rename_input = s.tabs[idx].title.clone()
+            s.modal = .RenameFile
+        }
+        .SetRenameInput { text } => {
+            s.rename_input = move text
+        }
+        .SubmitRenameFile => {
+            let new_name = s.rename_input.trim()
+            if new_name.is_empty() || s.rename_tab_idx >= s.tabs.len() {
+                s.modal = .None
+                return
+            }
+            let ti = s.rename_tab_idx
+            s.modal = .None
+            if s.tabs[ti].path.is_empty() {
+                s.tabs[ti].title = new_name.clone()
+                if s.settings.auto_detect_grammar {
+                    s.tabs[ti].grammar_idx = bloodpad.textmate.detect_grammar_index(s.grammars.view_of(), new_name)
+                    s.tabs[ti].hl_valid = false
+                    refresh_active_highlights(mut s)
+                }
+                s.status_toast = "Renamed tab to $new_name"
+            } else {
+                s.pending_io = .RenameTabFile { idx: ti, new_name: move new_name }
+            }
+        }
+        .FileRenamed { idx, path, title } => {
+            if idx >= s.tabs.len() { return }
+            s.tabs[idx].path = path.clone()
+            s.tabs[idx].title = title.clone()
+            if s.settings.auto_detect_grammar {
+                s.tabs[idx].grammar_idx = bloodpad.textmate.detect_grammar_index(s.grammars.view_of(), title)
+                s.tabs[idx].hl_valid = false
+                refresh_active_highlights(mut s)
+            }
+            push_recent_file(mut s, path)
+            s.status_toast = "Renamed to $title"
+        }
+        .RequestTrashTab { idx } => {
+            if idx >= s.tabs.len() { return }
+            if s.tabs[idx].path.is_empty() {
+                reduce(mut s, .CloseTab { idx })
+            } else {
+                s.pending_io = .TrashTabFile { idx }
+            }
+        }
+        .ToggleShowLineNumbers => {
+            s.settings.show_line_numbers = !s.settings.show_line_numbers
+            s.settings_dirty = true
+        }
+        .ToggleHighlightCurrentLine => {
+            s.settings.highlight_current_line = !s.settings.highlight_current_line
+            s.settings_dirty = true
+        }
+        .ToggleHighlightOccurrences => {
+            s.settings.highlight_selection_occurrences = !s.settings.highlight_selection_occurrences
+            s.settings_dirty = true
+        }
+        .ToggleMatchBrackets => {
+            s.settings.match_brackets = !s.settings.match_brackets
+            s.settings_dirty = true
+        }
+        .ToggleShowStatusBar => {
+            s.settings.show_status_bar = !s.settings.show_status_bar
+            s.settings_dirty = true
+        }
+        .ToggleIndentGuides => {
+            s.settings.indent_guides = !s.settings.indent_guides
+            s.settings_dirty = true
+        }
+        .SetRulerCol { col } => {
+            s.settings.ruler_col = if col == 80u64 || col == 100u64 || col == 120u64 { col } else { 0u64 }
+            s.settings_dirty = true
+        }
+        .SetFontFamily { family } => {
+            s.font_family = family.clone()
+            s.font_input = family.clone()
+            s.font_combo_open = false
+            s.settings_dirty = true
+            let lbl = if family.is_empty() { "System Mono" } else { family }
+            s.status_toast = "Font: $lbl"
+        }
+        .SetFontInput { text } => {
+            s.font_input = text
+        }
+        .ApplyFontInput => {
+            let trimmed = s.font_input.trim()
+            s.font_family = trimmed.clone()
+            s.font_input = trimmed.clone()
+            s.settings_dirty = true
+            let lbl = if trimmed.is_empty() { "System Mono" } else { trimmed }
+            s.status_toast = "Font: $lbl"
+        }
+        .SetFontSearch { text } => {
+            s.font_search = text
+        }
+        .SetFontMonoOnly { mono_only } => {
+            s.font_mono_only = mono_only
+        }
+        .ToggleFontCombo => {
+            s.font_combo_open = !s.font_combo_open
+        }
+        .ScrollSettingsPanelTo { ratio } => {
+            let most = if s.settings_content_h > s.settings_scroll_h { s.settings_content_h - s.settings_scroll_h } else { 0.0 }
+            let cl = if ratio < 0.0 { 0.0 } else if ratio > 1.0 { 1.0 } else { ratio }
+            s.settings_scroll_y = cl * most
+        }
+        .ScrollFontListTo { ratio } => {
+            let most = if s.font_content_h > s.font_scroll_h { s.font_content_h - s.font_scroll_h } else { 0.0 }
+            let cl = if ratio < 0.0 { 0.0 } else if ratio > 1.0 { 1.0 } else { ratio }
+            s.font_scroll_y = cl * most
+        }
+        .SetFontWeight { weight } => {
+            s.settings.font_weight = if weight <= 3u8 { weight } else { 0u8 }
+            s.settings_dirty = true
+        }
+        .ToggleFontLigatures => {
+            s.settings.font_ligatures = !s.settings.font_ligatures
+            s.settings_dirty = true
+        }
+        .SetLineHeightPct { pct } => {
+            let clamped = if pct < 115u64 { 115u64 } else if pct > 180u64 { 180u64 } else { pct }
+            s.settings.line_height_pct = clamped
+            s.settings_dirty = true
+        }
+        .SetCursorStyle { style } => {
+            s.settings.cursor_style = style
+            s.settings_dirty = true
+        }
+        .SetTabSize { size } => {
+            s.settings.tab_size = if size == 2u64 || size == 4u64 || size == 8u64 { size } else { 4u64 }
+            s.settings_dirty = true
+        }
+        .ToggleInsertSpaces => {
+            s.settings.insert_spaces = !s.settings.insert_spaces
+            s.settings_dirty = true
+        }
+        .ToggleAutoIndent => {
+            s.settings.auto_indent = !s.settings.auto_indent
+            s.settings_dirty = true
+        }
+        .ToggleAutoCloseBrackets => {
+            s.settings.auto_close_brackets = !s.settings.auto_close_brackets
+            s.settings_dirty = true
+        }
+        .SetScrollSpeedPct { pct } => {
+            let clamped = if pct < 25u64 { 25u64 } else if pct > 300u64 { 300u64 } else { pct }
+            s.settings.scroll_speed_pct = clamped
+            s.settings_dirty = true
+        }
+        .ToggleScrollPastEnd => {
+            s.settings.scroll_past_end = !s.settings.scroll_past_end
+            s.settings_dirty = true
+        }
+        .ToggleTrimTrailingOnSave => {
+            s.settings.trim_trailing_on_save = !s.settings.trim_trailing_on_save
+            s.settings_dirty = true
+        }
+        .ToggleEnsureFinalNewline => {
+            s.settings.ensure_final_newline = !s.settings.ensure_final_newline
+            s.settings_dirty = true
+        }
+        .ToggleRememberSession => {
+            s.settings.remember_session = !s.settings.remember_session
+            s.settings_dirty = true
+        }
+        .ToggleAutoReloadExternal => {
+            s.settings.auto_reload_external = !s.settings.auto_reload_external
+            s.settings_dirty = true
+        }
+        .ToggleCodeFolding => {
+            s.settings.code_folding = !s.settings.code_folding
+            if !s.settings.code_folding {
+                for ti in 0u64..s.tabs.len() {
+                    s.tabs[ti].folded_starts.clear()
+                    s.tabs[ti].fold_hidden.clear()
+                    s.tabs[ti].hl_valid = false
+                }
+                refresh_active_highlights(mut s)
+            }
+            s.settings_dirty = true
+            s.status_toast = if s.settings.code_folding { "Code folding enabled" } else { "Code folding disabled (unfolded all)" }
+        }
+        .ToggleTailMode => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            if s.tabs[idx].path.is_empty() {
+                s.status_toast = "Open or save a file on disk to enable Live Tail (tail -f)"
+                return
+            }
+            s.tabs[idx].tail_mode = !s.tabs[idx].tail_mode
+            if s.tabs[idx].tail_mode {
+                s.tabs[idx].tail_pinned = true
+                s.tabs[idx].external_changed = false
+                let total = s.tabs[idx].buf.total_lines
+                let rows = if s.viewport_rows > 2u64 { s.viewport_rows } else { 20u64 }
+                s.tabs[idx].scroll_line = if total > rows { total - rows } else { 0u64 }
+                let end_off = s.tabs[idx].buf.total_bytes
+                s.tabs[idx].cursor = end_off
+                s.tabs[idx].anchor = end_off
+                if s.tabs[idx].buf.is_paged() {
+                    s.tabs[idx].needs_prefetch = true
+                }
+                s.tabs[idx].hl_valid = false
+                refresh_active_highlights(mut s)
+                s.status_toast = "Live Tail (tail -f) enabled for ${s.tabs[idx].title}"
+            } else {
+                s.status_toast = "Live Tail disabled for ${s.tabs[idx].title}"
+            }
+        }
+        .KeepExternalChange => {
+            if s.active_tab >= s.tabs.len() { return }
+            s.tabs[s.active_tab].external_changed = false
+            s.status_toast = "Kept current editor buffer for ${s.tabs[s.active_tab].title}"
+        }
+        .SetKeymapProfile { profile } => {
+            s.settings.keymap_profile = profile
+            s.settings_dirty = true
+            s.status_toast = if profile is .PcStandard { "Keybindings: PC / Windows style" } else { "Keybindings: Platform Native" }
+        }
+        .ToggleSmartHome => {
+            s.settings.smart_home = !s.settings.smart_home
+            s.settings_dirty = true
+        }
+        .ToggleSubwordNavigation => {
+            s.settings.subword_navigation = !s.settings.subword_navigation
+            s.settings_dirty = true
+        }
+        .ToggleMacosEmacsCtrl => {
+            s.settings.macos_emacs_ctrl = !s.settings.macos_emacs_ctrl
+            s.settings_dirty = true
+        }
+        .SetDefaultEol { eol } => {
+            s.settings.default_eol = eol
+            s.settings_dirty = true
+        }
+        .SetPagedThresholdMb { mb } => {
+            s.settings.paged_threshold_mb = if mb < 1u64 { 1u64 } else if mb > 256u64 { 256u64 } else { mb }
+            s.settings_dirty = true
+        }
+        .SetMaxCachedPages { pages } => {
+            s.settings.max_cached_pages = if pages < 8u64 { 8u64 } else if pages > 128u64 { 128u64 } else { pages }
+            s.settings_dirty = true
+        }
+        .SetMaxTokenizeBytes { bytes } => {
+            s.settings.max_tokenize_bytes = if bytes < 256u64 { 256u64 } else if bytes > 8192u64 { 8192u64 } else { bytes }
+            s.settings_dirty = true
+        }
+        .SetMaxSearchHits { hits } => {
+            s.settings.max_search_hits = if hits < 100u64 { 100u64 } else if hits > 50_000u64 { 50_000u64 } else { hits }
+            s.settings_dirty = true
+        }
+        .ToggleAutoDetectGrammar => {
+            s.settings.auto_detect_grammar = !s.settings.auto_detect_grammar
+            s.settings_dirty = true
+        }
+        .ResetDefaultSettings => {
+            s.settings = bloodpad.model.EditorSettings {}
+            s.font_pt = 13.5
+            s.font_family = ""
+            s.font_input = ""
+            s.word_wrap = false
+            s.show_whitespace = false
+            s.show_minimap = true
+            s.theme = .ObsidianDark
+            s.settings_dirty = true
+            s.status_toast = "Settings reset to defaults"
+        }
+        .CycleEol => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            s.tabs[idx].buf.eol = match s.tabs[idx].buf.eol {
+                .Lf => .CrLf
+                .CrLf => .Cr
+                .Cr => .Lf
+            }
+            s.status_toast = "EOL mode: ${s.tabs[idx].buf.eol.label()}"
+        }
+        .SetEol { eol } => {
+            if s.active_tab >= s.tabs.len() { return }
+            s.tabs[s.active_tab].buf.eol = eol
+            s.status_toast = "EOL mode: ${eol.label()}"
+        }
+        .SetViewportRows { rows } => {
+            let clamped = if rows < 8u64 { 8u64 } else if rows > 120u64 { 120u64 } else { rows }
+            if clamped != s.viewport_rows {
+                s.viewport_rows = clamped
+                refresh_active_highlights(mut s)
+            }
+        }
+        .SetViewportCols { cols } => {
+            let clamped = if cols < 24u64 { 24u64 } else if cols > 400u64 { 400u64 } else { cols }
+            s.viewport_cols = clamped
+            if s.active_tab < s.tabs.len() {
+                let max_c = max_scroll_col(s.tabs[s.active_tab], clamped)
+                if s.tabs[s.active_tab].scroll_col > max_c {
+                    s.tabs[s.active_tab].scroll_col = max_c
+                }
+            }
+        }
+        .SetViewportSize { w, h } => {
+            if w > 100.0 { s.viewport_w = w }
+            if h > 100.0 { s.viewport_h = h }
+        }
+
+        // ---- Tier 3.1: Scriptable Lua Macros (`pkg/lua`) ----
+        .ToggleMacroRecording => {
+            if s.macro_recording {
+                s.macro_recording = false
+                let n = s.macro_steps.len()
+                if n > 0u64 {
+                    s.macro_last_lua = bloodpad.macro_lua.emit_lua_script(s.macro_steps.view_of())
+                    s.status_toast = "Macro recorded ($n step(s)) — Shift+Cmd+P to play"
+                } else {
+                    s.status_toast = "Macro recording stopped (0 steps)"
+                }
+            } else {
+                s.macro_steps.clear()
+                s.macro_recording = true
+                s.status_toast = "Recording Lua macro… (Shift+Cmd+R to stop)"
+            }
+        }
+        .PlayLastMacro => {
+            if s.macro_recording {
+                s.status_toast = "Stop macro recording before playback"
+                return
+            }
+            if s.macro_last_lua.is_empty() {
+                s.status_toast = "No recorded macro yet — press Shift+Cmd+R to record"
+                return
+            }
+            let .Some(snap) = snapshot_tab_for_lua(s) else {
+                s.status_toast = "Lua macros are disabled on >4 MiB paged files"
+                return
+            }
+            let res = bloodpad.macro_lua.run_lua_macro(s.macro_last_lua, snap, 1u64, false)
+            apply_lua_exec_result(mut s, res, "Macro")
+        }
+        .OpenRunMacroModal => {
+            if s.macro_last_lua.is_empty() {
+                s.status_toast = "Record a macro first (Shift+Cmd+R)"
+                return
+            }
+            s.modal = .RunMacroMultiple
+        }
+        .SetMacroRepeatInput { text } => {
+            s.macro_repeat_input = move text
+        }
+        .ToggleMacroUntilEof => {
+            s.macro_until_eof = !s.macro_until_eof
+        }
+        .SubmitRunMacroMultiple => {
+            s.modal = .None
+            if s.macro_last_lua.is_empty() {
+                s.status_toast = "No recorded macro available"
+                return
+            }
+            let count: u64 = if s.macro_until_eof {
+                1u64
+            } else {
+                let parsed = try { std.num.parse_u64(s.macro_repeat_input.trim())? } catch {
+                    std.Malformed { .. } => 1u64
+                    std.Overflow { .. } => 1000u64
+                }
+                if parsed < 1u64 { 1u64 } else if parsed > 2000u64 { 2000u64 } else { parsed }
+            }
+            let .Some(snap) = snapshot_tab_for_lua(s) else {
+                s.status_toast = "Lua macros are disabled on >4 MiB paged files"
+                return
+            }
+            let res = bloodpad.macro_lua.run_lua_macro(s.macro_last_lua, snap, count, s.macro_until_eof)
+            apply_lua_exec_result(mut s, res, "Macro")
+        }
+        .OpenSaveMacroModal => {
+            if s.macro_last_lua.is_empty() {
+                s.status_toast = "Record a macro first before saving"
+                return
+            }
+            if s.macro_save_name.is_empty() {
+                s.macro_save_name = "my_macro"
+            }
+            s.modal = .SaveMacro
+        }
+        .SetMacroSaveName { text } => {
+            s.macro_save_name = move text
+        }
+        .SubmitSaveMacro => {
+            let name = bloodpad.macro_lua.sanitize_macro_name(s.macro_save_name)
+            s.modal = .None
+            if s.macro_last_lua.is_empty() {
+                s.status_toast = "No recorded macro to save"
+                return
+            }
+            s.pending_io = .SaveNamedMacro { name: move name, script: s.macro_last_lua.clone() }
+        }
+        .OpenLastMacroInTab => {
+            let script = if !s.macro_last_lua.is_empty() {
+                s.macro_last_lua.clone()
+            } else {
+                "-- BloodPad Lua Macro Script\n-- Available API: editor.insert(s), editor.get_line(n), editor.get_selection(),\n-- editor.replace_selection(s), editor.select_line(), editor.uppercase(), editor.move(\"down\", false)\neditor.toast(\"Hello from BloodPad Lua!\")\n"
+            }
+            let id = s.next_tab_id
+            s.next_tab_id += 1u64
+            let g_idx = bloodpad.textmate.detect_grammar_index(s.grammars.view_of(), "macro.lua")
+            let tab = make_tab(id, "macro_$id.lua", "", bloodpad.buffer.TextBuffer.from_str(script), g_idx)
+            s.tabs.push(move tab)
+            s.active_tab = s.tabs.len() - 1u64
+            s.session_dirty = true
+            refresh_active_highlights(mut s)
+            s.status_toast = "Opened Lua macro script in new tab"
+        }
+        .RunCurrentBufferAsLua => {
+            if s.active_tab >= s.tabs.len() { return }
+            let .Some(snap) = snapshot_tab_for_lua(s) else {
+                s.status_toast = "Cannot run Lua script on >4 MiB paged file"
+                return
+            }
+            let script = snap.text.clone()
+            let res = bloodpad.macro_lua.run_lua_macro(script, snap, 1u64, false)
+            apply_lua_exec_result(mut s, res, "Lua script")
+        }
+        .RequestRunSavedMacro { name, path } => {
+            s.pending_io = .LoadAndRunSavedMacro { name: move name, path: move path }
+        }
+        .RunLoadedLuaMacro { name, script } => {
+            let .Some(snap) = snapshot_tab_for_lua(s) else {
+                s.status_toast = "Lua macros are disabled on >4 MiB paged files"
+                return
+            }
+            let res = bloodpad.macro_lua.run_lua_macro(script, snap, 1u64, false)
+            apply_lua_exec_result(mut s, res, "Macro '$name'")
+        }
+        .ApplySavedMacros { macros } => {
+            s.macro_saved = move macros
+        }
+
+        // ---- Tier 3.2: Function List / Symbol Outline Sidebar ----
+        .ToggleOutlineSidebar => {
+            s.outline_open = !s.outline_open
+            if s.outline_open {
+                refresh_outline_if_open(mut s)
+                s.status_toast = "Symbol Outline (${s.outline_symbols.len()} symbol(s))"
+            } else {
+                s.status_toast = "Symbol Outline hidden"
+            }
+        }
+        .SetOutlineFilter { text } => {
+            s.outline_filter = move text
+            s.outline_selected = 0u64
+        }
+        .ToggleOutlineSort => {
+            s.outline_sort_alpha = !s.outline_sort_alpha
+            s.outline_selected = 0u64
+            s.status_toast = if s.outline_sort_alpha { "Outline sorted A–Z" } else { "Outline sorted by file order" }
+        }
+        .OutlineMoveSelection { delta } => {
+            let filtered = bloodpad.outline.filter_and_sort_outline(
+                s.outline_symbols.view_of(),
+                s.outline_filter,
+                s.outline_sort_alpha,
+            )
+            let n = filtered.len()
+            if n == 0u64 {
+                s.outline_selected = 0u64
+            } else if delta < 0 {
+                let step = (0 - delta).to_u64() % n
+                s.outline_selected = (s.outline_selected + n - step) % n
+            } else if delta > 0 {
+                let step = delta.to_u64() % n
+                s.outline_selected = (s.outline_selected + step) % n
+            }
+        }
+        .OutlineActivateSelected => {
+            let filtered = bloodpad.outline.filter_and_sort_outline(
+                s.outline_symbols.view_of(),
+                s.outline_filter,
+                s.outline_sort_alpha,
+            )
+            if s.outline_selected < filtered.len() {
+                let sym = filtered[s.outline_selected]
+                reduce(mut s, .OutlineJumpTo { line: sym.line, col: sym.col })
+            }
+        }
+        .OutlineJumpTo { line, col } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let max_ln = if s.tabs[idx].buf.total_lines > 0u64 { s.tabs[idx].buf.total_lines - 1u64 } else { 0u64 }
+            let clamped_ln = if line <= max_ln { line } else { max_ln }
+            if bloodpad.folding.unfold_containing(mut s.tabs[idx].folded_starts, s.tabs[idx].fold_ranges.view_of(), clamped_ln) {
+                s.tabs[idx].fold_hidden = bloodpad.folding.build_hidden_spans(s.tabs[idx].fold_ranges.view_of(), s.tabs[idx].folded_starts.view_of())
+            }
+            let off = s.tabs[idx].buf.line_col_to_offset(clamped_ln, col)
+            s.tabs[idx].cursor = off
+            s.tabs[idx].anchor = off
+            s.tabs[idx].preferred_col = col
+            ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+            refresh_active_highlights(mut s)
+            s.status_toast = "Jumped to Ln ${clamped_ln + 1u64}, Col ${col + 1u64}"
+        }
+
+        // ---- Tier 3.3: Folder as Workspace Sidebar ----
+        .ToggleWorkspaceSidebar => {
+            if s.workspace.root_path.is_empty() {
+                s.pending_io = .PickWorkspaceFolder
+            } else {
+                s.workspace.open = !s.workspace.open
+                if s.workspace.open {
+                    rebuild_workspace_rows(mut s)
+                }
+                s.session_dirty = true
+            }
+        }
+        .RequestOpenWorkspaceFolder => {
+            s.pending_io = .PickWorkspaceFolder
+        }
+        .ApplyWorkspaceState { ws } => {
+            s.workspace = move ws
+            rebuild_workspace_rows(mut s)
+            s.session_dirty = true
+            if !s.workspace.root_name.is_empty() {
+                s.status_toast = "Workspace: ${s.workspace.root_name}"
+            }
+        }
+        .WorkspaceClickRow { idx } => {
+            if idx >= s.workspace_visible_rows.len() { return }
+            s.workspace.selected_idx = idx
+            let row = s.workspace_visible_rows[idx]
+            if row.is_dir {
+                s.pending_io = .ToggleWorkspaceDir { path: row.path.clone() }
+            } else {
+                // Switch if already open in a tab, else load from disk.
+                let existing: Option<u64> = for ti in 0u64..s.tabs.len() {
+                    if s.tabs[ti].path == row.path { break .Some(ti) }
+                } else {
+                    .None
+                }
+                if existing is .Some(ti) {
+                    reduce(mut s, .SelectTab { idx: ti })
+                } else {
+                    s.pending_io = .OpenSpecificPath { path: row.path.clone() }
+                }
+            }
+        }
+        .SetWorkspaceFilter { text } => {
+            s.workspace.filter = move text
+            rebuild_workspace_rows(mut s)
+        }
+        .ToggleWorkspaceHidden => {
+            s.workspace.show_hidden = !s.workspace.show_hidden
+            s.pending_io = .RefreshWorkspace
+        }
+        .WorkspaceCollapseAll => {
+            bloodpad.folder_tree.collapse_all(mut s.workspace)
+            rebuild_workspace_rows(mut s)
+            s.status_toast = "Collapsed workspace folders"
+        }
+        .RequestRefreshWorkspace => {
+            if !s.workspace.root_path.is_empty() {
+                s.pending_io = .RefreshWorkspace
+            }
+        }
+        .WorkspaceSearchInFolder => {
+            if s.workspace.root_path.is_empty() {
+                s.status_toast = "Open a workspace folder first"
+                return
+            }
+            s.search_dir = s.workspace.root_path.clone()
+            s.inc_search_open = false
+            s.find_open = true
+            s.replace_open = false
+            s.find_scope = .InFiles
+            s.status_toast = "Find in Files: ${s.workspace.root_name}"
+        }
+        .CloseWorkspace => {
+            s.workspace = bloodpad.folder_tree.WorkspaceState.empty()
+            s.workspace_visible_rows.clear()
+            s.session_dirty = true
+            s.status_toast = "Closed workspace folder"
+        }
+
+        // ---- Tier 3.4: Incremental Search Bar ----
+        .OpenIncrementalSearch => {
+            s.find_open = false
+            s.replace_open = false
+            s.inc_search_open = true
+            if s.active_tab < s.tabs.len() {
+                s.inc_search_origin_cursor = s.tabs[s.active_tab].cursor
+                s.inc_search_origin_anchor = s.tabs[s.active_tab].anchor
+                s.inc_search_origin_scroll = s.tabs[s.active_tab].scroll_line
+            }
+            if !s.inc_search_query.is_empty() {
+                run_inc_search(mut s, 0)
+            }
+        }
+        .CloseIncrementalSearch { restore_origin } => {
+            s.inc_search_open = false
+            if restore_origin && s.active_tab < s.tabs.len() {
+                let idx = s.active_tab
+                let max_off = s.tabs[idx].buf.total_bytes
+                s.tabs[idx].cursor = if s.inc_search_origin_cursor <= max_off { s.inc_search_origin_cursor } else { max_off }
+                s.tabs[idx].anchor = if s.inc_search_origin_anchor <= max_off { s.inc_search_origin_anchor } else { max_off }
+                s.tabs[idx].scroll_line = s.inc_search_origin_scroll
+            }
+            if s.active_tab < s.tabs.len() {
+                s.tabs[s.active_tab].find_hits.clear()
+                refresh_active_highlights(mut s)
+            }
+        }
+        .SetIncSearchQuery { text } => {
+            s.inc_search_query = move text
+            run_inc_search(mut s, 0)
+        }
+        .ToggleIncSearchCase => {
+            s.inc_search_case = !s.inc_search_case
+            run_inc_search(mut s, 0)
+        }
+        .ToggleIncSearchHighlightAll => {
+            s.inc_search_highlight_all = !s.inc_search_highlight_all
+            run_inc_search(mut s, 0)
+        }
+        .IncSearchNext => {
+            run_inc_search(mut s, 1)
+        }
+        .IncSearchPrev => {
+            run_inc_search(mut s, -1)
+        }
+
+        // ---- Signed Updates & Linux In-App Self-Update ----
+        .ToggleAutoUpdateCheck => {
+            s.settings.update_check_mode = if s.settings.update_check_mode is .Auto { .Manual } else { .Auto }
+            s.settings_dirty = true
+            s.status_toast = if s.settings.update_check_mode is .Auto {
+                "Automatic startup update checks enabled"
+            } else {
+                "Automatic startup update checks disabled (manual only)"
+            }
+        }
+        .SetUpdateChannel { channel } => {
+            if !(s.settings.update_channel == channel) {
+                s.settings.update_channel = channel
+                s.settings_dirty = true
+                // Invalidate any in-flight check/stage response AND any staged build from the old channel.
+                s.update_request_gen += 1u64
+                let old_staged_dir = match s.update_status {
+                    .StagedReady { staged } => staged.staged_dir.clone()
+                    _ => ""
+                }
+                s.update_status = .Idle
+                if !old_staged_dir.is_empty() {
+                    s.pending_io = .CleanupStagedDir { path: old_staged_dir }
+                }
+                s.status_toast = "Update channel set to ${channel.label()}"
+            }
+        }
+        .RequestUpdateCheck => {
+            s.open_menu = .None
+            s.ctx_menu = .None
+            if (s.update_status is .Checking { .. }) || (s.update_status is .Staging { .. }) {
+                return
+            }
+            let old_staged_dir = match s.update_status {
+                .StagedReady { staged } => staged.staged_dir.clone()
+                _ => ""
+            }
+            s.update_request_gen += 1u64
+            let gen = s.update_request_gen
+            let ch = s.settings.update_channel
+            s.update_status = .Checking { channel: ch }
+            // Note: old staged directory is cleaned up when replaced or pruned on next apply.
+            let _ = old_staged_dir
+            s.pending_io = .CheckForUpdates { gen, channel: ch }
+            s.status_toast = "Checking for ${ch.label()} updates…"
+        }
+        .ApplyUpdateCheckResult { gen, channel, outcome } => {
+            // Discard stale responses from superseded requests or previous channels.
+            if gen != s.update_request_gen || !(channel == s.settings.update_channel) {
+                return
+            }
+            match move outcome {
+                .UpToDate { latest_version, channel: ch, verified_key_id, .. } => {
+                    s.update_status = .UpToDate {
+                        latest_version: latest_version.clone()
+                        channel: ch
+                        key_id: verified_key_id
+                    }
+                    s.status_toast = "BloodPad v${bloodpad.model.APP_VERSION} is up to date"
+                }
+                .UpdateAvailable { update } => {
+                    let has_zst = match update.asset {
+                        .Some(a) => a.kind == "linux-unpacked-tar-zst"
+                        .None => false
+                    }
+                    let can_self = s.update_capability.can_self_update() && has_zst
+                    let tag_s = update.tag.clone()
+                    s.update_status = .UpdateAvailable {
+                        tag: update.tag
+                        version: update.version
+                        channel: update.channel
+                        sequence: update.sequence
+                        notes_url: update.notes_url
+                        key_id: update.verified_key_id
+                        can_self_update: can_self
+                        asset: move update.asset
+                    }
+                    s.status_toast = "Update available: BloodPad $tag_s"
+                }
+                .NoStableRelease { channel: ch, detail } => {
+                    s.update_status = .NoStableRelease { channel: ch, detail: detail.clone() }
+                    s.status_toast = detail
+                }
+                .Error { message } => {
+                    s.update_status = .Error { message: message.clone() }
+                    s.status_toast = "Update check failed: $message"
+                }
+            }
+        }
+        .RequestStageLinuxUpdate => {
+            if (s.update_status is .Checking { .. }) || (s.update_status is .Staging { .. }) {
+                return
+            }
+            let linux_dirs: Option<(str, str, str)> = match s.update_capability {
+                .LinuxUserInstall { install_root, bin_link, xdg_data_dir } => {
+                    .Some((install_root.clone(), bin_link.clone(), xdg_data_dir.clone()))
+                }
+                _ => .None
+            }
+            let upd_opt: Option<bloodpad.updates.AvailableUpdate> = match s.update_status {
+                .UpdateAvailable { tag, version, channel, sequence, notes_url, key_id, asset, .. } => {
+                    .Some(bloodpad.updates.AvailableUpdate {
+                        tag: tag.clone()
+                        version: version.clone()
+                        channel
+                        sequence
+                        notes_url: notes_url.clone()
+                        verified_key_id: key_id.clone()
+                        asset: match asset {
+                            .Some(a) => .Some(bloodpad.updates.ManifestAsset {
+                                target: a.target.clone()
+                                kind: a.kind.clone()
+                                filename: a.filename.clone()
+                                url: a.url.clone()
+                                size: a.size
+                                sha256: a.sha256.clone()
+                            })
+                            .None => .None
+                        }
+                    })
+                }
+                _ => .None
+            }
+            if move linux_dirs is .Some((install_root, bin_link, xdg_data_dir)) {
+                if move upd_opt is .Some(upd) {
+                    s.update_request_gen += 1u64
+                    let gen = s.update_request_gen
+                    let tag_s = upd.tag.clone()
+                    let upd_copy = bloodpad.updates.AvailableUpdate {
+                        tag: upd.tag.clone()
+                        version: upd.version.clone()
+                        channel: upd.channel
+                        sequence: upd.sequence
+                        notes_url: upd.notes_url.clone()
+                        verified_key_id: upd.verified_key_id.clone()
+                        asset: match upd.asset {
+                            .Some(a) => .Some(bloodpad.updates.ManifestAsset {
+                                target: a.target.clone()
+                                kind: a.kind.clone()
+                                filename: a.filename.clone()
+                                url: a.url.clone()
+                                size: a.size
+                                sha256: a.sha256.clone()
+                            })
+                            .None => .None
+                        }
+                    }
+                    s.update_status = .Staging { update: move upd_copy }
+                    s.pending_io = .StageLinuxUpdate {
+                        gen
+                        update: move upd
+                        install_root
+                        bin_link
+                        xdg_data_dir
+                    }
+                    s.status_toast = "Downloading & verifying BloodPad $tag_s…"
+                }
+            }
+        }
+        .ApplyUpdateStageResult { gen, res } => {
+            if gen != s.update_request_gen {
+                // Clean up abandoned staging directory from superseded request so disk never leaks.
+                if move res is .Ok(stale) {
+                    if !stale.staged_dir.is_empty() {
+                        s.pending_io = .CleanupStagedDir { path: stale.staged_dir }
+                    }
+                }
+                return
+            }
+            match move res {
+                .Ok(staged) => {
+                    let tag_s = staged.tag.clone()
+                    s.update_status = .StagedReady { staged: move staged }
+                    s.status_toast = "BloodPad $tag_s verified & ready — click Restart to update"
+                }
+                .Err(err) => {
+                    // Graceful fallback preserving verified release & asset metadata so user can
+                    // either retry Download & Stage or open the verified GitHub Release page.
+                    let prev_upd: Option<bloodpad.updates.AvailableUpdate> = match s.update_status {
+                        .Staging { update } => .Some(bloodpad.updates.AvailableUpdate {
+                            tag: update.tag.clone()
+                            version: update.version.clone()
+                            channel: update.channel
+                            sequence: update.sequence
+                            notes_url: update.notes_url.clone()
+                            verified_key_id: update.verified_key_id.clone()
+                            asset: match update.asset {
+                                .Some(a) => .Some(bloodpad.updates.ManifestAsset {
+                                    target: a.target.clone()
+                                    kind: a.kind.clone()
+                                    filename: a.filename.clone()
+                                    url: a.url.clone()
+                                    size: a.size
+                                    sha256: a.sha256.clone()
+                                })
+                                .None => .None
+                            }
+                        })
+                        _ => .None
+                    }
+                    match move prev_upd {
+                        .Some(u) => {
+                            let has_zst = match u.asset {
+                                .Some(a) => a.kind == "linux-unpacked-tar-zst"
+                                .None => false
+                            }
+                            s.update_status = .UpdateAvailable {
+                                tag: u.tag
+                                version: u.version
+                                channel: u.channel
+                                sequence: u.sequence
+                                notes_url: u.notes_url
+                                key_id: u.verified_key_id
+                                can_self_update: s.update_capability.can_self_update() && has_zst
+                                asset: move u.asset
+                            }
+                            s.status_toast = "In-place staging failed ($err) — retry or use Release page"
+                        }
+                        .None => {
+                            s.update_status = .Error { message: err.clone() }
+                            s.status_toast = "Update staging failed: $err"
+                        }
+                    }
+                }
+            }
+        }
+        .RequestOpenReleaseUrl { url } => {
+            if url.starts_with("${bloodpad.updates.GITHUB_RELEASE_BASE}/") {
+                s.pending_io = .OpenReleaseUrl { url }
+            } else {
+                s.status_toast = "Refused unverified release URL"
+            }
+        }
+        .RequestRestartToUpdate => {
+            s.open_menu = .None
+            s.ctx_menu = .None
+            // Preserve transactional Settings dialog semantics: revert unconfirmed Settings edits
+            // if Restart to Update is triggered from inside an unconfirmed Settings dialog.
+            if s.modal is .Settings {
+                if s.settings_snapshot is .Some(snap) {
+                    s.settings = snap.settings.clone()
+                    s.theme = snap.theme
+                    s.font_pt = snap.font_pt
+                    s.font_family = snap.font_family.clone()
+                    s.font_input = snap.font_family.clone()
+                    s.word_wrap = snap.word_wrap
+                    s.show_whitespace = snap.show_whitespace
+                    s.show_minimap = snap.show_minimap
+                    s.settings_dirty = false
+                }
+                s.settings_snapshot = .None
+            }
+            let staged_opt: Option<bloodpad.updates.StagedUpdate> = match s.update_status {
+                .StagedReady { staged } => .Some(bloodpad.updates.StagedUpdate {
+                    tag: staged.tag.clone()
+                    version: staged.version.clone()
+                    channel: staged.channel
+                    sequence: staged.sequence
+                    notes_url: staged.notes_url.clone()
+                    staged_dir: staged.staged_dir.clone()
+                    install_root: staged.install_root.clone()
+                    bin_link: staged.bin_link.clone()
+                    xdg_data_dir: staged.xdg_data_dir.clone()
+                })
+                _ => .None
+            }
+            let .Some(staged) = move staged_opt else {
+                s.status_toast = "No verified update is staged for restart"
+                return
+            }
+            let any_dirty = for ti in 0u64..s.tabs.len() {
+                if s.tabs[ti].buf.dirty { break true }
+            } else {
+                false
+            }
+            if any_dirty {
+                s.modal = .UpdateRestartConfirm
+            } else {
+                s.modal = .None
+                s.pending_io = .ApplyStagedUpdateAndRestart { staged: move staged, save_dirty_first: false }
+            }
+        }
+        .ConfirmRestartToUpdate { save_dirty_first } => {
+            s.modal = .None
+            if s.update_status is .StagedReady { staged } {
+                let staged_copy = bloodpad.updates.StagedUpdate {
+                    tag: staged.tag.clone()
+                    version: staged.version.clone()
+                    channel: staged.channel
+                    sequence: staged.sequence
+                    notes_url: staged.notes_url.clone()
+                    staged_dir: staged.staged_dir.clone()
+                    install_root: staged.install_root.clone()
+                    bin_link: staged.bin_link.clone()
+                    xdg_data_dir: staged.xdg_data_dir.clone()
+                }
+                s.pending_io = .ApplyStagedUpdateAndRestart { staged: move staged_copy, save_dirty_first }
+            }
+        }
+    }
+}

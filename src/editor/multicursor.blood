@@ -1,0 +1,795 @@
+namespace bloodpad.multicursor
+
+/// Chunk size for scanning cached buffer ranges (256 KiB).
+priv const SCAN_CHUNK_BYTES: u64 = 262_144u64
+
+/// Maximum needle length supported by `select_next_occurrence` (64 KiB).
+priv const MAX_OCCURRENCE_NEEDLE_BYTES: u64 = 65_536u64
+
+/// Maximum scan span for `select_next_occurrence` on huge paged files (2 MiB).
+priv const PAGED_OCCURRENCE_SCAN_LIMIT: u64 = 2_097_152u64
+
+/// One caret or selection span in document byte coordinates.
+@derive(Copy, Eq, Show)
+pub struct CaretSpan {
+    pub cursor: u64
+    pub anchor: u64
+    pub preferred_col: u64
+}
+
+/// Lower byte bound of a caret selection span.
+pub fn CaretSpan.lo(c: CaretSpan) -> u64 {
+    if c.anchor <= c.cursor { c.anchor } else { c.cursor }
+}
+
+/// Upper byte bound of a caret selection span.
+pub fn CaretSpan.hi(c: CaretSpan) -> u64 {
+    if c.anchor >= c.cursor { c.anchor } else { c.cursor }
+}
+
+/// Document and selection statistics displayed in the Summary dialog.
+@derive(Eq, Show)
+pub struct DocSummary {
+    pub bytes: u64
+    pub chars: u64
+    pub words: u64
+    pub lines: u64
+    pub non_empty_lines: u64
+    pub sel_bytes: u64
+    pub sel_chars: u64
+    pub sel_words: u64
+    pub sel_lines: u64
+    pub is_paged: bool
+    pub pieces: u64
+    pub cached_pages: u64
+}
+
+@derive(Copy)
+priv struct TaggedCaret {
+    span: CaretSpan
+    is_primary: bool
+}
+
+@derive(Copy)
+priv struct PlannedEdit {
+    del_lo: u64
+    del_hi: u64
+    old_cursor: u64
+    is_primary: bool
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}
+
+/// Returns true if two caret spans overlap or duplicate each other.
+/// Adjacent non-empty selections (`a.hi() == b.lo()`) stay distinct so
+/// consecutive occurrences such as `"aa"` in `"aaaa"` do not collapse.
+priv fn spans_overlap(a: CaretSpan, b: CaretSpan) -> bool {
+    let a_lo = a.lo()
+    let a_hi = a.hi()
+    let b_lo = b.lo()
+    let b_hi = b.hi()
+    if a_lo == a_hi && b_lo == b_hi {
+        a_lo == b_lo
+    } else if a_lo < a_hi && b_lo < b_hi {
+        b_lo < a_hi && a_lo < b_hi
+    } else if a_lo < a_hi {
+        b_lo >= a_lo && b_lo <= a_hi
+    } else {
+        a_lo >= b_lo && a_lo <= b_hi
+    }
+}
+
+/// Combines `primary` and `extras`, sorts by `(lo, hi)`, and merges overlapping
+/// or duplicate spans while preserving the primary caret cleanly.
+priv fn merge_tagged_carets(primary: CaretSpan, extras: [CaretSpan]) -> Vec<TaggedCaret> {
+    let all: Vec<TaggedCaret> = Vec.with_capacity(extras.len() + 1u64)
+    all.push(TaggedCaret { span: primary, is_primary: true })
+    for i in 0u64..extras.len() {
+        all.push(TaggedCaret { span: extras[i], is_primary: false })
+    }
+    all.sort_by { a, b =>
+        let c_lo = cmp_u64(a.span.lo(), b.span.lo())
+        if c_lo is .Equal {
+            let c_hi = cmp_u64(a.span.hi(), b.span.hi())
+            if c_hi is .Equal {
+                if a.is_primary && !b.is_primary {
+                    .Less
+                } else if !a.is_primary && b.is_primary {
+                    .Greater
+                } else {
+                    .Equal
+                }
+            } else {
+                c_hi
+            }
+        } else {
+            c_lo
+        }
+    }
+
+    let merged: Vec<TaggedCaret> = Vec.with_capacity(all.len())
+    for i in 0u64..all.len() {
+        let item = all[i]
+        if merged.len() == 0u64 {
+            merged.push(item)
+            continue
+        }
+        let last_idx = merged.len() - 1u64
+        let prev = merged[last_idx]
+        if spans_overlap(prev.span, item.span) {
+            let m_lo = if prev.span.lo() <= item.span.lo() { prev.span.lo() } else { item.span.lo() }
+            let m_hi = if prev.span.hi() >= item.span.hi() { prev.span.hi() } else { item.span.hi() }
+            let reversed = if item.is_primary {
+                item.span.cursor < item.span.anchor
+            } else {
+                prev.span.cursor < prev.span.anchor
+            }
+            let pref = if item.is_primary {
+                item.span.preferred_col
+            } else {
+                prev.span.preferred_col
+            }
+            let next_span = CaretSpan {
+                cursor: if reversed { m_lo } else { m_hi }
+                anchor: if reversed { m_hi } else { m_lo }
+                preferred_col: pref
+            }
+            merged[last_idx] = TaggedCaret {
+                span: next_span
+                is_primary: prev.is_primary || item.is_primary
+            }
+        } else {
+            merged.push(item)
+        }
+    }
+    move merged
+}
+
+/// Splits a merged tagged list back into `(primary, sorted_extras)`.
+priv fn split_tagged_carets(merged: [TaggedCaret], fallback_primary: CaretSpan) -> (CaretSpan, Vec<CaretSpan>) {
+    let out_primary = fallback_primary
+    let found_primary = false
+    let out_extras: Vec<CaretSpan> = Vec.with_capacity(if merged.len() > 0u64 { merged.len() - 1u64 } else { 0u64 })
+    for i in 0u64..merged.len() {
+        if merged[i].is_primary && !found_primary {
+            out_primary = merged[i].span
+            found_primary = true
+        } else {
+            out_extras.push(merged[i].span)
+        }
+    }
+    (out_primary, move out_extras)
+}
+
+/// Combines `primary` and `extras`, sorts by `(lo, hi)`, and merges overlapping
+/// or duplicate spans, returning `(primary, sorted_unique_extras)`.
+pub fn merge_carets(primary: CaretSpan, extras: [CaretSpan]) -> (CaretSpan, Vec<CaretSpan>) {
+    let merged = merge_tagged_carets(primary, extras)
+    split_tagged_carets(merged.view_of(), primary)
+}
+
+/// Adds a collapsed caret at `off` (with `preferred_col = col`) if not already
+/// covered by `primary` or `extras`. If an extra caret already sits at `off`,
+/// toggles it off (removes it) and returns `false`. Returns `true` if added.
+pub fn add_caret_at(primary: CaretSpan, mut extras: Vec<CaretSpan>, off: u64, col: u64) -> bool {
+    for i in 0u64..extras.len() {
+        let e = extras[i]
+        if off >= e.lo() && off <= e.hi() {
+            let j = i
+            while j + 1u64 < extras.len() {
+                extras[j] = extras[j + 1u64]
+                j += 1u64
+            }
+            extras.truncate(extras.len() - 1u64)
+            return false
+        }
+    }
+    if off >= primary.lo() && off <= primary.hi() {
+        return false
+    }
+    extras.push(CaretSpan {
+        cursor: off
+        anchor: off
+        preferred_col: col
+    })
+    true
+}
+
+/// Checks whether candidate match `[m_lo, m_hi)` overlaps `primary` or any extra caret.
+priv fn is_match_covered(m_lo: u64, m_hi: u64, primary: CaretSpan, extras: [CaretSpan]) -> bool {
+    let p_lo = primary.lo()
+    let p_hi = primary.hi()
+    if p_lo < p_hi && m_lo < p_hi && p_lo < m_hi {
+        return true
+    }
+    if p_lo == p_hi && p_lo >= m_lo && p_lo <= m_hi {
+        return true
+    }
+    for i in 0u64..extras.len() {
+        let e = extras[i]
+        let e_lo = e.lo()
+        let e_hi = e.hi()
+        if e_lo < e_hi && m_lo < e_hi && e_lo < m_hi {
+            return true
+        }
+        if e_lo == e_hi && e_lo >= m_lo && e_lo <= m_hi {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks if `haystack[at..at+needle.len()]` equals `needle` byte-for-byte.
+priv fn bytes_match_at(haystack: [u8], at: u64, needle: [u8]) -> bool {
+    let nlen = needle.len()
+    if at + nlen > haystack.len() { return false }
+    for k in 0u64..nlen {
+        if haystack[at + k] != needle[k] {
+            return false
+        }
+    }
+    true
+}
+
+/// Searches `buf` in `[range_start, range_end)` for the first exact byte occurrence
+/// of `needle` that is not already covered by `primary` or `extras`.
+priv fn find_next_exact_in_range(
+    buf: bloodpad.buffer.TextBuffer,
+    needle: [u8],
+    range_start: u64,
+    range_end: u64,
+    primary: CaretSpan,
+    extras: [CaretSpan],
+) -> Option<u64> {
+    let nlen = needle.len()
+    if nlen == 0u64 || range_start >= range_end || range_end - range_start < nlen {
+        return .None
+    }
+    let first_byte = needle[0]
+    let pos = range_start
+    while pos + nlen <= range_end {
+        let rem = range_end - pos
+        let read_len = if rem < SCAN_CHUNK_BYTES { rem } else { SCAN_CHUNK_BYTES }
+        let want = if read_len < nlen { nlen } else { read_len }
+        let chunk = buf.read_range_cached(pos, want)
+        let view = chunk.view_of()
+        if view.len() < nlen { break }
+        let lim = view.len() - nlen
+        let k: u64 = 0u64
+        while k <= lim {
+            if view[k] == first_byte && bytes_match_at(view, k, needle) {
+                let abs_lo = pos + k
+                let abs_hi = abs_lo + nlen
+                if !is_match_covered(abs_lo, abs_hi, primary, extras) {
+                    return .Some(abs_lo)
+                }
+            }
+            k += 1u64
+        }
+        let step = lim + 1u64
+        if step == 0u64 { break }
+        pos += step
+    }
+    .None
+}
+
+/// Implements VS Code / Notepad++ `Cmd+D` / `Ctrl+D` incremental occurrence selection.
+///
+/// - When `primary` has no selection (`cursor == anchor`), expands `primary` to the
+///   identifier/word (`[A-Za-z0-9_]`) under `primary.cursor`.
+/// - When `primary` already has a selection, searches after the rightmost selected
+///   caret (wrapping around to byte 0) for the next exact uncovered occurrence and
+///   appends it to `extras`.
+pub fn select_next_occurrence(
+    buf: bloodpad.buffer.TextBuffer,
+    primary: CaretSpan,
+    mut extras: Vec<CaretSpan>,
+) -> Option<(CaretSpan, Vec<CaretSpan>)> {
+    if primary.cursor == primary.anchor {
+        let (ln, col) = buf.offset_to_line_col(primary.cursor)
+        let (line_start, line_end) = buf.line_byte_bounds(ln)
+        if line_end <= line_start { return .None }
+        let raw_len = line_end - line_start
+        // Keep word expansion fast even on multi-MB single-line files.
+        let win_start = if raw_len > SCAN_CHUNK_BYTES && col > 4096u64 {
+            col - 4096u64
+        } else {
+            0u64
+        }
+        let win_len = if raw_len - win_start > SCAN_CHUNK_BYTES {
+            SCAN_CHUNK_BYTES
+        } else {
+            raw_len - win_start
+        }
+        let raw = buf.read_range_cached(line_start + win_start, win_len)
+        let view = raw.view_of()
+        let vlen = view.len()
+        if col < win_start { return .None }
+        let rel = col - win_start
+        let on_right = rel < vlen && is_word_byte(view[rel])
+        let on_left = rel > 0u64 && rel <= vlen && is_word_byte(view[rel - 1u64])
+        if !on_right && !on_left { return .None }
+        let p = if on_right { rel } else { rel - 1u64 }
+        let w_lo = p
+        while w_lo > 0u64 && is_word_byte(view[w_lo - 1u64]) {
+            w_lo -= 1u64
+        }
+        let w_hi = p
+        while w_hi < vlen && is_word_byte(view[w_hi]) {
+            w_hi += 1u64
+        }
+        let abs_lo = line_start + win_start + w_lo
+        let abs_hi = line_start + win_start + w_hi
+        let expanded = CaretSpan {
+            cursor: abs_hi
+            anchor: abs_lo
+            preferred_col: win_start + w_hi
+        }
+        return .Some((expanded, extras.clone()))
+    }
+
+    let p_lo = primary.lo()
+    let p_hi = primary.hi()
+    let nlen = p_hi - p_lo
+    if nlen == 0u64 || nlen > MAX_OCCURRENCE_NEEDLE_BYTES { return .None }
+
+    let needle = buf.read_range_cached(p_lo, nlen)
+    if needle.len() != nlen { return .None }
+
+    // Start searching right after the rightmost selected caret.
+    let rightmost = p_hi
+    for i in 0u64..extras.len() {
+        let e_hi = extras[i].hi()
+        if e_hi > rightmost {
+            rightmost = e_hi
+        }
+    }
+
+    let doc_end = buf.total_bytes
+    let forward_end = if buf.is_paged() && doc_end > rightmost + PAGED_OCCURRENCE_SCAN_LIMIT {
+        rightmost + PAGED_OCCURRENCE_SCAN_LIMIT
+    } else {
+        doc_end
+    }
+    let hit_off = find_next_exact_in_range(buf, needle.view_of(), rightmost, forward_end, primary, extras.view_of())
+    if hit_off is .None {
+        let wrap_end = if rightmost + nlen - 1u64 < doc_end {
+            rightmost + nlen - 1u64
+        } else {
+            doc_end
+        }
+        let wrap_start = if buf.is_paged() && wrap_end > PAGED_OCCURRENCE_SCAN_LIMIT {
+            wrap_end - PAGED_OCCURRENCE_SCAN_LIMIT
+        } else {
+            0u64
+        }
+        hit_off = find_next_exact_in_range(buf, needle.view_of(), wrap_start, wrap_end, primary, extras.view_of())
+    }
+
+    let .Some(match_lo) = hit_off else { return .None }
+    let match_hi = match_lo + nlen
+    let reversed = primary.cursor < primary.anchor
+    let new_cursor = if reversed { match_lo } else { match_hi }
+    let new_anchor = if reversed { match_hi } else { match_lo }
+    let (_, col) = buf.offset_to_line_col(new_cursor)
+    extras.push(CaretSpan {
+        cursor: new_cursor
+        anchor: new_anchor
+        preferred_col: col
+    })
+    .Some((primary, extras.clone()))
+}
+
+/// Floors a byte offset within a line back to a valid UTF-8 character boundary.
+priv fn floor_utf8_col(buf: bloodpad.buffer.TextBuffer, line_start: u64, line_len: u64, col: u64) -> u64 {
+    let c = if col > line_len { line_len } else { col }
+    if c == 0u64 || c == line_len { return c }
+    let probe_start = if c >= 3u64 { c - 3u64 } else { 0u64 }
+    let probe_len = c - probe_start + 1u64
+    let raw = buf.read_range_cached(line_start + probe_start, probe_len)
+    if raw.len() < probe_len { return c }
+    let idx = c - probe_start
+    while idx > 0u64 && (raw[idx] & 0xC0u8) == 0x80u8 {
+        idx -= 1u64
+    }
+    probe_start + idx
+}
+
+/// Builds a rectangular (`Alt+Drag` / `Opt+Drag`) column selection across lines
+/// `min(anchor_line, active_line)..=max(anchor_line, active_line)`, clamping each
+/// line's span to its byte length (`anchor` at `min_col`, `cursor` at `max_col`).
+/// Returns `(primary_on_active_line, other_lines_in_extras)`.
+pub fn build_column_selection(
+    buf: bloodpad.buffer.TextBuffer,
+    anchor_line: u64,
+    anchor_col: u64,
+    active_line: u64,
+    active_col: u64,
+) -> (CaretSpan, Vec<CaretSpan>) {
+    let max_ln = if buf.total_lines > 0u64 { buf.total_lines - 1u64 } else { 0u64 }
+    let a_ln = if anchor_line > max_ln { max_ln } else { anchor_line }
+    let b_ln = if active_line > max_ln { max_ln } else { active_line }
+    let start_ln = if a_ln <= b_ln { a_ln } else { b_ln }
+    let end_ln = if a_ln >= b_ln { a_ln } else { b_ln }
+    let min_col = if anchor_col <= active_col { anchor_col } else { active_col }
+    let max_col = if anchor_col >= active_col { anchor_col } else { active_col }
+
+    let primary = CaretSpan { cursor: 0u64, anchor: 0u64, preferred_col: 0u64 }
+    let extras: Vec<CaretSpan> = Vec.with_capacity(end_ln - start_ln)
+
+    for ln in start_ln..=end_ln {
+        let (ls, le) = buf.line_byte_bounds(ln)
+        let line_len = if le >= ls { le - ls } else { 0u64 }
+        let c_lo = floor_utf8_col(buf, ls, line_len, min_col)
+        let c_hi = floor_utf8_col(buf, ls, line_len, max_col)
+        let span = CaretSpan {
+            cursor: ls + c_hi
+            anchor: ls + c_lo
+            preferred_col: c_hi
+        }
+        if ln == b_ln {
+            primary = span
+        } else {
+            extras.push(span)
+        }
+    }
+    (primary, move extras)
+}
+
+/// Finds the byte start of the UTF-8 character (or `\r\n` sequence) immediately before `off`.
+priv fn prev_char_offset(buf: bloodpad.buffer.TextBuffer, off: u64) -> u64 {
+    if off == 0u64 { return 0u64 }
+    let clamped = if off > buf.total_bytes { buf.total_bytes } else { off }
+    let scan_lo = if clamped >= 4u64 { clamped - 4u64 } else { 0u64 }
+    let raw = buf.read_range_cached(scan_lo, clamped - scan_lo)
+    let len = raw.len()
+    if len == 0u64 { return clamped - 1u64 }
+    if len >= 2u64 && raw[len - 2u64] == '\r' && raw[len - 1u64] == '\n' {
+        return clamped - 2u64
+    }
+    let idx = len - 1u64
+    while idx > 0u64 && (raw[idx] & 0xC0u8) == 0x80u8 {
+        idx -= 1u64
+    }
+    scan_lo + idx
+}
+
+/// Finds the byte end of the UTF-8 character (or `\r\n` sequence) starting at `off`.
+priv fn next_char_offset(buf: bloodpad.buffer.TextBuffer, off: u64) -> u64 {
+    if off >= buf.total_bytes { return buf.total_bytes }
+    let avail = buf.total_bytes - off
+    let want = if avail < 4u64 { avail } else { 4u64 }
+    let raw = buf.read_range_cached(off, want)
+    let len = raw.len()
+    if len == 0u64 { return off }
+    if len >= 2u64 && raw[0] == '\r' && raw[1] == '\n' {
+        return off + 2u64
+    }
+    let b0 = raw[0]
+    if b0 < 0x80u8 {
+        return off + 1u64
+    }
+    let step: u64 = 1u64
+    while step < len && step < 4u64 && (raw[step] & 0xC0u8) == 0x80u8 {
+        step += 1u64
+    }
+    off + step
+}
+
+/// Rebuilds updated carets in ascending order from a completed list of disjoint planned edits.
+priv fn finalize_multi_carets(
+    buf: bloodpad.buffer.TextBuffer,
+    edits: [PlannedEdit],
+    ins_len: u64,
+    fallback_primary: CaretSpan,
+) -> (CaretSpan, Vec<CaretSpan>) {
+    let cum_delta: i64 = 0i64
+    let updated: Vec<TaggedCaret> = Vec.with_capacity(edits.len())
+    for i in 0u64..edits.len() {
+        let ed = edits[i]
+        let del_len = ed.del_hi - ed.del_lo
+        let shifted = ed.del_lo.to_i64() + cum_delta
+        let base_off = if shifted < 0i64 { 0u64 } else { shifted.to_u64() }
+        let raw_off = base_off + ins_len
+        let final_off = if raw_off > buf.total_bytes { buf.total_bytes } else { raw_off }
+        let (_, col) = buf.offset_to_line_col(final_off)
+        updated.push(TaggedCaret {
+            span: CaretSpan {
+                cursor: final_off
+                anchor: final_off
+                preferred_col: col
+            }
+            is_primary: ed.is_primary
+        })
+        cum_delta = cum_delta + ins_len.to_i64() - del_len.to_i64()
+    }
+    let (p, ex) = split_tagged_carets(updated.view_of(), fallback_primary)
+    merge_carets(p, ex.view_of())
+}
+
+/// Inserts `text` at every caret (replacing any active selection at each caret)
+/// back-to-front by descending byte offset and returns the accurately updated carets.
+pub fn apply_multi_insert(
+    mut buf: bloodpad.buffer.TextBuffer,
+    primary: CaretSpan,
+    extras: [CaretSpan],
+    text: str,
+) -> (CaretSpan, Vec<CaretSpan>) {
+    let merged = merge_tagged_carets(primary, extras)
+    let n = merged.len()
+    if n == 0u64 { return (primary, []) }
+
+    let edits: Vec<PlannedEdit> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let sp = merged[i].span
+        edits.push(PlannedEdit {
+            del_lo: sp.lo()
+            del_hi: sp.hi()
+            old_cursor: sp.cursor
+            is_primary: merged[i].is_primary
+        })
+    }
+
+    let ins_len = text.len()
+    let k = n
+    while k > 0u64 {
+        k -= 1u64
+        let ed = edits[k]
+        if ed.del_lo < ed.del_hi {
+            buf.replace_range(ed.del_lo, ed.del_hi, text, ed.old_cursor, ed.del_lo + ins_len)
+        } else if ins_len > 0u64 {
+            buf.insert_str(ed.del_lo, text, ed.old_cursor, ed.del_lo + ins_len)
+        }
+    }
+
+    finalize_multi_carets(buf, edits.view_of(), ins_len, primary)
+}
+
+/// Performs backspace at every caret (deleting the selection if non-empty, or the
+/// preceding UTF-8 character / `\r\n` if collapsed) back-to-front and returns updated carets.
+pub fn apply_multi_backspace(
+    mut buf: bloodpad.buffer.TextBuffer,
+    primary: CaretSpan,
+    extras: [CaretSpan],
+) -> (CaretSpan, Vec<CaretSpan>) {
+    let merged = merge_tagged_carets(primary, extras)
+    let n = merged.len()
+    if n == 0u64 { return (primary, []) }
+
+    let edits: Vec<PlannedEdit> = Vec.with_capacity(n)
+    let prev_hi: u64 = 0u64
+    for i in 0u64..n {
+        let sp = merged[i].span
+        let lo = sp.lo()
+        let hi = sp.hi()
+        let del_lo = if lo < hi {
+            lo
+        } else {
+            let p = prev_char_offset(buf, lo)
+            if i > 0u64 && p < prev_hi { prev_hi } else { p }
+        }
+        let del_hi = hi
+        prev_hi = del_hi
+        edits.push(PlannedEdit {
+            del_lo
+            del_hi
+            old_cursor: sp.cursor
+            is_primary: merged[i].is_primary
+        })
+    }
+
+    let k = n
+    while k > 0u64 {
+        k -= 1u64
+        let ed = edits[k]
+        if ed.del_lo < ed.del_hi {
+            buf.delete_range(ed.del_lo, ed.del_hi, ed.old_cursor, ed.del_lo)
+        }
+    }
+
+    finalize_multi_carets(buf, edits.view_of(), 0u64, primary)
+}
+
+/// Performs forward delete at every caret (deleting the selection if non-empty, or the
+/// following UTF-8 character / `\r\n` if collapsed) back-to-front and returns updated carets.
+pub fn apply_multi_delete_forward(
+    mut buf: bloodpad.buffer.TextBuffer,
+    primary: CaretSpan,
+    extras: [CaretSpan],
+) -> (CaretSpan, Vec<CaretSpan>) {
+    let merged = merge_tagged_carets(primary, extras)
+    let n = merged.len()
+    if n == 0u64 { return (primary, []) }
+
+    let edits: Vec<PlannedEdit> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let sp = merged[i].span
+        let lo = sp.lo()
+        let hi = sp.hi()
+        let del_lo = lo
+        let del_hi = if lo < hi {
+            hi
+        } else {
+            let nxt = next_char_offset(buf, lo)
+            if i + 1u64 < n {
+                let next_lo = merged[i + 1u64].span.lo()
+                if nxt > next_lo { next_lo } else { nxt }
+            } else {
+                nxt
+            }
+        }
+        edits.push(PlannedEdit {
+            del_lo
+            del_hi
+            old_cursor: sp.cursor
+            is_primary: merged[i].is_primary
+        })
+    }
+
+    let k = n
+    while k > 0u64 {
+        k -= 1u64
+        let ed = edits[k]
+        if ed.del_lo < ed.del_hi {
+            buf.delete_range(ed.del_lo, ed.del_hi, ed.old_cursor, ed.del_lo)
+        }
+    }
+
+    finalize_multi_carets(buf, edits.view_of(), 0u64, primary)
+}
+
+/// Joins all non-empty caret selections in ascending document order with `"\n"`.
+pub fn collect_multi_copy(
+    buf: bloodpad.buffer.TextBuffer,
+    primary: CaretSpan,
+    extras: [CaretSpan],
+) -> str {
+    let merged = merge_tagged_carets(primary, extras)
+    let out = std.bytes.Bytes.new()
+    let written: u64 = 0u64
+    for i in 0u64..merged.len() {
+        let sp = merged[i].span
+        let lo = sp.lo()
+        let hi = sp.hi()
+        if hi > lo {
+            if written > 0u64 {
+                out.push_byte('\n')
+            }
+            let raw = buf.read_range_cached(lo, hi - lo)
+            out.push_str(bloodpad.buffer.bytes_to_utf8_lossy(raw.view_of()))
+            written += 1u64
+        }
+    }
+    bloodpad.buffer.bytes_to_utf8_lossy(out.view_of())
+}
+
+/// Scans cached buffer bytes `[start, end)` in chunks and returns
+/// `(chars, words, non_empty_lines, nl_count, ends_with_nl)`.
+priv fn scan_range_stats(buf: bloodpad.buffer.TextBuffer, start: u64, end: u64) -> (u64, u64, u64, u64, bool) {
+    if end <= start {
+        return (0u64, 0u64, 0u64, 0u64, false)
+    }
+    let chars: u64 = 0u64
+    let words: u64 = 0u64
+    let non_empty_lines: u64 = 0u64
+    let nl_count: u64 = 0u64
+    let in_word = false
+    let line_has_non_ws = false
+    let last_byte: u8 = 0u8
+    let pos = start
+
+    while pos < end {
+        let rem = end - pos
+        let step = if rem < SCAN_CHUNK_BYTES { rem } else { SCAN_CHUNK_BYTES }
+        let chunk = buf.read_range_cached(pos, step)
+        let view = chunk.view_of()
+        if view.len() == 0u64 { break }
+        for i in 0u64..view.len() {
+            let b = view[i]
+            last_byte = b
+            if (b & 0xC0u8) != 0x80u8 {
+                chars += 1u64
+            }
+            if is_ascii_ws(b) {
+                in_word = false
+            } else {
+                if !in_word {
+                    words += 1u64
+                    in_word = true
+                }
+                line_has_non_ws = true
+            }
+            if b == '\n' {
+                nl_count += 1u64
+                if line_has_non_ws {
+                    non_empty_lines += 1u64
+                    line_has_non_ws = false
+                }
+            }
+        }
+        pos += view.len()
+    }
+    if line_has_non_ws {
+        non_empty_lines += 1u64
+    }
+    (chars, words, non_empty_lines, nl_count, last_byte == '\n')
+}
+
+/// Computes document and selection summary metrics.
+///
+/// - For in-memory buffers (`<= LARGE_FILE_THRESHOLD`), computes exact bytes, UTF-8
+///   characters, words, lines, non-empty lines, and selection statistics.
+/// - For paged files, skips full-disk character scanning so the Summary dialog opens
+///   instantly on 100 MiB+ files while still reporting exact bytes, total lines,
+///   piece count, cached pages, and selection stats.
+pub fn compute_doc_summary(buf: bloodpad.buffer.TextBuffer, sel_lo: u64, sel_hi: u64) -> DocSummary {
+    let raw_lo = if sel_lo <= sel_hi { sel_lo } else { sel_hi }
+    let raw_hi = if sel_lo <= sel_hi { sel_hi } else { sel_lo }
+    let s_lo = if raw_lo > buf.total_bytes { buf.total_bytes } else { raw_lo }
+    let s_hi = if raw_hi > buf.total_bytes { buf.total_bytes } else { raw_hi }
+
+    let is_paged = buf.is_paged()
+    let sel_bytes = s_hi - s_lo
+    let sel_chars: u64 = 0u64
+    let sel_words: u64 = 0u64
+    let sel_lines: u64 = 0u64
+
+    if sel_bytes > 0u64 {
+        let can_scan_sel = if is_paged {
+            sel_bytes <= SCAN_CHUNK_BYTES
+        } else {
+            sel_bytes <= bloodpad.buffer.LARGE_FILE_THRESHOLD
+        }
+        if can_scan_sel {
+            let (sc, sw, _, snl, ends_nl) = scan_range_stats(buf, s_lo, s_hi)
+            sel_chars = sc
+            sel_words = sw
+            sel_lines = if ends_nl && snl > 0u64 { snl } else { snl + 1u64 }
+        } else {
+            let (l0, _) = buf.offset_to_line_col(s_lo)
+            let (l1, _) = buf.offset_to_line_col(s_hi)
+            sel_lines = if l1 >= l0 { l1 - l0 + 1u64 } else { 1u64 }
+        }
+    }
+
+    let doc_chars: u64 = 0u64
+    let doc_words: u64 = 0u64
+    let doc_non_empty: u64 = 0u64
+    if !is_paged && buf.total_bytes <= bloodpad.buffer.LARGE_FILE_THRESHOLD {
+        let (dc, dw, dne, _, _) = scan_range_stats(buf, 0u64, buf.total_bytes)
+        doc_chars = dc
+        doc_words = dw
+        doc_non_empty = dne
+    }
+
+    DocSummary {
+        bytes: buf.total_bytes
+        chars: doc_chars
+        words: doc_words
+        lines: buf.total_lines
+        non_empty_lines: doc_non_empty
+        sel_bytes
+        sel_chars
+        sel_words
+        sel_lines
+        is_paged
+        pieces: buf.pieces.len()
+        cached_pages: buf.cached_pages()
+    }
+}

@@ -1,0 +1,545 @@
+/// Headless Retina 2x GPU audit scenes (`--snap`, `--audit`, `--list-scenes`, `--bench-render`).
+namespace bloodpad.gui
+
+// =============================================================================
+// Headless Retina 2x GPU Visual Audit & Screenshot Harness (`blood-ui-audit`)
+// =============================================================================
+
+pub fn list_scenes() -> str {
+    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\ncode-folding\nsplit-view\nsummary-modal\ntier3-sidebars\nmacro-modal\nhome-page\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\nsettings-modal\nsettings-typography\nsettings-updates\nsettings-updates-available\nsettings-updates-staged\nabout-modal\nabout-update-available\nupdate-restart-modal\nfile-menu\nnarrow-1024\n"
+}
+
+/// Captures one settled Retina 2x offscreen GPU screenshot (with `.Tick` animation settle).
+priv fn capture_settled_png(
+    mut sh: ui.Window,
+    mut scene: ui.Scene<bloodpad.model.Msg>,
+    mut state: bloodpad.model.EditorState,
+    out_path: str,
+) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    bloodpad.state.sync_host_buffers(mut state)
+    scene.invalidate()
+    let k1 = scene.step_host_with(state, mut sh) { st, mut v => draw(st, mut v) }
+    let _ = sh.present_offscreen(mut scene, k1, true)
+
+    scene.input_with(mut state, .Tick { now_ns: scene.now_ns + 650_000_000u64 }, draw, on_msg)
+    sync_panel_scroll_metrics(scene, mut state)
+    scene.invalidate()
+    let k2 = scene.step_host_with(state, mut sh) { st, mut v => draw(st, mut v) }
+    let _ = sh.present_offscreen(mut scene, k2, true)
+
+    sh.screenshot(out_path)
+}
+
+/// Renders one named scene (or an opened file when `open_paths` is non-empty) at exact `(w, h)` dimensions to `out_path`.
+pub fn render_single_scene(
+    out_path: str,
+    scene_name: str,
+    theme_override: str,
+    w: f32,
+    h: f32,
+    open_paths: [str],
+) -> u8 needs { std.sys.Fs, std.sys.Env, ui.WindowHost, MacMenuSys } {
+    let sh = ui.Window.open(w, h, "BloodPad Audit", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    let scene = ui.Scene.new<bloodpad.model.Msg>(w, h)
+    let state = bloodpad.state.initial_state()
+    let _ = bloodpad.config.load_pluggable_grammars(mut state)
+    load_system_fonts(mut state)
+    bloodpad.state.reduce(mut state, .SetViewportSize { w, h })
+    let usable = if h > 116.0 { h - 116.0 } else { 200.0 }
+    bloodpad.state.reduce(mut state, .SetViewportRows { rows: (usable / line_height_pt(state.font_pt, state.settings.line_height_pct)).to_u64() })
+    let usable_w = if w > 220.0 { w - 180.0 } else { 200.0 }
+    bloodpad.state.reduce(mut state, .SetViewportCols { cols: (usable_w / mono_char_w(state.font_pt)).to_u64() })
+
+    if open_paths.len() > 0u64 {
+        for fi in 0u64..open_paths.len() {
+            let fp = open_paths[fi].clone()
+            let opened: Result<bloodpad.buffer.TextBuffer, u8> = try {
+                let b = bloodpad.buffer.TextBuffer.open_file(fp)?
+                Result.Ok(move b)
+            } catch {
+                std.sys.IoError { .. } => Result.Err(0u8)
+            }
+            if opened is .Ok(buf) {
+                bloodpad.state.reduce(mut state, .OpenFileLoaded {
+                    title: bloodpad.state.basename_of(fp)
+                    path: fp
+                    buf: move buf
+                })
+            }
+        }
+        bloodpad.state.sync_host_buffers(mut state)
+    } else if scene_name == "github-black" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .GitHubBlack })
+        bloodpad.state.reduce(mut state, .ClickPosition { line: 24u64, col: 14u64, extend: false })
+    } else if scene_name == "search-results-drawer" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        bloodpad.state.reduce(mut state, .OpenFindInTabs)
+        bloodpad.state.reduce(mut state, .SetFindQuery { text: "return" })
+        bloodpad.state.reduce(mut state, .SearchDrawerMoveSelection { delta: 1 })
+        let usable_sr = if h > 390.0 { h - 390.0 } else { 140.0 }
+        bloodpad.state.reduce(mut state, .SetViewportRows { rows: (usable_sr / line_height_pt(state.font_pt, state.settings.line_height_pct)).to_u64() })
+    } else if scene_name == "code-folding" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        bloodpad.state.reduce(mut state, .ToggleFoldAtLine { line: 5u64 })
+        bloodpad.state.reduce(mut state, .ToggleFoldAtLine { line: 10u64 })
+        bloodpad.state.reduce(mut state, .ClickPosition { line: 19u64, col: 10u64, extend: false })
+    } else if scene_name == "split-view" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        bloodpad.state.reduce(mut state, .ToggleSplitView)
+        bloodpad.state.reduce(mut state, .ToggleSplitSyncV)
+        bloodpad.state.reduce(mut state, .ClickPosition { line: 11u64, col: 9u64, extend: false })
+        bloodpad.state.reduce(mut state, .SelectNextOccurrence)
+        bloodpad.state.reduce(mut state, .SelectNextOccurrence)
+    } else if scene_name == "summary-modal" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        bloodpad.state.reduce(mut state, .ClickPosition { line: 10u64, col: 0u64, extend: false })
+        bloodpad.state.reduce(mut state, .ClickPosition { line: 16u64, col: 1u64, extend: true })
+        bloodpad.state.reduce(mut state, .OpenDocumentSummary)
+    } else if scene_name == "tier3-sidebars" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        let ws = bloodpad.folder_tree.open_workspace(".", false)
+        if ws.root_name == "." { ws.root_name = "bloodpad" }
+        bloodpad.state.reduce(mut state, .ApplyWorkspaceState { ws: move ws })
+        bloodpad.state.reduce(mut state, .ToggleOutlineSidebar)
+        bloodpad.state.reduce(mut state, .ToggleMacroRecording)
+        bloodpad.state.reduce(mut state, .MoveDown { extend: false })
+        bloodpad.state.reduce(mut state, .SelectLine)
+        bloodpad.state.reduce(mut state, .OpenIncrementalSearch)
+        bloodpad.state.reduce(mut state, .SetIncSearchQuery { text: "piece" })
+    } else if scene_name == "macro-modal" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        bloodpad.state.reduce(mut state, .ToggleMacroRecording)
+        bloodpad.state.reduce(mut state, .SelectLine)
+        bloodpad.state.reduce(mut state, .TransformCase { op: .Upper })
+        bloodpad.state.reduce(mut state, .MoveDown { extend: false })
+        bloodpad.state.reduce(mut state, .ToggleMacroRecording)
+        bloodpad.state.reduce(mut state, .OpenRunMacroModal)
+    } else if scene_name == "home-page" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        state.recent_files = [
+            "/Users/dev/bloodpad/buffer.blood",
+            "/Users/dev/bloodpad/macro_lua.blood",
+            "/Users/dev/bloodpad/gui_app.blood",
+            "/Users/dev/bloodpad/README.md",
+        ]
+        bloodpad.state.reduce(mut state, .CloseAllTabs)
+    } else if scene_name == "blood-crimson" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .BloodCrimson })
+        bloodpad.state.reduce(mut state, .ClickPosition { line: 24u64, col: 10u64, extend: false })
+        bloodpad.state.reduce(mut state, .MarkPenAtCursor { pen: 0u64 })
+        bloodpad.state.reduce(mut state, .ClickPosition { line: 11u64, col: 14u64, extend: false })
+        bloodpad.state.reduce(mut state, .MarkPenAtCursor { pen: 2u64 })
+    } else if scene_name == "boreal-aurora" || scene_name == "aurora-gpu-glass" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .BorealAurora })
+        bloodpad.state.reduce(mut state, .ClickPosition { line: 24u64, col: 14u64, extend: false })
+    } else if scene_name == "plastic-blood" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .PlasticBlood })
+        bloodpad.state.reduce(mut state, .ClickPosition { line: 24u64, col: 14u64, extend: false })
+    } else if scene_name == "bioluminescent-abyss" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .BioluminescentAbyss })
+        bloodpad.state.reduce(mut state, .ClickPosition { line: 24u64, col: 14u64, extend: false })
+    } else if scene_name == "volcanic-forge" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .VolcanicForge })
+        bloodpad.state.reduce(mut state, .ClickPosition { line: 24u64, col: 14u64, extend: false })
+    } else if scene_name == "sakura-twilight" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .SakuraTwilight })
+        bloodpad.state.reduce(mut state, .ClickPosition { line: 24u64, col: 14u64, extend: false })
+    } else if scene_name == "synthwave-horizon" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .SynthwaveHorizon })
+        bloodpad.state.reduce(mut state, .ClickPosition { line: 24u64, col: 14u64, extend: false })
+    } else if scene_name == "solar-silk" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .SolarSilk })
+        bloodpad.state.reduce(mut state, .SelectTab { idx: 1u64 })
+        bloodpad.state.reduce(mut state, .ClickPosition { line: 16u64, col: 10u64, extend: false })
+    } else if scene_name == "classic-light-ts" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ClassicLight })
+        bloodpad.state.reduce(mut state, .SelectTab { idx: 1u64 })
+        bloodpad.state.reduce(mut state, .ClickPosition { line: 16u64, col: 10u64, extend: false })
+        bloodpad.state.reduce(mut state, .ToggleBookmark { line: 12u64 })
+    } else if scene_name == "find-replace-regex" {
+        bloodpad.state.reduce(mut state, .OpenFind { with_replace: true })
+        bloodpad.state.reduce(mut state, .ToggleFindRegex)
+        bloodpad.state.reduce(mut state, .SetFindQuery { text: "u64|str|bool" })
+        bloodpad.state.reduce(mut state, .SetReplaceText { text: "usize" })
+        bloodpad.state.reduce(mut state, .ToggleWhitespace)
+    } else if scene_name == "monokai-large-50mb" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .MonokaiPro })
+        let big_path = "/tmp/bloodpad-audit-50mb.log"
+        let _ = try {
+            let _ = bloodpad.samples.generate_large_log_file(big_path, 50u64)?
+            let buf = bloodpad.buffer.TextBuffer.open_file(big_path)?
+            bloodpad.state.reduce(mut state, .OpenFileLoaded { title: "cluster-50mb.log", path: big_path, buf: move buf })
+            bloodpad.state.reduce(mut state, .OpenFind { with_replace: false })
+            bloodpad.state.reduce(mut state, .SetFindQuery { text: "ERROR" })
+            bloodpad.state.sync_host_buffers(mut state)
+            // Jump right into the middle of the 50 MiB file (~line 250,000) to showcase 6-digit line numbers + paged 64K cache!
+            bloodpad.state.reduce(mut state, .OpenGoToLine)
+            bloodpad.state.reduce(mut state, .SetGoToInput { text: "250000" })
+            bloodpad.state.reduce(mut state, .SubmitGoToLine)
+            bloodpad.state.sync_host_buffers(mut state)
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    } else if scene_name == "solarized-scope-modal" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .SolarizedDark })
+        bloodpad.state.reduce(mut state, .ClickPosition { line: 24u64, col: 14u64, extend: false })
+        bloodpad.state.reduce(mut state, .OpenScopeInspector)
+    } else if scene_name == "goto-line-modal" {
+        bloodpad.state.reduce(mut state, .OpenGoToLine)
+        bloodpad.state.reduce(mut state, .SetGoToInput { text: "42:12" })
+    } else if scene_name == "settings-modal" {
+        bloodpad.state.reduce(mut state, .OpenSettings)
+    } else if scene_name == "settings-updates" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        bloodpad.state.reduce(mut state, .OpenSettings)
+        bloodpad.state.reduce(mut state, .SelectSettingsCategory { cat: .Updates })
+    } else if scene_name == "settings-updates-available" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        state.update_status = .UpdateAvailable {
+            tag: "v0.2.0"
+            version: "0.2.0"
+            channel: .Stable
+            sequence: 1767100000u64
+            notes_url: "https://github.com/niklasfp/bloodpad/releases/tag/v0.2.0"
+            key_id: "2026-main"
+            can_self_update: false
+            asset: .None
+        }
+        bloodpad.state.reduce(mut state, .OpenSettings)
+        bloodpad.state.reduce(mut state, .SelectSettingsCategory { cat: .Updates })
+    } else if scene_name == "settings-updates-staged" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        state.update_capability = .LinuxUserInstall {
+            install_root: "/home/user/.local/lib/bloodpad"
+            bin_link: "/home/user/.local/bin/bloodpad"
+            xdg_data_dir: "/home/user/.local/share"
+        }
+        state.update_status = .StagedReady {
+            staged: bloodpad.updates.StagedUpdate {
+                tag: "v0.2.0"
+                version: "0.2.0"
+                channel: .Stable
+                sequence: 1767100000u64
+                notes_url: "https://github.com/niklasfp/bloodpad/releases/tag/v0.2.0"
+                staged_dir: "/home/user/.local/lib/bloodpad/staging/0.2.0-unpacked"
+                install_root: "/home/user/.local/lib/bloodpad"
+                bin_link: "/home/user/.local/bin/bloodpad"
+                xdg_data_dir: "/home/user/.local/share"
+            }
+        }
+        bloodpad.state.reduce(mut state, .OpenSettings)
+        bloodpad.state.reduce(mut state, .SelectSettingsCategory { cat: .Updates })
+    } else if scene_name == "about-modal" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .PlasticBlood })
+        bloodpad.state.reduce(mut state, .OpenAbout)
+    } else if scene_name == "about-update-available" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        state.update_status = .UpdateAvailable {
+            tag: "v0.2.0"
+            version: "0.2.0"
+            channel: .Stable
+            sequence: 1767100000u64
+            notes_url: "https://github.com/niklasfp/bloodpad/releases/tag/v0.2.0"
+            key_id: "2026-main"
+            can_self_update: false
+            asset: .None
+        }
+        bloodpad.state.reduce(mut state, .OpenAbout)
+    } else if scene_name == "update-restart-modal" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        bloodpad.state.reduce(mut state, .InsertText { text: "// unsaved edit\n" })
+        state.update_status = .StagedReady {
+            staged: bloodpad.updates.StagedUpdate {
+                tag: "v0.2.0"
+                version: "0.2.0"
+                channel: .Stable
+                sequence: 1767100000u64
+                notes_url: "https://github.com/niklasfp/bloodpad/releases/tag/v0.2.0"
+                staged_dir: "/home/user/.local/lib/bloodpad/staging/0.2.0-unpacked"
+                install_root: "/home/user/.local/lib/bloodpad"
+                bin_link: "/home/user/.local/bin/bloodpad"
+                xdg_data_dir: "/home/user/.local/share"
+            }
+        }
+        bloodpad.state.reduce(mut state, .RequestRestartToUpdate)
+    } else if scene_name == "command-palette" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .BorealAurora })
+        bloodpad.state.reduce(mut state, .OpenCommandPalette)
+        bloodpad.state.reduce(mut state, .SetPaletteQuery { text: "theme" })
+        bloodpad.state.reduce(mut state, .PaletteMoveSelection { delta: 1 })
+    } else if scene_name == "devtools-window" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .BorealAurora })
+        state.dev.ttfr_us = 92_670u64
+        state.dev.fps_x10 = 600u64
+        state.dev.is_idle = false
+        state.dev.footprint_bytes = 25_600_000u64
+        state.dev.rss_bytes = 58_400_000u64
+        state.dev.exe_bytes = 3_690_000u64
+        state.dev.cpu_pct_x10 = 42u64
+        state.dev.cpu_user_ms = 840u64
+        state.dev.cpu_sys_ms = 210u64
+        state.dev.cpu_cores = 12u32
+        state.dev.ram_mb = 32768u64
+        for si in 0u64..48u64 {
+            let cpu_u = 1800u64 + ((si * 37u64) % 900u64)
+            let gpu_u = 1200u64 + ((si * 53u64) % 1400u64)
+            let tot_u = cpu_u + gpu_u + 450u64
+            bloodpad.devtools.record_frame(mut state.dev, cpu_u, gpu_u, tot_u, "Rebuild", 112u64, 14u64, 42u64)
+        }
+        let dsh = ui.Window.open(376.0, 680.0, "BloodPad DevTools Audit", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+        if !dsh.is_open() { return 2u8 }
+        defer dsh.close()
+        let dscene = ui.Scene.new<bloodpad.model.Msg>(376.0, 680.0)
+        dscene.invalidate()
+        let dk = dscene.step_host_with(state, mut dsh) { st, mut v => bloodpad.devtools.draw_devtools_window(st, mut v) }
+        let _ = dsh.present_offscreen(mut dscene, dk, true)
+        return if dsh.screenshot(out_path) { 0u8 } else { 3u8 }
+    } else if scene_name == "settings-typography" {
+        bloodpad.state.reduce(mut state, .OpenSettings)
+        bloodpad.state.reduce(mut state, .SelectSettingsCategory { cat: .Typography })
+        bloodpad.state.reduce(mut state, .SetFontFamily { family: "Menlo" })
+        sync_host_font(mut sh, mut state)
+    } else if scene_name == "settings-typography-open" {
+        bloodpad.state.reduce(mut state, .OpenSettings)
+        bloodpad.state.reduce(mut state, .SelectSettingsCategory { cat: .Typography })
+        bloodpad.state.reduce(mut state, .SetFontFamily { family: "Menlo" })
+        bloodpad.state.reduce(mut state, .ToggleFontCombo)
+        sync_host_font(mut sh, mut state)
+    } else if scene_name == "settings-syntax" {
+        state.catalog = bloodpad.linguist.load_catalog()
+        bloodpad.state.reduce(mut state, .OpenSettings)
+        bloodpad.state.reduce(mut state, .SelectSettingsCategory { cat: .Syntax })
+    } else if scene_name == "settings-keybindings" {
+        bloodpad.state.reduce(mut state, .OpenSettings)
+        bloodpad.state.reduce(mut state, .SelectSettingsCategory { cat: .Keybindings })
+    } else if scene_name == "file-menu" {
+        state.force_in_window_menu = true
+        bloodpad.state.reduce(mut state, .ToggleMenu { id: .File })
+    } else if scene_name == "narrow-1024" {
+        bloodpad.state.reduce(mut state, .SelectTab { idx: 2u64 })
+    } else {
+        // Default: obsidian-blood with selection + bracket match
+        bloodpad.state.reduce(mut state, .ClickPosition { line: 23u64, col: 44u64, extend: false })
+    }
+
+    if !theme_override.is_empty() {
+        bloodpad.state.reduce(mut state, .SetTheme { id: bloodpad.theme.ThemeId.from_name(theme_override) })
+    }
+
+    let ok = capture_settled_png(mut sh, mut scene, mut state, out_path)
+    if ok { 0u8 } else { 3u8 }
+}
+
+/// Runs a full interactive multi-step headless visual audit (including real 50 MiB file,
+/// wheel scroll, hover, Find/Replace Regex, Light/Dark/Monokai/Solarized themes, modals, and 1024x720 narrow check).
+pub fn run_audit(out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, ui.WindowHost, MacMenuSys } {
+    let _ = try {
+        std.sys.Fs.make_dir_all(out_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    let empty_paths: Vec<str> = []
+    let ep = empty_paths.view_of()
+    let ok1 = render_single_scene(std.path.join(out_dir, "01-obsidian-blood.png"), "obsidian-blood", "", 1380.0, 860.0, ep) == 0u8
+    let ok2 = render_single_scene(std.path.join(out_dir, "02-classic-light-ts.png"), "classic-light-ts", "", 1380.0, 860.0, ep) == 0u8
+    let ok3 = render_single_scene(std.path.join(out_dir, "03-find-replace-regex.png"), "find-replace-regex", "", 1380.0, 860.0, ep) == 0u8
+    let ok4 = render_single_scene(std.path.join(out_dir, "04-monokai-large-50mb.png"), "monokai-large-50mb", "", 1380.0, 860.0, ep) == 0u8
+    let ok5 = render_single_scene(std.path.join(out_dir, "05-solarized-scope-modal.png"), "solarized-scope-modal", "", 1380.0, 860.0, ep) == 0u8
+    let ok6 = render_single_scene(std.path.join(out_dir, "06-narrow-1024.png"), "narrow-1024", "", 1024.0, 720.0, ep) == 0u8
+
+    // Step 7: Drive real interactive wheel scroll on a live headless scene to verify scroll movement
+    let sh = ui.Window.open(1380.0, 860.0, "BloodPad Scroll Audit", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+    let ok7 = if sh.is_open() {
+        defer sh.close()
+        let scene = ui.Scene.new<bloodpad.model.Msg>(1380.0, 860.0)
+        let state = bloodpad.state.initial_state()
+        let k0 = scene.step_host_with(state, mut sh) { st, mut v => draw(st, mut v) }
+        let _ = sh.present_offscreen(mut scene, k0, true)
+        let code_id = ui.key("root").child("shell").child("editor_body").child("code_col").child("code_surface")
+        match scene.rect_of(code_id) {
+            .Some(r) => {
+                scene.input_with(
+                    mut state,
+                    .Wheel { x: r.x + 160.0, y: r.y + 180.0, dy: 240.0, dx: 0.0, phase: .Changed, momentum_phase: .None, precise: true },
+                    draw,
+                    on_msg,
+                )
+            }
+            .None => {}
+        }
+        capture_settled_png(mut sh, mut scene, mut state, std.path.join(out_dir, "07-wheel-scrolled.png"))
+    } else {
+        false
+    }
+
+    if ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 { 0u8 } else { 3u8 }
+}
+
+priv fn push_render_bench_entry(
+    mut out: std.bytes.Bytes,
+    name: str,
+    theme: bloodpad.theme.ThemeId,
+    with_modal: bool,
+    scroll_frames: u64,
+    first: bool,
+) needs { ui.WindowHost } {
+    let w: f32 = 1380.0
+    let h: f32 = 860.0
+    let sh = ui.Window.open(w, h, "BloodPad Render Bench", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+    if !sh.is_open() { return }
+    defer sh.close()
+    let scene = ui.Scene.new<bloodpad.model.Msg>(w, h)
+    let state = bloodpad.state.initial_state()
+    bloodpad.state.reduce(mut state, .SetViewportSize { w, h })
+    bloodpad.state.reduce(mut state, .SetTheme { id: theme })
+    if with_modal {
+        bloodpad.state.reduce(mut state, .OpenSettings)
+    }
+
+    // Cold frame
+    let tc0 = std.perf.now_ns()
+    scene.invalidate()
+    let fk0 = scene.step_host_with(state, mut sh) { st, mut v => draw(st, mut v) }
+    let tc1 = std.perf.now_ns()
+    let _ = sh.present_offscreen(mut scene, fk0, true)
+    let tc2 = std.perf.now_ns()
+    let cold_cpu_us = (tc1 - tc0) / 1000u64
+    let cold_total_us = (tc2 - tc0) / 1000u64
+    let cold_gpu_us = sh.last_gpu_us
+
+    // Warm frames (30 iterations, optional live wheel scroll each frame)
+    let frames: u64 = if scroll_frames > 0u64 { scroll_frames } else { 30u64 }
+    let sum_cpu_us: u64 = 0u64
+    let sum_gpu_us: u64 = 0u64
+    let sum_total_us: u64 = 0u64
+    let max_total_us: u64 = 0u64
+    let last_tris: u64 = 0u64
+    let last_icons: u64 = 0u64
+    let last_strokes: u64 = 0u64
+
+    for fi in 0u64..frames {
+        if scroll_frames > 0u64 {
+            let line = (fi * 3u64) % 35u64
+            bloodpad.state.reduce(mut state, .ScrollToLine { line })
+        }
+        scene.invalidate()
+        let t0 = std.perf.now_ns()
+        let fk = scene.step_host_with(state, mut sh) { st, mut v => draw(st, mut v) }
+        let t1 = std.perf.now_ns()
+        let _ = sh.present_offscreen(mut scene, fk, true)
+        let t2 = std.perf.now_ns()
+        let cu = (t1 - t0) / 1000u64
+        let tu = (t2 - t0) / 1000u64
+        let gu = sh.last_gpu_us
+        sum_cpu_us += cu
+        sum_gpu_us += gu
+        sum_total_us += tu
+        if tu > max_total_us { max_total_us = tu }
+        last_tris = sh.last_tris
+        last_icons = sh.last_icons
+        last_strokes = sh.last_strokes
+    }
+
+    let avg_cpu_us = sum_cpu_us / frames
+    let avg_gpu_us = sum_gpu_us / frames
+    let avg_total_us = sum_total_us / frames
+    if !first { out.push_str(",\n") }
+    out.push_str("    {\"scene\":\"${name}\",\"frames\":${frames},\"cold_cpu_us\":${cold_cpu_us},\"cold_gpu_us\":${cold_gpu_us},\"cold_total_us\":${cold_total_us},\"avg_cpu_us\":${avg_cpu_us},\"avg_gpu_us\":${avg_gpu_us},\"avg_total_us\":${avg_total_us},\"max_total_us\":${max_total_us},\"tris\":${last_tris},\"icons\":${last_icons},\"strokes\":${last_strokes}}")
+}
+
+/// Runs headless Metal GPU/CPU frame render, TextMate tokenization, and Piece-Table micro-benchmarks,
+/// printing structured JSON to stdout for repeatable HTML performance reports.
+pub fn run_render_benchmark() -> u8 needs { std.sys.Stdio, ui.WindowHost } {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("{\n  \"render_scenes\": [\n")
+    push_render_bench_entry(mut out, "Obsidian Dark (Code)", .ObsidianDark, false, 0u64, true)
+    push_render_bench_entry(mut out, "Blood Crimson (Code)", .BloodCrimson, false, 0u64, false)
+    push_render_bench_entry(mut out, "Classic Light (Code)", .ClassicLight, false, 0u64, false)
+    push_render_bench_entry(mut out, "Boreal Aurora (GPU FX)", .BorealAurora, false, 0u64, false)
+    push_render_bench_entry(mut out, "Plastic Blood (GPU FX)", .PlasticBlood, false, 0u64, false)
+    push_render_bench_entry(mut out, "Live Scroll Stress (60 frames)", .BloodCrimson, false, 60u64, false)
+    out.push_str("\n  ],\n")
+
+    // TextMate Tokenization Throughput (5,000 lines across Blood, TypeScript, and Log grammars)
+    let gs = bloodpad.textmate.builtin_grammars()
+    let blood_lines = bloodpad.samples.sample_blood_code().lines()
+    let ts_lines = bloodpad.samples.sample_ts_code().lines()
+    let log_lines = bloodpad.samples.sample_log_code().lines()
+    let tm_lines: u64 = 0u64
+    let tm_bytes: u64 = 0u64
+    let tm_spans: u64 = 0u64
+    let tm_t0 = std.perf.now_ns()
+    let g_blood_i = bloodpad.textmate.detect_grammar_index(gs.view_of(), "app.blood")
+    let g_ts_i = bloodpad.textmate.detect_grammar_index(gs.view_of(), "demo.ts")
+    let g_log_i = bloodpad.textmate.detect_grammar_index(gs.view_of(), "cluster.log")
+    for _rep in 0u64..80u64 {
+        let st_b = bloodpad.textmate.LineState.initial()
+        for li in 0u64..blood_lines.len() {
+            let (sp, nxt) = bloodpad.textmate.tokenize_line(gs[g_blood_i], blood_lines[li], st_b)
+            st_b = move nxt
+            tm_lines += 1u64
+            tm_bytes += blood_lines[li].len()
+            tm_spans += sp.len()
+        }
+        let st_t = bloodpad.textmate.LineState.initial()
+        for li in 0u64..ts_lines.len() {
+            let (sp, nxt) = bloodpad.textmate.tokenize_line(gs[g_ts_i], ts_lines[li], st_t)
+            st_t = move nxt
+            tm_lines += 1u64
+            tm_bytes += ts_lines[li].len()
+            tm_spans += sp.len()
+        }
+        let st_l = bloodpad.textmate.LineState.initial()
+        for li in 0u64..log_lines.len() {
+            let (sp, nxt) = bloodpad.textmate.tokenize_line(gs[g_log_i], log_lines[li], st_l)
+            st_l = move nxt
+            tm_lines += 1u64
+            tm_bytes += log_lines[li].len()
+            tm_spans += sp.len()
+        }
+    }
+    let tm_us = (std.perf.now_ns() - tm_t0) / 1000u64
+
+    // Piece-Table Micro-Benchmarks: 10,000 sequential inserts + 1,000 random inserts + 1,000 undo/redo cycles
+    let pt_buf = bloodpad.buffer.TextBuffer.from_str(bloodpad.samples.sample_blood_code())
+    let pt_t0 = std.perf.now_ns()
+    for ci in 0u64..10_000u64 {
+        let pos = pt_buf.total_bytes
+        pt_buf.insert_str(pos, "x", pos, pos + 1u64)
+    }
+    let seq_insert_us = (std.perf.now_ns() - pt_t0) / 1000u64
+    let seq_pieces = pt_buf.pieces.len()
+
+    let pt_t1 = std.perf.now_ns()
+    for ri in 0u64..1000u64 {
+        let pos = (ri * 97u64) % (if pt_buf.total_bytes > 0u64 { pt_buf.total_bytes } else { 1u64 })
+        pt_buf.insert_str(pos, "abc", pos, pos + 3u64)
+    }
+    let rand_insert_us = (std.perf.now_ns() - pt_t1) / 1000u64
+    let rand_pieces = pt_buf.pieces.len()
+
+    let pt_t2 = std.perf.now_ns()
+    for _ui in 0u64..1000u64 {
+        let _ = pt_buf.undo()
+    }
+    for _ri in 0u64..1000u64 {
+        let _ = pt_buf.redo()
+    }
+    let undo_redo_us = (std.perf.now_ns() - pt_t2) / 1000u64
+
+    out.push_str("  \"textmate\": {\"lines\":${tm_lines},\"bytes\":${tm_bytes},\"spans\":${tm_spans},\"elapsed_us\":${tm_us}},\n")
+    out.push_str("  \"piece_table\": {\"seq_inserts\":10000,\"seq_insert_us\":${seq_insert_us},\"seq_pieces\":${seq_pieces},\"rand_inserts\":1000,\"rand_insert_us\":${rand_insert_us},\"rand_pieces\":${rand_pieces},\"undo_redo_ops\":2000,\"undo_redo_us\":${undo_redo_us}}\n")
+    out.push_str("}\n")
+
+    try {
+        std.sys.Stdio.write_out(out.view_of())?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}

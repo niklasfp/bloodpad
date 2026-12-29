@@ -1,0 +1,874 @@
+/// Linux unpacked user install (`--install-linux` / `--uninstall-linux`), per-OS update support
+/// matrix detection, pure-Blood bounded `.tar.zst` extraction, staged binary probing, and atomic
+/// symlink swap with rollback.
+namespace bloodpad.updates
+
+pub const MAX_UNPACKED_ARCHIVE_BYTES: u64 = 536_870_912u64
+pub const MAX_TAR_ENTRIES: u64 = 4096u64
+
+/// Per-OS install & update capability following BloodPad's safety matrix.
+@derive(Eq)
+pub enum InstallCapability {
+    /// Linux unpacked user install under `~/.local/lib/bloodpad`, symlinked at `~/.local/bin/bloodpad`.
+    LinuxUserInstall {
+        install_root: str
+        bin_link: str
+        xdg_data_dir: str
+    }
+    /// Linux read-only path, distro package, Flatpak/Snap/Nix, or local source build.
+    LinuxManagedOrReadOnly {
+        reason: str
+    }
+    /// macOS ad-hoc signed `BloodPad.app` (download-only while ad-hoc signed; never bypasses Gatekeeper).
+    MacOsAdHocBundle
+    /// Windows unsigned portable `.zip` (download-only while unsigned).
+    WindowsPortableZip
+}
+
+pub fn InstallCapability.can_self_update(c: InstallCapability) -> bool {
+    c is .LinuxUserInstall { .. }
+}
+
+pub fn InstallCapability.summary(c: InstallCapability) -> str {
+    match c {
+        .LinuxUserInstall { .. } => "Linux user install (~/.local/lib/bloodpad) · in-app update supported"
+        .LinuxManagedOrReadOnly { reason } => "Linux ($reason) · guided download-only"
+        .MacOsAdHocBundle => "macOS app bundle (ad-hoc signed) · guided download-only"
+        .WindowsPortableZip => "Windows portable archive · guided download-only"
+    }
+}
+
+/// Verified and probed staged Linux update ready for atomic swap on user restart consent.
+@derive(Eq, Show)
+pub struct StagedUpdate {
+    pub tag: str
+    pub version: str
+    pub channel: UpdateChannel
+    pub sequence: u64
+    pub notes_url: str
+    pub staged_dir: str
+    pub install_root: str
+    pub bin_link: str
+    pub xdg_data_dir: str
+}
+
+/// Environment snapshot used to classify the active installation's update capability.
+pub struct InstallProbeEnv {
+    pub is_linux: bool = false
+    pub is_macos: bool = false
+    pub is_windows: bool = false
+    pub exe_path: str = ""
+    pub home_dir: str = ""
+    pub flatpak_id: str = ""
+    pub snap_env: str = ""
+}
+
+/// Pure, testable install-capability classifier matching BloodPad's per-OS support matrix.
+pub fn detect_install_capability_for(env: InstallProbeEnv) -> InstallCapability {
+    if env.is_macos { return .MacOsAdHocBundle }
+    if env.is_windows { return .WindowsPortableZip }
+    if !env.is_linux {
+        return .LinuxManagedOrReadOnly { reason: "unsupported platform" }
+    }
+    if !env.flatpak_id.trim().is_empty() {
+        return .LinuxManagedOrReadOnly { reason: "Flatpak sandbox" }
+    }
+    if !env.snap_env.trim().is_empty() {
+        return .LinuxManagedOrReadOnly { reason: "Snap package" }
+    }
+    if env.exe_path.starts_with("/nix/store/") {
+        return .LinuxManagedOrReadOnly { reason: "Nix store" }
+    }
+    if env.home_dir.trim().is_empty() || env.exe_path.trim().is_empty() {
+        return .LinuxManagedOrReadOnly { reason: "local or unmanaged install" }
+    }
+
+    let install_root = std.path.join(std.path.join(std.path.join(env.home_dir, ".local"), "lib"), "bloodpad")
+    let bin_link = std.path.join(std.path.join(std.path.join(env.home_dir, ".local"), "bin"), "bloodpad")
+    let xdg_data_dir = std.path.join(std.path.join(env.home_dir, ".local"), "share")
+
+    let root_prefix = if install_root.ends_with("/") { install_root.clone() } else { "${install_root}/" }
+    if env.exe_path.starts_with(root_prefix) || env.exe_path == bin_link {
+        return .LinuxUserInstall { install_root, bin_link, xdg_data_dir }
+    }
+    if env.exe_path.starts_with("/usr/") || env.exe_path.starts_with("/opt/") || env.exe_path.starts_with("/bin/") {
+        return .LinuxManagedOrReadOnly { reason: "system/distro package" }
+    }
+    .LinuxManagedOrReadOnly { reason: "local source or portable build" }
+}
+
+/// Resolves the running executable path on the host OS.
+pub fn current_executable_path() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.os.linux() {
+        let proc_res: Option<str> = try { .Some(std.sys.Fs.read_link("/proc/self/exe")?) } catch { std.sys.IoError { .. } => .None }
+        if proc_res is .Some(p) {
+            if !p.is_empty() { return p }
+        }
+    }
+    if std.os.argv0_bytes() is .Some(b) {
+        let raw_opt: Option<str> = try { .Some(b.to_str()?) } catch { std.Malformed { .. } => .None }
+        if raw_opt is .Some(raw_s) {
+            if !raw_s.is_empty() {
+                let res_opt: Option<str> = try { .Some(std.sys.Fs.resolve(raw_s)?) } catch { std.sys.IoError { .. } => .None }
+                if res_opt is .Some(rp) { return rp }
+                return raw_s
+            }
+        }
+    }
+    ""
+}
+
+/// Detects the running BloodPad installation's update capability.
+pub fn detect_install_capability() -> InstallCapability needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let flatpak = std.sys.Env.var("FLATPAK_ID") ?? ""
+    let snap = std.sys.Env.var("SNAP") ?? ""
+    let exe = current_executable_path()
+    let cap = detect_install_capability_for(InstallProbeEnv {
+        is_linux: std.os.linux()
+        is_macos: std.os.macos()
+        is_windows: std.os.windows()
+        exe_path: exe
+        home_dir: home
+        flatpak_id: flatpak
+        snap_env: snap
+    })
+    // Verify the install root actually exists and is writable when LinuxUserInstall is detected.
+    match cap {
+        .LinuxUserInstall { install_root, bin_link, xdg_data_dir } => {
+            let ok_dir = try { std.sys.Fs.exists(install_root)? } catch { std.sys.IoError { .. } => false }
+            if !ok_dir {
+                return .LinuxManagedOrReadOnly { reason: "unpacked install root missing" }
+            }
+            .LinuxUserInstall { install_root, bin_link, xdg_data_dir }
+        }
+        other => other
+    }
+}
+
+// =============================================================================
+// Pure-Blood Safe USTAR/PAX `.tar.zst` Bounded Extractor
+// =============================================================================
+
+priv fn parse_octal_field(raw: [u8], off: u64, len: u64) -> Result<u64, str> {
+    let val: u64 = 0u64
+    let saw_digit = false
+    for i in 0u64..len {
+        let b = raw[off + i]
+        if b == 0u8 { break }
+        if b == ' ' {
+            if saw_digit { break }
+            continue
+        }
+        if b < '0' || b > '7' {
+            return Result.Err("Invalid octal digit in tar header")
+        }
+        saw_digit = true
+        val = (val << 3u64) | (b - '0').to_u64()
+    }
+    Result.Ok(val)
+}
+
+priv fn read_cstr_field(raw: [u8], off: u64, len: u64) -> str {
+    let end = off
+    let limit = off + len
+    while end < limit && raw[end] != 0u8 {
+        end += 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(end - off)
+    for i in off..end {
+        out.push_byte(raw[i])
+    }
+    bloodpad.buffer.bytes_to_utf8_lossy(out.view_of())
+}
+
+priv fn is_zero_block(raw: [u8], off: u64) -> bool {
+    for i in 0u64..512u64 {
+        if raw[off + i] != 0u8 { return false }
+    }
+    true
+}
+
+/// Validates and normalizes a relative archive entry path (rejects absolute paths, `..`, `\`, control chars).
+pub fn sanitize_tar_entry_path(raw: str) -> Result<str, str> {
+    let s = raw.clone()
+    while s.starts_with("./") {
+        let v: view str = s[2u64..s.len()]
+        s = v.to_owned()
+    }
+    while s.ends_with("/") && s.len() > 1u64 {
+        let v: view str = s[0u64..(s.len() - 1u64)]
+        s = v.to_owned()
+    }
+    if s == "." || s.is_empty() { return Result.Ok("") }
+    if s.starts_with("/") || s.contains("\\") {
+        return Result.Err("Tar entry path '$raw' is absolute or contains backslash")
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return Result.Err("Tar entry path contains control character")
+        }
+    }
+    let segs = s.split("/")
+    let clean: Vec<str> = []
+    for i in 0u64..segs.len() {
+        let seg = segs[i]
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            return Result.Err("Tar entry path '$raw' attempts directory traversal")
+        }
+        clean.push(seg.clone())
+    }
+    Result.Ok(std.text.join(clean, "/"))
+}
+
+priv fn write_file_with_mode(path: str, data: [u8], mode: u32) -> Result<(), str> needs { std.sys.Fs } {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { NotFound => .None }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch {
+                std.sys.IoError { .. } => return Result.Err("Could not create parent directory '$dir'")
+            }
+        }
+    }
+    let os_p = std.path.OsPath.from_str(path)
+    let fd = try {
+        std.sys.Fs.open_mode_os(os_p, .Truncate, mode)?
+    } catch {
+        std.sys.IoError { .. } => return Result.Err("Could not open '$path' for writing")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, data)?
+        Result.Ok(())
+    } catch {
+        std.sys.IoError { .. } => Result.Err("Write error on '$path'")
+    }
+}
+
+priv fn parse_pax_path(payload: [u8]) -> Option<str> {
+    let text = bloodpad.buffer.bytes_to_utf8_lossy(payload)
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        let ln = lines[i]
+        let sp_opt: Option<u64> = try { .Some(ln.find(" ")?) } catch { NotFound => .None }
+        if sp_opt is .Some(sp) {
+            let kv_v: view str = ln[(sp + 1u64)..ln.len()]
+            let kv = kv_v.to_owned()
+            if kv.starts_with("path=") {
+                let pv: view str = kv[5u64..kv.len()]
+                return .Some(pv.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+/// Decompresses and extracts a `.tar.zst` archive safely into `dest_dir` with strict bounds,
+/// path-traversal protection, symlink/device rejection, and POSIX executable-bit preservation.
+pub fn extract_tar_zst_safe(
+    archive_path: str,
+    dest_dir: str,
+    max_unpacked_bytes: u64,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let compressed = try {
+        std.sys.Fs.read_regular_bounded(archive_path, MAX_ARCHIVE_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => return Result.Err("Could not read archive '$archive_path'")
+    }
+    let tar_bytes = try {
+        std.compress.zstd.decompress(compressed.view_of(), max_unpacked_bytes)?
+    } catch {
+        _ => return Result.Err("Failed to decompress zstd archive '$archive_path'")
+    }
+    let tar_v = tar_bytes.view_of()
+    let total_len = tar_v.len()
+    if total_len < 512u64 || (total_len % 512u64) != 0u64 {
+        return Result.Err("Malformed tar stream length (${total_len} bytes)")
+    }
+
+    try {
+        std.sys.Fs.make_dir_all(dest_dir)?
+    } catch {
+        std.sys.IoError { .. } => return Result.Err("Could not create extraction dir '$dest_dir'")
+    }
+
+    let off: u64 = 0u64
+    let entries_seen: u64 = 0u64
+    let bytes_extracted: u64 = 0u64
+    let pending_long_path = ""
+
+    while off + 512u64 <= total_len {
+        if is_zero_block(tar_v, off) { break }
+        entries_seen += 1u64
+        if entries_seen > MAX_TAR_ENTRIES {
+            return Result.Err("Archive exceeds maximum entry limit (${MAX_TAR_ENTRIES})")
+        }
+
+        // Verify USTAR header checksum
+        let expected_sum = parse_octal_field(tar_v, off + 148u64, 8u64)?
+        let actual_sum: u64 = 0u64
+        for bi in 0u64..512u64 {
+            let b: u64 = if bi >= 148u64 && bi < 156u64 { 32u64 } else { tar_v[off + bi].to_u64() }
+            actual_sum += b
+        }
+        if actual_sum != expected_sum {
+            return Result.Err("Corrupt tar header checksum at offset ${off}")
+        }
+
+        let name = read_cstr_field(tar_v, off, 100u64)
+        let magic = read_cstr_field(tar_v, off + 257u64, 6u64)
+        let prefix = if magic == "ustar" || magic == "ustar " {
+            read_cstr_field(tar_v, off + 345u64, 155u64)
+        } else {
+            ""
+        }
+        let raw_mode = parse_octal_field(tar_v, off + 100u64, 8u64)?
+        let file_size = parse_octal_field(tar_v, off + 124u64, 12u64)?
+        let typeflag = tar_v[off + 156u64]
+
+        let data_off = off + 512u64
+        let padded_size = ((file_size + 511u64) / 512u64) * 512u64
+        if data_off + padded_size > total_len {
+            return Result.Err("Truncated tar entry payload for '$name'")
+        }
+        let payload = tar_v[data_off..(data_off + file_size)]
+        off = data_off + padded_size
+
+        if typeflag == 'x' {
+            if parse_pax_path(payload) is .Some(pp) {
+                pending_long_path = move pp
+            }
+            continue
+        }
+        if typeflag == 'g' {
+            continue
+        }
+        if typeflag == 'L' {
+            let raw_l = bloodpad.buffer.bytes_to_utf8_lossy(payload)
+            // Strip trailing NUL if present
+            let clean_l = if raw_l.len() > 0u64 && raw_l.byte(raw_l.len() - 1u64) == 0u8 {
+                let lv: view str = raw_l[0u64..(raw_l.len() - 1u64)]
+                lv.to_owned()
+            } else {
+                raw_l
+            }
+            pending_long_path = move clean_l
+            continue
+        }
+
+        let full_raw = if !pending_long_path.is_empty() {
+            let p = pending_long_path.clone()
+            pending_long_path = ""
+            p
+        } else if !prefix.is_empty() {
+            "${prefix}/${name}"
+        } else {
+            name
+        }
+
+        let rel_path = sanitize_tar_entry_path(full_raw)?
+        if rel_path.is_empty() { continue }
+        let out_path = std.path.join(dest_dir, rel_path)
+
+        if typeflag == '5' {
+            try {
+                std.sys.Fs.make_dir_all(out_path)?
+            } catch {
+                std.sys.IoError { .. } => return Result.Err("Could not create extracted directory '$out_path'")
+            }
+        } else if typeflag == '0' || typeflag == 0u8 {
+            bytes_extracted += file_size
+            if bytes_extracted > max_unpacked_bytes {
+                return Result.Err("Extracted archive exceeds maximum allowed size (${max_unpacked_bytes} bytes)")
+            }
+            let mode: u32 = if (raw_mode & 0o111u64) != 0u64 { 493u32 } else { 420u32 }
+            write_file_with_mode(out_path, payload, mode)?
+        } else {
+            return Result.Err("Refusing unsupported tar entry type (${typeflag}) for '$rel_path'")
+        }
+    }
+
+    Result.Ok(bytes_extracted)
+}
+
+// =============================================================================
+// Atomic Symlink Helper & XDG Desktop Registration
+// =============================================================================
+
+/// Atomically points symlink `link_path` to `target` using a sibling temp symlink + `Fs.rename`.
+pub fn atomic_replace_symlink(target: str, link_path: str, nonce: u64) -> Result<(), str> needs { std.sys.Fs } {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(link_path)?) } catch { NotFound => .None }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch {
+                std.sys.IoError { .. } => return Result.Err("Could not create parent dir '$dir'")
+            }
+        }
+    }
+    let tmp_link = "${link_path}.next.${nonce}"
+    let _ = try { std.sys.Fs.remove(tmp_link)?; true } catch { std.sys.IoError { .. } => false }
+    try {
+        std.sys.Fs.symlink(target, tmp_link)?
+    } catch {
+        std.sys.IoError { .. } => return Result.Err("Could not create temporary symlink '$tmp_link' -> '$target'")
+    }
+    try {
+        std.sys.Fs.rename(tmp_link, link_path)?
+        Result.Ok(())
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = try { std.sys.Fs.remove(tmp_link)?; true } catch { std.sys.IoError { .. } => false }
+            Result.Err("Atomic symlink rename failed for '$link_path' -> '$target'")
+        }
+    }
+}
+
+priv fn default_desktop_entry(exec_path: str) -> str {
+    """
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=BloodPad
+GenericName=Code Editor
+Comment=Fast, standalone native GPU desktop code editor written in pure Blood
+Exec="${exec_path}" %F
+Icon=bloodpad
+Terminal=false
+Categories=Development;TextEditor;Utility;
+Keywords=code;editor;text;notepad;programming;blood;
+MimeType=text/plain;text/x-csrc;text/x-chdr;text/x-c++src;text/x-python;text/markdown;application/json;application/xml;
+StartupNotify=true
+StartupWMClass=bloodpad
+"""
+}
+
+priv fn rewrite_desktop_exec(raw: str, exec_path: str) -> str {
+    let lines = raw.lines()
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 64u64)
+    let replaced = false
+    for i in 0u64..lines.len() {
+        let ln = lines[i]
+        if !replaced && ln.starts_with("Exec=") {
+            out.push_str("Exec=\"${exec_path}\" %F\n")
+            replaced = true
+        } else {
+            out.push_str(ln)
+            out.push_byte('\n')
+        }
+    }
+    if !replaced {
+        out.push_str("Exec=\"${exec_path}\" %F\n")
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => default_desktop_entry(exec_path) }
+}
+
+priv fn copy_if_exists(src: str, dst: str, mode: u32) -> bool needs { std.sys.Fs } {
+    let ok_src = try { std.sys.Fs.exists(src)? } catch { std.sys.IoError { .. } => false }
+    if !ok_src { return false }
+    let bytes_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(src)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(bytes) = move bytes_opt else { return false }
+    write_file_with_mode(dst, bytes.view_of(), mode) is .Ok(())
+}
+
+/// Syncs XDG desktop entry & hicolor icons from `share_src_dir` (if present) into `xdg_data_dir`.
+priv fn install_xdg_assets(share_src_dir: str, xdg_data_dir: str, bin_link: str) -> Result<(), str> needs { std.sys.Fs } {
+    let desktop_src = std.path.join(std.path.join(share_src_dir, "applications"), "bloodpad.desktop")
+    let desktop_dst = std.path.join(std.path.join(xdg_data_dir, "applications"), "bloodpad.desktop")
+    let desktop_raw: Option<str> = try {
+        .Some(std.sys.Fs.read_text(desktop_src)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let desktop_content = match desktop_raw {
+        .Some(raw) => rewrite_desktop_exec(raw, bin_link)
+        .None => default_desktop_entry(bin_link)
+    }
+    write_file_with_mode(desktop_dst, std.bytes.of_str(desktop_content).view_of(), 420u32)?
+
+    let svg_src = std.path.join(std.path.join(std.path.join(std.path.join(share_src_dir, "icons"), "hicolor"), "scalable"), std.path.join("apps", "bloodpad.svg"))
+    let svg_dst = std.path.join(std.path.join(std.path.join(std.path.join(xdg_data_dir, "icons"), "hicolor"), "scalable"), std.path.join("apps", "bloodpad.svg"))
+    let _ = copy_if_exists(svg_src, svg_dst, 420u32)
+
+    let png_src = std.path.join(std.path.join(std.path.join(std.path.join(share_src_dir, "icons"), "hicolor"), "512x512"), std.path.join("apps", "bloodpad.png"))
+    let png_dst = std.path.join(std.path.join(std.path.join(std.path.join(xdg_data_dir, "icons"), "hicolor"), "512x512"), std.path.join("apps", "bloodpad.png"))
+    let _ = copy_if_exists(png_src, png_dst, 420u32)
+    Result.Ok(())
+}
+
+/// Parameters for installing BloodPad as an unpacked Linux user bundle.
+pub struct LinuxInstallParams {
+    pub home_dir: str
+    pub source_exe: str
+    pub source_root: str
+    pub version: str
+}
+
+/// Installs BloodPad as an unpacked Linux user bundle under `<home>/.local/lib/bloodpad`,
+/// symlinks `<home>/.local/bin/bloodpad` -> `current/bin/bloodpad`, and registers XDG desktop/icons.
+pub fn install_linux_user_bundle(params: LinuxInstallParams) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let home_dir = params.home_dir
+    let source_exe = params.source_exe
+    let source_root = params.source_root
+    let version = params.version
+    if home_dir.trim().is_empty() { return Result.Err("HOME directory is not set") }
+    if source_exe.trim().is_empty() { return Result.Err("Could not determine current bloodpad executable path") }
+    let exe_bytes = try {
+        std.sys.Fs.read(source_exe)?
+    } catch {
+        std.sys.IoError { .. } => return Result.Err("Could not read current executable '$source_exe'")
+    }
+    if exe_bytes.is_empty() {
+        return Result.Err("Source executable '$source_exe' is empty")
+    }
+
+    let install_root = std.path.join(std.path.join(std.path.join(home_dir, ".local"), "lib"), "bloodpad")
+    let bin_link = std.path.join(std.path.join(std.path.join(home_dir, ".local"), "bin"), "bloodpad")
+    let xdg_data_dir = std.path.join(std.path.join(home_dir, ".local"), "share")
+    let rel_dir = std.path.join(std.path.join(install_root, "releases"), version)
+    let dest_bin = std.path.join(std.path.join(rel_dir, "bin"), "bloodpad")
+    let dest_share = std.path.join(rel_dir, "share")
+
+    write_file_with_mode(dest_bin, exe_bytes.view_of(), 493u32)?
+
+    // Copy companion share/ assets if present in unpacked release bundle or source checkout.
+    let src_share = std.path.join(source_root, "share")
+    let _ = copy_if_exists(
+        std.path.join(std.path.join(src_share, "applications"), "bloodpad.desktop"),
+        std.path.join(std.path.join(dest_share, "applications"), "bloodpad.desktop"),
+        420u32,
+    )
+    let _ = copy_if_exists(
+        std.path.join(std.path.join(std.path.join(std.path.join(src_share, "icons"), "hicolor"), "scalable"), std.path.join("apps", "bloodpad.svg")),
+        std.path.join(std.path.join(std.path.join(std.path.join(dest_share, "icons"), "hicolor"), "scalable"), std.path.join("apps", "bloodpad.svg")),
+        420u32,
+    )
+    let _ = copy_if_exists(
+        std.path.join(std.path.join(std.path.join(std.path.join(src_share, "icons"), "hicolor"), "512x512"), std.path.join("apps", "bloodpad.png")),
+        std.path.join(std.path.join(std.path.join(std.path.join(dest_share, "icons"), "hicolor"), "512x512"), std.path.join("apps", "bloodpad.png")),
+        420u32,
+    )
+
+    let nonce = std.sys.Clock.now()
+    let current_link = std.path.join(install_root, "current")
+    atomic_replace_symlink("releases/${version}", current_link, nonce)?
+    atomic_replace_symlink(std.path.join(std.path.join(current_link, "bin"), "bloodpad"), bin_link, nonce + 1u64)?
+    install_xdg_assets(dest_share, xdg_data_dir, bin_link)?
+
+    Result.Ok("Installed BloodPad v${version} to ${install_root} (symlinked at ${bin_link})")
+}
+
+/// Cleanly removes BloodPad's Linux user install (`~/.local/lib/bloodpad`, `~/.local/bin/bloodpad`
+/// symlink if owned by BloodPad, and XDG desktop entry & hicolor icons).
+pub fn uninstall_linux_user_bundle(home_dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    if home_dir.trim().is_empty() { return Result.Err("HOME directory is not set") }
+    let install_root = std.path.join(std.path.join(std.path.join(home_dir, ".local"), "lib"), "bloodpad")
+    let bin_link = std.path.join(std.path.join(std.path.join(home_dir, ".local"), "bin"), "bloodpad")
+    let xdg_data_dir = std.path.join(std.path.join(home_dir, ".local"), "share")
+
+    // Remove ~/.local/bin/bloodpad only when it is a symlink pointing inside `install_root`.
+    let root_prefix = if install_root.ends_with("/") { install_root.clone() } else { "${install_root}/" }
+    let link_stat: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(bin_link)?) } catch { std.sys.IoError { .. } => .None }
+    if link_stat is .Some(st) {
+        if st.kind is .Symlink {
+            let tgt_opt: Option<str> = try { .Some(std.sys.Fs.read_link(bin_link)?) } catch { std.sys.IoError { .. } => .None }
+            if tgt_opt is .Some(tgt) {
+                if tgt.starts_with(root_prefix) {
+                    try {
+                        std.sys.Fs.remove(bin_link)?
+                    } catch {
+                        std.sys.IoError { .. } => return Result.Err("Failed to remove symlink '$bin_link'")
+                    }
+                }
+            }
+        }
+    }
+
+    try {
+        std.sys.Fs.remove_tree(install_root)?
+    } catch {
+        std.sys.IoError { .. } => return Result.Err("Failed to remove install directory '$install_root'")
+    }
+    let desktop_p = std.path.join(std.path.join(xdg_data_dir, "applications"), "bloodpad.desktop")
+    if (try { std.sys.Fs.exists(desktop_p)? } catch { std.sys.IoError { .. } => false }) {
+        try {
+            std.sys.Fs.remove(desktop_p)?
+        } catch {
+            std.sys.IoError { .. } => return Result.Err("Failed to remove desktop entry '$desktop_p'")
+        }
+    }
+    let _ = try { std.sys.Fs.remove(std.path.join(std.path.join(std.path.join(std.path.join(xdg_data_dir, "icons"), "hicolor"), "scalable"), std.path.join("apps", "bloodpad.svg")))?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.remove(std.path.join(std.path.join(std.path.join(std.path.join(xdg_data_dir, "icons"), "hicolor"), "512x512"), std.path.join("apps", "bloodpad.png")))?; true } catch { std.sys.IoError { .. } => false }
+
+    Result.Ok("Uninstalled BloodPad user install from ${install_root}")
+}
+
+// =============================================================================
+// Verified Staging, Binary Probe & Atomic Swap with Rollback
+// =============================================================================
+
+/// Parses the version token from `bloodpad --version` output (`"BloodPad X.Y.Z (...)"`).
+pub fn parse_probed_version_output(stdout: str) -> Result<str, str> {
+    let first = stdout.trim()
+    if first.is_empty() {
+        return Result.Err("Staged binary produced empty --version output")
+    }
+    let line_end: Option<u64> = try { .Some(first.find("\n")?) } catch { NotFound => .None }
+    let line = match line_end {
+        .Some(e) => {
+            let lv: view str = first[0u64..e]
+            lv.to_owned().trim()
+        }
+        .None => first
+    }
+    if !line.starts_with("BloodPad ") {
+        return Result.Err("Unexpected staged binary --version banner: '$line'")
+    }
+    let rest_v: view str = line[9u64..line.len()]
+    let rest = rest_v.to_owned().trim()
+    let sp_opt: Option<u64> = try { .Some(rest.find(" ")?) } catch { NotFound => .None }
+    let ver = match sp_opt {
+        .Some(sp) => {
+            let vv: view str = rest[0u64..sp]
+            vv.to_owned()
+        }
+        .None => rest
+    }
+    let _ = parse_semver(ver)?
+    Result.Ok(ver)
+}
+
+/// Executes `<staged_bin> --version` and verifies exact version & channel match before promotion.
+pub fn probe_staged_binary(
+    staged_bin: str,
+    expected_version: str,
+    expected_channel: UpdateChannel,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let st = try {
+        std.sys.Fs.lstat(staged_bin)?
+    } catch {
+        std.sys.IoError { .. } => return Result.Err("Staged binary missing at '$staged_bin'")
+    }
+    if !(st.kind is .File) {
+        return Result.Err("Staged binary '$staged_bin' is not a regular file")
+    }
+    let cmd = std.sys.Command {
+        program: staged_bin.clone()
+        args: ["--version"]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 10_000_000_000u64
+    }
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output, .. } => {
+            return Result.Err("Staged binary probe exited non-zero: ${output.stderr.trim()}")
+        }
+        std.sys.IoError { .. } => {
+            return Result.Err("Failed to execute staged binary probe '$staged_bin'")
+        }
+    }
+    let reported = parse_probed_version_output(out.stdout)?
+    if reported != expected_version {
+        return Result.Err("Staged binary reports version '$reported', expected '$expected_version'")
+    }
+    let sv = parse_semver(reported)?
+    if (expected_channel is .Stable) && sv.is_prerelease() {
+        return Result.Err("Staged binary reports prerelease '$reported' on stable channel")
+    }
+    Result.Ok(())
+}
+
+/// Downloads, SHA-256/size verifies, extracts, and probes a Linux unpacked `.tar.zst` update
+/// into `<install_root>/staging/<version>-unpacked`. Strictly pins the expected filename & target.
+pub fn stage_linux_update_cancellable(
+    update: AvailableUpdate,
+    install_root: str,
+    bin_link: str,
+    xdg_data_dir: str,
+    allow_insecure_loopback: bool,
+    cancel: std.sync.Atomic<bool>,
+) -> Result<StagedUpdate, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(asset) = update.asset else {
+        return Result.Err("Release ${update.tag} does not include a Linux update asset")
+    }
+    let expected_filename = "bloodpad-${update.tag}-x86_64-unknown-linux-gnu.tar.zst"
+    if asset.target != "x86_64-unknown-linux-gnu" || asset.kind != "linux-unpacked-tar-zst" || asset.filename != expected_filename {
+        return Result.Err("Update asset '${asset.filename}' does not match pinned Linux unpacked target '$expected_filename'")
+    }
+
+    let nonce = std.sys.Clock.now()
+    let staging_root = std.path.join(install_root, "staging")
+    let archive_part = std.path.join(staging_root, "${update.version}-${nonce}.tar.zst.part")
+    let staged_dir = std.path.join(staging_root, "${update.version}-${nonce}-unpacked")
+
+    defer {
+        let _ = try { std.sys.Fs.remove(archive_part)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    download_verified_asset(
+        asset.url,
+        archive_part,
+        asset.size,
+        asset.sha256,
+        300u64,
+        allow_insecure_loopback,
+        cancel,
+    )?
+
+    let extract_res = extract_tar_zst_safe(archive_part, staged_dir, MAX_UNPACKED_ARCHIVE_BYTES)
+    if extract_res is .Err(e) {
+        let _ = try { std.sys.Fs.remove_tree(staged_dir)?; true } catch { std.sys.IoError { .. } => false }
+        return Result.Err(e)
+    }
+
+    let staged_bin = std.path.join(std.path.join(staged_dir, "bin"), "bloodpad")
+    let probe_res = probe_staged_binary(staged_bin, update.version, update.channel)
+    if probe_res is .Err(e) {
+        let _ = try { std.sys.Fs.remove_tree(staged_dir)?; true } catch { std.sys.IoError { .. } => false }
+        return Result.Err(e)
+    }
+
+    Result.Ok(StagedUpdate {
+        tag: update.tag.clone()
+        version: update.version.clone()
+        channel: update.channel
+        sequence: update.sequence
+        notes_url: update.notes_url.clone()
+        staged_dir
+        install_root: install_root.clone()
+        bin_link: bin_link.clone()
+        xdg_data_dir: xdg_data_dir.clone()
+    })
+}
+
+/// Prunes old release slots under `<install_root>/releases`, keeping only `active_slot` and
+/// optional `prev_target` (1 rollback slot) so repeated updates never leak disk space.
+priv fn prune_old_releases(releases_dir: str, active_slot: str, prev_target: Option<str>) needs { std.sys.Fs } {
+    let prev_slot = match prev_target {
+        .Some(pt) => {
+            if pt.starts_with("releases/") {
+                let v: view str = pt[9u64..pt.len()]
+                v.to_owned()
+            } else {
+                pt
+            }
+        }
+        .None => ""
+    }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(releases_dir)?) } catch { std.sys.IoError { .. } => .None }
+    if entries_opt is .Some(entries) {
+        for i in 0u64..entries.len() {
+            let name = entries[i].name.clone()
+            if name == active_slot || (!prev_slot.is_empty() && name == prev_slot) {
+                continue
+            }
+            let _ = try { std.sys.Fs.remove_tree(std.path.join(releases_dir, name))?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+}
+
+/// Atomically promotes a verified, probed `StagedUpdate` into `<install_root>/releases/<ver>-<nonce>`
+/// and atomically swaps `<install_root>/current` symlink, rolling back cleanly (or removing a newly
+/// created broken `current` symlink if none existed) on any post-swap failure, and pruning old slots.
+pub fn apply_staged_linux_update(staged: StagedUpdate) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    // Re-check `--version` immediately before swap.
+    let pre_bin = std.path.join(std.path.join(staged.staged_dir, "bin"), "bloodpad")
+    probe_staged_binary(pre_bin, staged.version, staged.channel)?
+
+    let releases_dir = std.path.join(staged.install_root, "releases")
+    try {
+        std.sys.Fs.make_dir_all(releases_dir)?
+    } catch {
+        std.sys.IoError { .. } => return Result.Err("Could not create releases directory '$releases_dir'")
+    }
+
+    let current_link = std.path.join(staged.install_root, "current")
+    let prev_target: Option<str> = try { .Some(std.sys.Fs.read_link(current_link)?) } catch { std.sys.IoError { .. } => .None }
+
+    let nonce = std.sys.Clock.now()
+    let release_slot = "${staged.version}-${nonce}"
+    let dest_release_dir = std.path.join(releases_dir, release_slot)
+
+    try {
+        std.sys.Fs.rename(staged.staged_dir, dest_release_dir)?
+    } catch {
+        std.sys.IoError { .. } => return Result.Err("Could not move staged release into '$dest_release_dir'")
+    }
+
+    let swap_res = atomic_replace_symlink("releases/${release_slot}", current_link, nonce)
+    if swap_res is .Err(e) {
+        let _ = try { std.sys.Fs.remove_tree(dest_release_dir)?; true } catch { std.sys.IoError { .. } => false }
+        return Result.Err(e)
+    }
+
+    // Verify swapped binary responds cleanly through `current/bin/bloodpad`; rollback if not.
+    let active_bin = std.path.join(std.path.join(current_link, "bin"), "bloodpad")
+    let post_probe = probe_staged_binary(active_bin, staged.version, staged.channel)
+    if post_probe is .Err(e) {
+        match prev_target {
+            .Some(prev) => { let _ = atomic_replace_symlink(prev, current_link, nonce + 2u64) }
+            .None => { let _ = try { std.sys.Fs.remove(current_link)?; true } catch { std.sys.IoError { .. } => false } }
+        }
+        let _ = try { std.sys.Fs.remove_tree(dest_release_dir)?; true } catch { std.sys.IoError { .. } => false }
+        return Result.Err("Post-swap verification failed (rolled back): $e")
+    }
+
+    let bin_res = atomic_replace_symlink(active_bin, staged.bin_link, nonce + 3u64)
+    if bin_res is .Err(e) {
+        match prev_target {
+            .Some(prev) => { let _ = atomic_replace_symlink(prev, current_link, nonce + 4u64) }
+            .None => { let _ = try { std.sys.Fs.remove(current_link)?; true } catch { std.sys.IoError { .. } => false } }
+        }
+        let _ = try { std.sys.Fs.remove_tree(dest_release_dir)?; true } catch { std.sys.IoError { .. } => false }
+        return Result.Err("Failed to update user bin symlink (rolled back): $e")
+    }
+
+    let _ = install_xdg_assets(std.path.join(dest_release_dir, "share"), staged.xdg_data_dir, staged.bin_link)
+    prune_old_releases(releases_dir, release_slot, prev_target)
+    Result.Ok(staged.bin_link.clone())
+}
+
+/// Pure decision for whether a "Save All & Restart" flow can safely proceed before swapping binaries.
+@derive(Eq, Show)
+pub enum RestartSaveDecision {
+    Proceed
+    Abort { reason: str }
+}
+
+/// Inputs for evaluating whether a "Save All & Restart" flow can safely proceed.
+pub struct RestartSavePlan {
+    pub save_dirty_first: bool
+    pub has_untitled_dirty: bool
+    pub remember_session: bool
+    pub file_save_failed_path: str
+    pub session_saved_ok: bool
+}
+
+/// Evaluates whether saving dirty tabs & session succeeded sufficiently to allow an update restart
+/// without silently losing untitled or file-backed user edits.
+pub fn evaluate_restart_save_plan(plan: RestartSavePlan) -> RestartSaveDecision {
+    if !plan.save_dirty_first {
+        return .Proceed
+    }
+    if !plan.file_save_failed_path.is_empty() {
+        return .Abort { reason: "Aborted update restart — failed to save ${plan.file_save_failed_path}" }
+    }
+    if plan.has_untitled_dirty {
+        if !plan.remember_session {
+            return .Abort { reason: "Save untitled modified tabs first or choose Restart Without Saving" }
+        }
+        if !plan.session_saved_ok {
+            return .Abort { reason: "Aborted update restart — failed to persist unsaved untitled tabs to session backup" }
+        }
+    }
+    .Proceed
+}

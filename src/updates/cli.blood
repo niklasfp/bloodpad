@@ -1,0 +1,467 @@
+/// CLI subcommands for `bloodpad update ...`, `--install-linux`, and `--uninstall-linux`.
+namespace bloodpad.updates
+
+priv fn write_stdout_line(line: str) -> u8 needs { std.sys.Stdio } {
+    let s = "${line}\n"
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+priv fn update_cli_help() -> str {
+    """
+BloodPad Update & Release Signing CLI:
+  bloodpad update check [--channel stable|prerelease] [--pubkeys CSV] [--state PATH] [--release-base URL] [--api-url URL] [--allow-loopback] [--json]
+  bloodpad update sign-manifest --tag vX.Y.Z --assets-dir DIR --out FILE [--key KEY_OR_ENV] [--sequence EPOCH] [--notes-url URL] [--ephemeral-dry-run] [--pubkeys-out FILE]
+  bloodpad update verify-manifest --manifest FILE [--assets-dir DIR] [--pubkeys CSV] [--target TRIPLE] [--channel stable|prerelease] [--release-base URL] [--allow-loopback]
+  bloodpad update embedded-keys
+  bloodpad --install-linux [--prefix-home DIR]
+  bloodpad --uninstall-linux [--prefix-home DIR]
+"""
+}
+
+/// Infers target triple from a standard BloodPad release archive filename (`bloodpad-<tag>-<target>.<ext>`).
+pub fn parse_target_from_archive_filename(tag: str, filename: str) -> Option<str> {
+    let prefix = "bloodpad-${tag}-"
+    if !filename.starts_with(prefix) { return .None }
+    let rest_v: view str = filename[prefix.len()..filename.len()]
+    let rest = rest_v.to_owned()
+    if rest.ends_with(".tar.zst") {
+        let tv: view str = rest[0u64..(rest.len() - 8u64)]
+        return .Some(tv.to_owned())
+    }
+    if rest.ends_with(".tar.gz") {
+        let tv: view str = rest[0u64..(rest.len() - 7u64)]
+        return .Some(tv.to_owned())
+    }
+    if rest.ends_with(".zip") {
+        let tv: view str = rest[0u64..(rest.len() - 4u64)]
+        return .Some(tv.to_owned())
+    }
+    .None
+}
+
+/// Options for building and signing a canonical `ReleaseManifest` from an assets directory.
+pub struct SignManifestOptions {
+    pub tag: str
+    pub assets_dir: str
+    pub release_base: str = GITHUB_RELEASE_BASE
+    pub notes_url_override: str = ""
+    pub sequence_override: u64 = 0u64
+    pub signing_keys_csv: str = ""
+    pub ephemeral_dry_run: bool = false
+}
+
+/// Builds and signs a canonical `ReleaseManifest` from the release archives inside `opts.assets_dir`.
+pub fn build_and_sign_manifest_from_dir(
+    opts: SignManifestOptions,
+) -> Result<(ReleaseManifest, str), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let tag = opts.tag
+    let assets_dir = opts.assets_dir
+    let release_base = opts.release_base
+    let notes_url_override = opts.notes_url_override
+    let sequence_override = opts.sequence_override
+    let signing_keys_csv = opts.signing_keys_csv
+    let ephemeral_dry_run = opts.ephemeral_dry_run
+    if !tag.starts_with("v") {
+        return Result.Err("Tag '$tag' must start with 'v' (e.g. v0.1.0)")
+    }
+    let ver_v: view str = tag[1u64..tag.len()]
+    let version = ver_v.to_owned()
+    let sv = parse_semver(version)?
+    let channel: UpdateChannel = if sv.is_prerelease() { .Prerelease } else { .Stable }
+
+    let sequence = if sequence_override > 0u64 {
+        sequence_override
+    } else {
+        let ts = std.sys.Clock.wall()
+        let secs = ts.ns / 1_000_000_000i64
+        if secs > 0i64 { secs.to_u64() } else { 1u64 }
+    }
+
+    let entries = try {
+        std.sys.Fs.list(assets_dir)?
+    } catch {
+        std.sys.IoError { .. } => return Result.Err("Could not list assets directory '$assets_dir'")
+    }
+
+    let assets: Vec<ManifestAsset> = []
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        let .Some(target) = parse_target_from_archive_filename(tag, name) else { continue }
+        let kind = infer_asset_kind(target, name)?
+        let full_path = std.path.join(assets_dir, name)
+        let (size, sha256) = sha256_file_streaming(full_path, MAX_ARCHIVE_BYTES)?
+        let url = "${release_base}/download/${tag}/${name}"
+        assets.push(ManifestAsset { target, kind, filename: name, url, size, sha256 })
+    }
+    if assets.is_empty() {
+        return Result.Err("No matching BloodPad release archives found in '$assets_dir' for tag '$tag'")
+    }
+
+    let notes_url = if !notes_url_override.is_empty() {
+        notes_url_override.clone()
+    } else {
+        "${release_base}/tag/${tag}"
+    }
+
+    let manifest = ReleaseManifest {
+        schema: MANIFEST_SCHEMA
+        app_id: APP_ID
+        tag: tag.clone()
+        version: version.clone()
+        channel: channel.as_str()
+        sequence
+        notes_url
+        assets: move assets
+        signatures: []
+    }
+
+    let pubkeys_out: Vec<str> = []
+    let trimmed_keys = signing_keys_csv.trim()
+    if !trimmed_keys.is_empty() {
+        let parts = trimmed_keys.split(",")
+        for pi in 0u64..parts.len() {
+            let (kid, seed) = parse_signing_key(parts[pi])?
+            sign_manifest_append(mut manifest, seed, kid)
+            let pk = std.crypto.ed25519_public(seed)
+            pubkeys_out.push(format_public_key_entry(kid, pk))
+        }
+    } else if ephemeral_dry_run {
+        let seed = try {
+            std.crypto.ed25519_keygen()?
+        } catch {
+            std.os.Errno { .. } => return Result.Err("Failed to generate ephemeral Ed25519 dry-run key")
+        }
+        let kid = "dry-run-ephemeral"
+        sign_manifest_append(mut manifest, seed, kid)
+        let pk = std.crypto.ed25519_public(seed)
+        pubkeys_out.push(format_public_key_entry(kid, pk))
+    } else {
+        return Result.Err("BLOODPAD_UPDATE_SIGNING_KEY is required (pass --ephemeral-dry-run only for workflow_dispatch dry runs)")
+    }
+
+    Result.Ok((move manifest, std.text.join(pubkeys_out, ",")))
+}
+
+/// Runs `bloodpad update <subcmd> ...`. Returns process exit code.
+pub fn run_update_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    if args.len() == 0u64 || args[0] == "--help" || args[0] == "-h" {
+        return write_stdout_line(update_cli_help())
+    }
+    let sub = args[0]
+
+    if sub == "embedded-keys" {
+        let keys_s = bloodpad.model.EMBEDDED_UPDATE_PUBLIC_KEYS.trim()
+        if keys_s.is_empty() {
+            std.sys.Stdio.eprintln("No embedded update public keys (dev/source build)")
+            return 1u8
+        }
+        match parse_public_keys(keys_s) {
+            .Ok(_) => return write_stdout_line(keys_s)
+            .Err(e) => {
+                std.sys.Stdio.eprintln("Malformed embedded update public keys: $e")
+                return 1u8
+            }
+        }
+    }
+
+    if sub == "check" {
+        let cfg = FetchConfig {}
+        let json_out = false
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--channel" && i + 1u64 < args.len() {
+                match UpdateChannel.parse(args[i + 1u64]) {
+                    .Ok(ch) => { cfg.channel = ch }
+                    .Err(e) => { std.sys.Stdio.eprintln("update check error: $e"); return 2u8 }
+                }
+                i += 2u64
+            } else if a == "--pubkeys" && i + 1u64 < args.len() {
+                cfg.public_keys_csv = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--state" && i + 1u64 < args.len() {
+                cfg.state_path = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--target" && i + 1u64 < args.len() {
+                cfg.target = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--release-base" && i + 1u64 < args.len() {
+                cfg.release_base_url = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--api-url" && i + 1u64 < args.len() {
+                cfg.api_releases_url = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--allow-loopback" {
+                cfg.allow_insecure_loopback = true
+                i += 1u64
+            } else if a == "--json" {
+                json_out = true
+                i += 1u64
+            } else {
+                std.sys.Stdio.eprintln("Unknown argument for 'update check': $a")
+                return 2u8
+            }
+        }
+        if cfg.public_keys_csv.trim().is_empty() {
+            if std.sys.Env.var("BLOODPAD_UPDATE_PUBLIC_KEYS") is .Some(env_k) {
+                cfg.public_keys_csv = env_k
+            }
+        }
+
+        let outcome = check_for_updates(cfg)
+        match outcome {
+            .UpToDate { current_version, latest_version, channel, sequence, verified_key_id } => {
+                if json_out {
+                    return write_stdout_line("{\"status\":\"up_to_date\",\"current\":\"${current_version}\",\"latest\":\"${latest_version}\",\"channel\":\"${channel.as_str()}\",\"sequence\":${sequence},\"key_id\":\"${verified_key_id}\"}")
+                }
+                return write_stdout_line("BloodPad v${current_version} is up to date on ${channel.as_str()} channel (verified v${latest_version}, seq ${sequence}, key ${verified_key_id}).")
+            }
+            .UpdateAvailable { update } => {
+                if json_out {
+                    return write_stdout_line("{\"status\":\"update_available\",\"tag\":\"${update.tag}\",\"version\":\"${update.version}\",\"channel\":\"${update.channel.as_str()}\",\"sequence\":${update.sequence},\"notes_url\":\"${update.notes_url}\",\"key_id\":\"${update.verified_key_id}\"}")
+                }
+                return write_stdout_line("Update available: BloodPad ${update.tag} (${update.channel.as_str()}, seq ${update.sequence}, verified by ${update.verified_key_id})\nRelease page: ${update.notes_url}")
+            }
+            .NoStableRelease { channel, detail } => {
+                if json_out {
+                    return write_stdout_line("{\"status\":\"no_release\",\"channel\":\"${channel.as_str()}\"}")
+                }
+                return write_stdout_line(detail)
+            }
+            .Error { message } => {
+                std.sys.Stdio.eprintln("update check error: $message")
+                return 1u8
+            }
+        }
+    }
+
+    if sub == "sign-manifest" {
+        let tag = ""
+        let assets_dir = ""
+        let out_file = ""
+        let key_arg = ""
+        let seq_arg: u64 = 0u64
+        let notes_url = ""
+        let release_base = GITHUB_RELEASE_BASE
+        let ephemeral = false
+        let pubkeys_out_file = ""
+
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--tag" && i + 1u64 < args.len() { tag = args[i + 1u64].clone(); i += 2u64 }
+            else if a == "--assets-dir" && i + 1u64 < args.len() { assets_dir = args[i + 1u64].clone(); i += 2u64 }
+            else if a == "--out" && i + 1u64 < args.len() { out_file = args[i + 1u64].clone(); i += 2u64 }
+            else if a == "--key" && i + 1u64 < args.len() { key_arg = args[i + 1u64].clone(); i += 2u64 }
+            else if a == "--sequence" && i + 1u64 < args.len() {
+                let parsed_seq = try {
+                    std.num.parse_u64(args[i + 1u64])?
+                } catch {
+                    std.Malformed { .. } => { std.sys.Stdio.eprintln("sign-manifest error: invalid --sequence '${args[i + 1u64]}'"); return 2u8 }
+                    std.Overflow { .. } => { std.sys.Stdio.eprintln("sign-manifest error: --sequence overflow '${args[i + 1u64]}'"); return 2u8 }
+                }
+                if parsed_seq == 0u64 {
+                    std.sys.Stdio.eprintln("sign-manifest error: --sequence must be > 0")
+                    return 2u8
+                }
+                seq_arg = parsed_seq
+                i += 2u64
+            }
+            else if a == "--notes-url" && i + 1u64 < args.len() { notes_url = args[i + 1u64].clone(); i += 2u64 }
+            else if a == "--release-base" && i + 1u64 < args.len() { release_base = args[i + 1u64].clone(); i += 2u64 }
+            else if a == "--pubkeys-out" && i + 1u64 < args.len() { pubkeys_out_file = args[i + 1u64].clone(); i += 2u64 }
+            else if a == "--ephemeral-dry-run" { ephemeral = true; i += 1u64 }
+            else {
+                std.sys.Stdio.eprintln("Unknown argument for 'update sign-manifest': $a")
+                return 2u8
+            }
+        }
+        if tag.is_empty() || assets_dir.is_empty() || out_file.is_empty() {
+            std.sys.Stdio.eprintln("sign-manifest requires --tag, --assets-dir, and --out")
+            return 2u8
+        }
+        if key_arg.trim().is_empty() {
+            if std.sys.Env.var("BLOODPAD_UPDATE_SIGNING_KEY") is .Some(env_sk) {
+                key_arg = env_sk
+            }
+        }
+        match build_and_sign_manifest_from_dir(SignManifestOptions {
+            tag
+            assets_dir
+            release_base
+            notes_url_override: notes_url
+            sequence_override: seq_arg
+            signing_keys_csv: key_arg
+            ephemeral_dry_run: ephemeral
+        }) {
+            .Err(e) => {
+                std.sys.Stdio.eprintln("sign-manifest error: $e")
+                return 1u8
+            }
+            .Ok((manifest, pubkeys_csv)) => {
+                let json = encode_manifest_json(manifest)
+                let ok_write = try {
+                    std.sys.Fs.write_atomic(out_file, std.bytes.of_str("${json}\n").view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if !ok_write {
+                    std.sys.Stdio.eprintln("sign-manifest error: failed to write '$out_file'")
+                    return 1u8
+                }
+                if !pubkeys_out_file.is_empty() {
+                    let ok_pk = try {
+                        std.sys.Fs.write_atomic(pubkeys_out_file, std.bytes.of_str("${pubkeys_csv}\n").view_of())?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if !ok_pk {
+                        std.sys.Stdio.eprintln("sign-manifest error: failed to write pubkeys file '$pubkeys_out_file'")
+                        return 1u8
+                    }
+                }
+                return write_stdout_line("Signed manifest ${out_file} for ${manifest.tag} (${manifest.assets.len()} assets, seq ${manifest.sequence})")
+            }
+        }
+    }
+
+    if sub == "verify-manifest" {
+        let manifest_file = ""
+        let assets_dir = ""
+        let pubkeys_csv = bloodpad.model.EMBEDDED_UPDATE_PUBLIC_KEYS
+        let expected_channel: Option<UpdateChannel> = .None
+        let target_filter = ""
+        let release_base = GITHUB_RELEASE_BASE
+        let allow_loopback = false
+
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--manifest" && i + 1u64 < args.len() { manifest_file = args[i + 1u64].clone(); i += 2u64 }
+            else if a == "--assets-dir" && i + 1u64 < args.len() { assets_dir = args[i + 1u64].clone(); i += 2u64 }
+            else if a == "--pubkeys" && i + 1u64 < args.len() { pubkeys_csv = args[i + 1u64].clone(); i += 2u64 }
+            else if a == "--target" && i + 1u64 < args.len() { target_filter = args[i + 1u64].clone(); i += 2u64 }
+            else if a == "--release-base" && i + 1u64 < args.len() { release_base = args[i + 1u64].clone(); i += 2u64 }
+            else if a == "--allow-loopback" { allow_loopback = true; i += 1u64 }
+            else if a == "--channel" && i + 1u64 < args.len() {
+                match UpdateChannel.parse(args[i + 1u64]) {
+                    .Ok(ch) => { expected_channel = .Some(ch) }
+                    .Err(e) => { std.sys.Stdio.eprintln("verify-manifest error: $e"); return 2u8 }
+                }
+                i += 2u64
+            } else {
+                std.sys.Stdio.eprintln("Unknown argument for 'update verify-manifest': $a")
+                return 2u8
+            }
+        }
+        if manifest_file.is_empty() {
+            std.sys.Stdio.eprintln("verify-manifest requires --manifest <FILE>")
+            return 2u8
+        }
+        let raw = try {
+            std.sys.Fs.read_text(manifest_file)?
+        } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("verify-manifest error: could not read '$manifest_file'"); return 1u8 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("verify-manifest error: invalid UTF-8 in '$manifest_file'"); return 1u8 }
+        }
+        let manifest = match decode_manifest_json(raw) {
+            .Ok(m) => m
+            .Err(e) => { std.sys.Stdio.eprintln("verify-manifest error: $e"); return 1u8 }
+        }
+        let keys = match parse_public_keys(pubkeys_csv) {
+            .Ok(k) => k
+            .Err(e) => { std.sys.Stdio.eprintln("verify-manifest error: $e"); return 1u8 }
+        }
+        let key_id = match verify_manifest(
+            manifest,
+            keys.view_of(),
+            VerifyOptions { expected_channel, allowed_release_base: release_base, allow_insecure_loopback: allow_loopback },
+        ) {
+            .Ok(kid) => kid
+            .Err(e) => { std.sys.Stdio.eprintln("verify-manifest error: $e"); return 1u8 }
+        }
+
+        if !target_filter.is_empty() {
+            if find_manifest_asset(manifest, target_filter, "") is .None {
+                std.sys.Stdio.eprintln("verify-manifest error: manifest has no asset for target '$target_filter'")
+                return 1u8
+            }
+        }
+
+        if !assets_dir.is_empty() {
+            for ai in 0u64..manifest.assets.len() {
+                let a = manifest.assets[ai]
+                let fp = std.path.join(assets_dir, a.filename)
+                match sha256_file_streaming(fp, MAX_ARCHIVE_BYTES) {
+                    .Err(e) => { std.sys.Stdio.eprintln("verify-manifest error: $e"); return 1u8 }
+                    .Ok((sz, sha)) => {
+                        if sz != a.size {
+                            std.sys.Stdio.eprintln("verify-manifest error: asset '${a.filename}' size ${sz} != manifest ${a.size}")
+                            return 1u8
+                        }
+                        if sha != a.sha256 {
+                            std.sys.Stdio.eprintln("verify-manifest error: asset '${a.filename}' SHA-256 mismatch")
+                            return 1u8
+                        }
+                    }
+                }
+            }
+        }
+
+        return write_stdout_line("Verified manifest ${manifest_file}: ${manifest.tag} (${manifest.channel}, seq ${manifest.sequence}, key ${key_id}, ${manifest.assets.len()} assets)")
+    }
+
+    std.sys.Stdio.eprintln("Unknown update subcommand '$sub'\n${update_cli_help()}")
+    2u8
+}
+
+/// Runs `bloodpad --install-linux [--prefix-home DIR]`.
+pub fn run_install_linux_cli(prefix_home: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    if !std.os.linux() && prefix_home.is_empty() {
+        std.sys.Stdio.eprintln("--install-linux is only supported on Linux user installs (pass --prefix-home in test harnesses).")
+        return 1u8
+    }
+    let home = if !prefix_home.is_empty() { prefix_home } else { std.sys.Env.var("HOME") ?? "" }
+    let exe = current_executable_path()
+    let parent_dir = try { std.path.parent(exe)? } catch { NotFound => "." }
+    let bundle_root = if parent_dir.ends_with("/bin") {
+        try { std.path.parent(parent_dir)? } catch { NotFound => parent_dir }
+    } else {
+        parent_dir
+    }
+    match install_linux_user_bundle(LinuxInstallParams {
+        home_dir: home
+        source_exe: exe
+        source_root: bundle_root
+        version: bloodpad.model.APP_VERSION
+    }) {
+        .Ok(msg) => write_stdout_line(msg)
+        .Err(e) => {
+            std.sys.Stdio.eprintln("install-linux error: $e")
+            1u8
+        }
+    }
+}
+
+/// Runs `bloodpad --uninstall-linux [--prefix-home DIR]`.
+pub fn run_uninstall_linux_cli(prefix_home: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if !std.os.linux() && prefix_home.is_empty() {
+        std.sys.Stdio.eprintln("--uninstall-linux is only supported on Linux user installs.")
+        return 1u8
+    }
+    let home = if !prefix_home.is_empty() { prefix_home } else { std.sys.Env.var("HOME") ?? "" }
+    match uninstall_linux_user_bundle(home) {
+        .Ok(msg) => write_stdout_line(msg)
+        .Err(e) => {
+            std.sys.Stdio.eprintln("uninstall-linux error: $e")
+            1u8
+        }
+    }
+}

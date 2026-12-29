@@ -1,0 +1,1592 @@
+namespace bloodpad.outline
+
+/// Default maximum number of lines scanned for the Symbol Outline so huge files stay instant.
+pub const DEFAULT_OUTLINE_MAX_LINES: u64 = 4000u64
+
+/// Maximum number of symbols retained in a single outline extraction pass.
+priv const MAX_OUTLINE_SYMBOLS: u64 = 1000u64
+
+/// Number of lines read per contiguous cached batch from `TextBuffer`.
+priv const OUTLINE_BATCH_LINES: u64 = 256u64
+
+/// Category of a structural symbol shown in BloodPad's Function List / Symbol Outline sidebar.
+@derive(Copy, Eq, Show)
+pub enum SymbolKind {
+    Function
+    Method
+    Struct
+    Enum
+    Trait
+    Impl
+    Class
+    Interface
+    Heading
+    Key
+    Constant
+}
+
+/// Compact 1–2 character badge rendered beside each outline entry.
+pub fn SymbolKind.badge(k: SymbolKind) -> str {
+    match k {
+        .Function => "fn"
+        .Method => "m"
+        .Struct => "S"
+        .Enum => "E"
+        .Trait => "T"
+        .Impl => "I"
+        .Class => "C"
+        .Interface => "If"
+        .Heading => "#"
+        .Key => "K"
+        .Constant => "c"
+    }
+}
+
+/// Human-readable label for a symbol kind.
+pub fn SymbolKind.label(k: SymbolKind) -> str {
+    match k {
+        .Function => "Function"
+        .Method => "Method"
+        .Struct => "Struct"
+        .Enum => "Enum"
+        .Trait => "Trait"
+        .Impl => "Impl"
+        .Class => "Class"
+        .Interface => "Interface"
+        .Heading => "Heading"
+        .Key => "Key"
+        .Constant => "Constant"
+    }
+}
+
+/// One structural symbol extracted from a document line.
+@derive(Eq, Show)
+pub struct OutlineSymbol {
+    pub name: str
+    pub kind: SymbolKind
+    pub line: u64
+    pub col: u64
+    pub depth: u8
+    pub detail: str
+}
+
+/// Result of extracting a document's symbol outline.
+pub struct OutlineResult {
+    pub symbols: Vec<OutlineSymbol>
+    pub truncated: bool
+    pub scanned_lines: u64
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    is_ascii_alpha(b) || b == '_'
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '_'
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn clamp_depth(d: u64) -> u8 {
+    if d > 4u64 { 4u8 } else { d.to_u8() }
+}
+
+priv fn indent_to_depth(spaces: u64) -> u8 {
+    if spaces == 0u64 { 0u8 } else { clamp_depth((spaces + 3u64) / 4u64) }
+}
+
+/// Returns `(first_non_ws_byte_offset, visual_indent_spaces)` for `line`.
+priv fn leading_indent(line: str) -> (u64, u64) {
+    let n = line.len()
+    let i: u64 = 0u64
+    let spaces: u64 = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if b == ' ' {
+            spaces += 1u64
+            i += 1u64
+        } else if b == '\t' {
+            spaces += 4u64
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    (i, spaces)
+}
+
+priv fn skip_ws(s: str, pos: u64) -> u64 {
+    let i = pos
+    let n = s.len()
+    while i < n && is_ws(s.byte(i)) {
+        i += 1u64
+    }
+    i
+}
+
+/// Safely slices `s[lo..hi]` on UTF-8 char boundaries into an owned `str`.
+priv fn slice_owned(s: str, lo: u64, hi: u64) -> str {
+    let n = s.len()
+    let a = if lo > n { n } else { s.floor_char_boundary(lo) }
+    let b = if hi > n { n } else { s.floor_char_boundary(hi) }
+    if b <= a { return "" }
+    let v: view str = s[a..b]
+    v.to_owned()
+}
+
+/// Matches an ASCII keyword at `pos` ensuring a word boundary immediately follows it.
+priv fn match_kw_at(s: str, pos: u64, kw: str) -> Option<u64> {
+    let kn = kw.len()
+    let sn = s.len()
+    if pos + kn > sn { return .None }
+    for i in 0u64..kn {
+        if s.byte(pos + i) != kw.byte(i) { return .None }
+    }
+    let end = pos + kn
+    if end < sn && is_ident_char(s.byte(end)) { return .None }
+    .Some(end)
+}
+
+/// Reads an identifier at `pos`, optionally allowing internal `.` segments or `$` characters.
+priv fn read_ident(s: str, pos: u64, allow_dot: bool, allow_dollar: bool) -> (str, u64) {
+    let n = s.len()
+    if pos >= n { return ("", pos) }
+    let b0 = s.byte(pos)
+    if !is_ident_start(b0) && !(allow_dollar && b0 == '$') {
+        return ("", pos)
+    }
+    let i = pos + 1u64
+    while i < n {
+        let b = s.byte(i)
+        if is_ident_char(b) || (allow_dollar && b == '$') {
+            i += 1u64
+        } else if allow_dot && b == '.' && i + 1u64 < n && is_ident_start(s.byte(i + 1u64)) {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    (slice_owned(s, pos, i), i)
+}
+
+/// Reads a type/trait path supporting `.` and `::` separators (e.g. `std.Show` or `fmt::Display`).
+priv fn read_path_ident(s: str, pos: u64) -> (str, u64) {
+    let n = s.len()
+    if pos >= n || !is_ident_start(s.byte(pos)) { return ("", pos) }
+    let i = pos + 1u64
+    while i < n {
+        let b = s.byte(i)
+        if is_ident_char(b) {
+            i += 1u64
+        } else if b == '.' && i + 1u64 < n && is_ident_start(s.byte(i + 1u64)) {
+            i += 1u64
+        } else if b == ':' && i + 2u64 < n && s.byte(i + 1u64) == ':' && is_ident_start(s.byte(i + 2u64)) {
+            i += 2u64
+        } else {
+            break
+        }
+    }
+    (slice_owned(s, pos, i), i)
+}
+
+/// Skips balanced `<...>` generic brackets starting at `pos` if present.
+priv fn skip_generic_angle(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    if pos >= n || s.byte(pos) != '<' { return pos }
+    let depth: u64 = 0u64
+    let i = pos
+    while i < n {
+        let b = s.byte(i)
+        if b == '<' {
+            depth += 1u64
+        } else if b == '>' {
+            if depth <= 1u64 { return i + 1u64 }
+            depth -= 1u64
+        }
+        i += 1u64
+    }
+    pos
+}
+
+/// Skips balanced `[...]` type parameter brackets starting at `pos` if present.
+priv fn skip_square_brackets(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    if pos >= n || s.byte(pos) != '[' { return pos }
+    let depth: u64 = 0u64
+    let i = pos
+    while i < n {
+        let b = s.byte(i)
+        if b == '[' {
+            depth += 1u64
+        } else if b == ']' {
+            if depth <= 1u64 { return i + 1u64 }
+            depth -= 1u64
+        }
+        i += 1u64
+    }
+    pos
+}
+
+/// Skips a balanced `(...)` group starting at `pos`, returning the byte offset right after `)`.
+priv fn skip_paren_group(s: str, pos: u64) -> Option<u64> {
+    let n = s.len()
+    if pos >= n || s.byte(pos) != '(' { return .None }
+    let depth: u64 = 0u64
+    let quote: u8 = 0u8
+    let esc = false
+    let i = pos
+    while i < n {
+        let b = s.byte(i)
+        if quote != 0u8 {
+            if esc {
+                esc = false
+            } else if b == '\\' {
+                esc = true
+            } else if b == quote {
+                quote = 0u8
+            }
+        } else if b == '"' || b == '\'' {
+            quote = b
+            esc = false
+        } else if b == '(' {
+            depth += 1u64
+        } else if b == ')' {
+            if depth <= 1u64 { return .Some(i + 1u64) }
+            depth -= 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Skips a double-quoted string literal starting at `pos`, returning `(content, after_close_quote)`.
+priv fn read_quoted_string(s: str, pos: u64, quote_ch: u8) -> Option<(str, u64)> {
+    let n = s.len()
+    if pos >= n || s.byte(pos) != quote_ch { return .None }
+    let i = pos + 1u64
+    let esc = false
+    while i < n {
+        let b = s.byte(i)
+        if esc {
+            esc = false
+        } else if b == '\\' {
+            esc = true
+        } else if b == quote_ch {
+            return .Some((slice_owned(s, pos + 1u64, i), i + 1u64))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns `true` if `w` is a control-flow or statement keyword that is never a symbol name.
+priv fn is_control_keyword(w: str) -> bool {
+    w == "if" || w == "else" || w == "for" || w == "foreach" || w == "while"
+        || w == "switch" || w == "case" || w == "default" || w == "catch"
+        || w == "return" || w == "sizeof" || w == "typeof" || w == "new"
+        || w == "delete" || w == "throw" || w == "yield" || w == "await"
+        || w == "lock" || w == "using" || w == "synchronized" || w == "assert"
+        || w == "match" || w == "loop" || w == "super" || w == "this"
+        || w == "try" || w == "do" || w == "goto" || w == "import"
+        || w == "package" || w == "namespace" || w == "decltype"
+        || w == "static_assert" || w == "alignof" || w == "noexcept"
+}
+
+/// Returns `true` if the incoming multi-line TextMate state is inside a comment or string literal.
+priv fn state_in_comment_or_string(st: bloodpad.textmate.LineState) -> bool {
+    for i in 0u64..st.stack.len() {
+        if st.stack[i].scope.starts_with("comment")
+            || st.stack[i].content_scope.starts_with("comment")
+            || st.stack[i].scope.starts_with("string")
+            || st.stack[i].content_scope.starts_with("string")
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the `ScopeRole` covering byte offset `col` in `spans`, or `.Plain` if uncovered.
+priv fn role_at_col(spans: [bloodpad.textmate.TokenSpan], col: u64) -> bloodpad.textmate.ScopeRole {
+    for i in 0u64..spans.len() {
+        if col >= spans[i].start && col < spans[i].end {
+            return spans[i].role
+        }
+    }
+    .Plain
+}
+
+/// Returns `true` if `col` lies inside a comment or string token span.
+priv fn is_comment_or_string_at(spans: [bloodpad.textmate.TokenSpan], col: u64) -> bool {
+    let r = role_at_col(spans, col)
+    r is .Comment | .StringLit | .Escape
+}
+
+/// Returns `true` if byte `ch` occurs in `line[from..]` outside comment and string spans.
+priv fn has_byte_outside_comment(
+    line: str,
+    from: u64,
+    ch: u8,
+    spans: [bloodpad.textmate.TokenSpan],
+) -> bool {
+    let n = line.len()
+    let i = from
+    while i < n {
+        if line.byte(i) == ch && !is_comment_or_string_at(spans, i) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` if `=>` occurs in `line[from..]` outside comment and string spans.
+priv fn has_arrow_outside_comment(
+    line: str,
+    from: u64,
+    spans: [bloodpad.textmate.TokenSpan],
+) -> bool {
+    let n = line.len()
+    if from + 1u64 >= n { return false }
+    let i = from
+    while i + 1u64 < n {
+        if line.byte(i) == '=' && line.byte(i + 1u64) == '>' && !is_comment_or_string_at(spans, i) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` if the last non-whitespace non-comment byte on `line` is `;`.
+priv fn ends_with_semicolon(line: str, spans: [bloodpad.textmate.TokenSpan]) -> bool {
+    let i = line.len()
+    while i > 0u64 {
+        i -= 1u64
+        let b = line.byte(i)
+        if is_ws(b) { continue }
+        if role_at_col(spans, i) is .Comment { continue }
+        return b == ';'
+    }
+    false
+}
+
+/// Parses Markdown ATX headings (`#`..`######`, clamped to depth 0..=4), ignoring fenced code blocks.
+priv fn parse_markdown_line(
+    line: str,
+    ln: u64,
+    indent_col: u64,
+    spaces: u64,
+    in_state: bloodpad.textmate.LineState,
+) -> Option<OutlineSymbol> {
+    if state_in_comment_or_string(in_state) { return .None }
+    if spaces > 3u64 { return .None }
+    let n = line.len()
+    if indent_col >= n || line.byte(indent_col) != '#' { return .None }
+    let hashes: u64 = 0u64
+    let i = indent_col
+    while i < n && line.byte(i) == '#' && hashes < 7u64 {
+        hashes += 1u64
+        i += 1u64
+    }
+    if hashes == 0u64 || hashes > 6u64 { return .None }
+    if i >= n || !is_ws(line.byte(i)) { return .None }
+
+    let name_start = skip_ws(line, i)
+    let end = n
+    while end > name_start && is_ws(line.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    // Strip optional CommonMark closing `#` sequence preceded by whitespace.
+    let probe = end
+    while probe > name_start && line.byte(probe - 1u64) == '#' {
+        probe -= 1u64
+    }
+    if probe < end && probe > name_start && is_ws(line.byte(probe - 1u64)) {
+        end = probe
+        while end > name_start && is_ws(line.byte(end - 1u64)) {
+            end -= 1u64
+        }
+    }
+    let name = slice_owned(line, name_start, end)
+    if name.is_empty() { return .None }
+    let detail = match hashes {
+        1u64 => "H1"
+        2u64 => "H2"
+        3u64 => "H3"
+        4u64 => "H4"
+        5u64 => "H5"
+        _ => "H6"
+    }
+    .Some(OutlineSymbol {
+        name
+        kind: .Heading
+        line: ln
+        col: name_start
+        depth: clamp_depth(hashes - 1u64)
+        detail
+    })
+}
+
+/// Parses Blood (`source.blood`) and Rust (`source.rust`) declarations.
+priv fn parse_blood_rust_line(
+    line: str,
+    ln: u64,
+    indent_col: u64,
+    spaces: u64,
+    spans: [bloodpad.textmate.TokenSpan],
+) -> Option<OutlineSymbol> {
+    let n = line.len()
+    let p = indent_col
+    let is_pub = false
+    let is_priv = false
+    let is_async = false
+    let is_unsafe = false
+
+    loop {
+        p = skip_ws(line, p)
+        if p >= n { return .None }
+        if match_kw_at(line, p, "pub") is .Some(after) {
+            is_pub = true
+            p = skip_ws(line, after)
+            if p < n && line.byte(p) == '(' {
+                if skip_paren_group(line, p) is .Some(after_vis) {
+                    p = after_vis
+                }
+            }
+            continue
+        }
+        if match_kw_at(line, p, "priv") is .Some(after) {
+            is_priv = true
+            p = after
+            continue
+        }
+        if match_kw_at(line, p, "async") is .Some(after) {
+            is_async = true
+            p = after
+            continue
+        }
+        if match_kw_at(line, p, "unsafe") is .Some(after) {
+            is_unsafe = true
+            p = after
+            continue
+        }
+        if match_kw_at(line, p, "linear") is .Some(after) {
+            p = after
+            continue
+        }
+        if match_kw_at(line, p, "default") is .Some(after) {
+            p = after
+            continue
+        }
+        if match_kw_at(line, p, "extern") is .Some(after) {
+            p = skip_ws(line, after)
+            if p < n && line.byte(p) == '"' {
+                if read_quoted_string(line, p, '"') is .Some((_, after_abi)) {
+                    p = after_abi
+                }
+            }
+            continue
+        }
+        if match_kw_at(line, p, "const") is .Some(after) {
+            let next_p = skip_ws(line, after)
+            if match_kw_at(line, next_p, "fn").is_some() {
+                p = next_p
+                continue
+            }
+        }
+        break
+    }
+
+    let depth = indent_to_depth(spaces)
+
+    if match_kw_at(line, p, "fn") is .Some(after_fn) {
+        let name_col = skip_ws(line, after_fn)
+        if name_col >= n || is_comment_or_string_at(spans, name_col) { return .None }
+        let (name, _) = read_ident(line, name_col, true, false)
+        if name.is_empty() { return .None }
+        let kind = if name.contains(".") || spaces > 0u64 { SymbolKind.Method } else { SymbolKind.Function }
+        let detail = if is_pub && is_async {
+            "pub async fn"
+        } else if is_pub {
+            "pub fn"
+        } else if is_priv {
+            "priv fn"
+        } else if is_async {
+            "async fn"
+        } else if is_unsafe {
+            "unsafe fn"
+        } else {
+            "fn"
+        }
+        return .Some(OutlineSymbol { name, kind, line: ln, col: name_col, depth, detail })
+    }
+
+    if match_kw_at(line, p, "struct") is .Some(after_s) {
+        let name_col = skip_ws(line, after_s)
+        if name_col >= n || is_comment_or_string_at(spans, name_col) { return .None }
+        let (name, _) = read_ident(line, name_col, false, false)
+        if name.is_empty() { return .None }
+        let detail = if is_pub { "pub struct" } else if is_priv { "priv struct" } else { "struct" }
+        return .Some(OutlineSymbol { name, kind: .Struct, line: ln, col: name_col, depth, detail })
+    }
+
+    if match_kw_at(line, p, "enum") is .Some(after_e) {
+        let name_col = skip_ws(line, after_e)
+        if name_col >= n || is_comment_or_string_at(spans, name_col) { return .None }
+        let (name, _) = read_ident(line, name_col, false, false)
+        if name.is_empty() { return .None }
+        let detail = if is_pub { "pub enum" } else if is_priv { "priv enum" } else { "enum" }
+        return .Some(OutlineSymbol { name, kind: .Enum, line: ln, col: name_col, depth, detail })
+    }
+
+    if match_kw_at(line, p, "trait") is .Some(after_t) {
+        let name_col = skip_ws(line, after_t)
+        if name_col >= n || is_comment_or_string_at(spans, name_col) { return .None }
+        let (name, _) = read_ident(line, name_col, false, false)
+        if name.is_empty() { return .None }
+        let detail = if is_pub { "pub trait" } else if is_priv { "priv trait" } else { "trait" }
+        return .Some(OutlineSymbol { name, kind: .Trait, line: ln, col: name_col, depth, detail })
+    }
+
+    if match_kw_at(line, p, "impl") is .Some(after_i) {
+        let q = skip_ws(line, after_i)
+        q = skip_ws(line, skip_generic_angle(line, q))
+        if q >= n || is_comment_or_string_at(spans, q) { return .None }
+        let (first_part, after_first) = read_path_ident(line, q)
+        if first_part.is_empty() { return .None }
+        let r = skip_ws(line, skip_generic_angle(line, after_first))
+        let name = if match_kw_at(line, r, "for") is .Some(after_for) {
+            let r2 = skip_ws(line, after_for)
+            let (target_part, _) = read_path_ident(line, r2)
+            if !target_part.is_empty() {
+                "$first_part for $target_part"
+            } else {
+                first_part
+            }
+        } else {
+            first_part
+        }
+        return .Some(OutlineSymbol { name, kind: .Impl, line: ln, col: q, depth, detail: "impl" })
+    }
+
+    if match_kw_at(line, p, "service") is .Some(after_svc) {
+        let name_col = skip_ws(line, after_svc)
+        if name_col >= n || is_comment_or_string_at(spans, name_col) { return .None }
+        let (name, _) = read_ident(line, name_col, true, false)
+        if name.is_empty() { return .None }
+        let detail = if is_pub { "pub service" } else { "service" }
+        return .Some(OutlineSymbol { name, kind: .Interface, line: ln, col: name_col, depth, detail })
+    }
+
+    if match_kw_at(line, p, "layer") is .Some(after_lay) {
+        let name_col = skip_ws(line, after_lay)
+        if name_col >= n || is_comment_or_string_at(spans, name_col) { return .None }
+        let (name, _) = read_ident(line, name_col, true, false)
+        if name.is_empty() { return .None }
+        let detail = if is_pub { "pub layer" } else { "layer" }
+        return .Some(OutlineSymbol { name, kind: .Impl, line: ln, col: name_col, depth, detail })
+    }
+
+    if match_kw_at(line, p, "test") is .Some(after_test) {
+        let q = skip_ws(line, after_test)
+        if read_quoted_string(line, q, '"') is .Some((tname, _)) {
+            if !tname.is_empty() {
+                return .Some(OutlineSymbol {
+                    name: tname
+                    kind: .Function
+                    line: ln
+                    col: q + 1u64
+                    depth
+                    detail: "test"
+                })
+            }
+        }
+        return .None
+    }
+
+    if is_pub && spaces == 0u64 {
+        if match_kw_at(line, p, "const") is .Some(after_c) {
+            let name_col = skip_ws(line, after_c)
+            if name_col >= n || is_comment_or_string_at(spans, name_col) { return .None }
+            let (name, _) = read_ident(line, name_col, false, false)
+            if name.is_empty() { return .None }
+            return .Some(OutlineSymbol {
+                name
+                kind: .Constant
+                line: ln
+                col: name_col
+                depth: 0u8
+                detail: "pub const"
+            })
+        }
+    }
+
+    .None
+}
+
+/// Finds the first assignment `=` (not `==` and not `=>`) starting at `from` outside comments/strings.
+priv fn find_assign_eq(line: str, from: u64, spans: [bloodpad.textmate.TokenSpan]) -> Option<u64> {
+    let n = line.len()
+    let i = from
+    while i < n {
+        if line.byte(i) == '=' && !is_comment_or_string_at(spans, i) {
+            let prev_eq = i > 0u64 && (line.byte(i - 1u64) == '=' || line.byte(i - 1u64) == '!' || line.byte(i - 1u64) == '<' || line.byte(i - 1u64) == '>')
+            let next_eq_or_gt = i + 1u64 < n && (line.byte(i + 1u64) == '=' || line.byte(i + 1u64) == '>')
+            if !prev_eq && !next_eq_or_gt {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parses TypeScript (`source.ts`, `source.tsx`) and JavaScript (`source.js`, `source.jsx`) declarations.
+priv fn parse_ts_js_line(
+    line: str,
+    ln: u64,
+    indent_col: u64,
+    spaces: u64,
+    spans: [bloodpad.textmate.TokenSpan],
+) -> Option<OutlineSymbol> {
+    let n = line.len()
+    let p = indent_col
+    let is_export = false
+    let is_async = false
+    let has_class_mod = false
+
+    loop {
+        p = skip_ws(line, p)
+        if p >= n { return .None }
+        if match_kw_at(line, p, "export") is .Some(after) {
+            is_export = true
+            p = after
+            continue
+        }
+        if match_kw_at(line, p, "default") is .Some(after) {
+            p = after
+            continue
+        }
+        if match_kw_at(line, p, "declare") is .Some(after) {
+            p = after
+            continue
+        }
+        if match_kw_at(line, p, "abstract") is .Some(after) {
+            has_class_mod = true
+            p = after
+            continue
+        }
+        if match_kw_at(line, p, "async") is .Some(after) {
+            is_async = true
+            p = after
+            continue
+        }
+        if match_kw_at(line, p, "public") is .Some(after) {
+            has_class_mod = true
+            p = after
+            continue
+        }
+        if match_kw_at(line, p, "private") is .Some(after) {
+            has_class_mod = true
+            p = after
+            continue
+        }
+        if match_kw_at(line, p, "protected") is .Some(after) {
+            has_class_mod = true
+            p = after
+            continue
+        }
+        if match_kw_at(line, p, "static") is .Some(after) {
+            has_class_mod = true
+            p = after
+            continue
+        }
+        if match_kw_at(line, p, "readonly") is .Some(after) {
+            has_class_mod = true
+            p = after
+            continue
+        }
+        if match_kw_at(line, p, "override") is .Some(after) {
+            has_class_mod = true
+            p = after
+            continue
+        }
+        break
+    }
+
+    let depth = indent_to_depth(spaces)
+
+    if match_kw_at(line, p, "function") is .Some(after_fn) {
+        let q = skip_ws(line, after_fn)
+        if q < n && line.byte(q) == '*' {
+            q = skip_ws(line, q + 1u64)
+        }
+        if q >= n || is_comment_or_string_at(spans, q) { return .None }
+        let (name, _) = read_ident(line, q, false, true)
+        if name.is_empty() { return .None }
+        let detail = if is_async {
+            "async fn"
+        } else if is_export {
+            "export fn"
+        } else {
+            "function"
+        }
+        return .Some(OutlineSymbol { name, kind: .Function, line: ln, col: q, depth, detail })
+    }
+
+    if match_kw_at(line, p, "class") is .Some(after_c) {
+        let name_col = skip_ws(line, after_c)
+        if name_col >= n || is_comment_or_string_at(spans, name_col) { return .None }
+        let (name, _) = read_ident(line, name_col, false, true)
+        if name.is_empty() { return .None }
+        let detail = if is_export { "export class" } else { "class" }
+        return .Some(OutlineSymbol { name, kind: .Class, line: ln, col: name_col, depth, detail })
+    }
+
+    if match_kw_at(line, p, "interface") is .Some(after_i) {
+        let name_col = skip_ws(line, after_i)
+        if name_col >= n || is_comment_or_string_at(spans, name_col) { return .None }
+        let (name, _) = read_ident(line, name_col, false, true)
+        if name.is_empty() { return .None }
+        let detail = if is_export { "export interface" } else { "interface" }
+        return .Some(OutlineSymbol { name, kind: .Interface, line: ln, col: name_col, depth, detail })
+    }
+
+    if match_kw_at(line, p, "type") is .Some(after_t) {
+        let name_col = skip_ws(line, after_t)
+        if name_col >= n || is_comment_or_string_at(spans, name_col) { return .None }
+        let (name, after_name) = read_ident(line, name_col, false, true)
+        if name.is_empty() { return .None }
+        let q = skip_ws(line, skip_generic_angle(line, after_name))
+        if q < n && line.byte(q) == '=' {
+            let detail = if is_export { "export type" } else { "type" }
+            return .Some(OutlineSymbol { name, kind: .Struct, line: ln, col: name_col, depth, detail })
+        }
+        return .None
+    }
+
+    if match_kw_at(line, p, "enum") is .Some(after_e) {
+        let name_col = skip_ws(line, after_e)
+        if name_col >= n || is_comment_or_string_at(spans, name_col) { return .None }
+        let (name, _) = read_ident(line, name_col, false, true)
+        if name.is_empty() { return .None }
+        let detail = if is_export { "export enum" } else { "enum" }
+        return .Some(OutlineSymbol { name, kind: .Enum, line: ln, col: name_col, depth, detail })
+    }
+
+    let const_or_let_after: Option<u64> = match match_kw_at(line, p, "const") {
+        .Some(a) => .Some(a)
+        .None => match_kw_at(line, p, "let")
+    }
+    if const_or_let_after is .Some(after_decl) {
+        let name_col = skip_ws(line, after_decl)
+        if name_col >= n || is_comment_or_string_at(spans, name_col) { return .None }
+        let (name, after_name) = read_ident(line, name_col, false, true)
+        if name.is_empty() { return .None }
+        if find_assign_eq(line, after_name, spans) is .Some(eq_pos) {
+            let rhs = skip_ws(line, eq_pos + 1u64)
+            let rhs_fn = (rhs < n && line.byte(rhs) == '(')
+                || match_kw_at(line, rhs, "function").is_some()
+                || has_arrow_outside_comment(line, rhs, spans)
+                || (match match_kw_at(line, rhs, "async") {
+                    .Some(aa) => {
+                        let a2 = skip_ws(line, aa)
+                        a2 < n && (line.byte(a2) == '(' || is_ident_start(line.byte(a2)))
+                    }
+                    .None => false
+                })
+            if rhs_fn && (is_export || spaces == 0u64) {
+                let detail = if is_export { "export const" } else { "const" }
+                return .Some(OutlineSymbol { name, kind: .Function, line: ln, col: name_col, depth, detail })
+            }
+        }
+        return .None
+    }
+
+    // Class method: `name(...) {` (indented or carrying class modifiers).
+    if spaces > 0u64 || has_class_mod || is_async {
+        let mp = p
+        let accessor_tag = ""
+        if match_kw_at(line, mp, "get") is .Some(ag) {
+            let g2 = skip_ws(line, ag)
+            if g2 < n && (is_ident_start(line.byte(g2)) || line.byte(g2) == '$') {
+                mp = g2
+                accessor_tag = "get"
+            }
+        } else if match_kw_at(line, mp, "set") is .Some(as_pos) {
+            let s2 = skip_ws(line, as_pos)
+            if s2 < n && (is_ident_start(line.byte(s2)) || line.byte(s2) == '$') {
+                mp = s2
+                accessor_tag = "set"
+            }
+        }
+        let (mname, after_m) = read_ident(line, mp, false, true)
+        if !mname.is_empty() && !is_control_keyword(mname) && !is_comment_or_string_at(spans, mp) {
+            let q = skip_ws(line, skip_generic_angle(line, after_m))
+            if q < n && line.byte(q) == '(' {
+                let is_method_def = match skip_paren_group(line, q) {
+                    .Some(after_close) => has_byte_outside_comment(line, after_close, '{', spans)
+                    .None => (has_class_mod || is_async) && !ends_with_semicolon(line, spans)
+                }
+                if is_method_def {
+                    let mdepth = if depth > 0u8 { depth } else { 1u8 }
+                    let detail = if !accessor_tag.is_empty() {
+                        accessor_tag
+                    } else if is_async {
+                        "async method"
+                    } else {
+                        "method"
+                    }
+                    return .Some(OutlineSymbol { name: mname, kind: .Method, line: ln, col: mp, depth: mdepth, detail })
+                }
+            }
+        }
+    }
+
+    .None
+}
+
+/// Parses Python (`source.python`) `def`, `async def`, and `class` declarations.
+priv fn parse_python_line(
+    line: str,
+    ln: u64,
+    indent_col: u64,
+    spaces: u64,
+    spans: [bloodpad.textmate.TokenSpan],
+) -> Option<OutlineSymbol> {
+    let n = line.len()
+    let p = indent_col
+    let is_async = false
+    if match_kw_at(line, p, "async") is .Some(after_a) {
+        is_async = true
+        p = skip_ws(line, after_a)
+    }
+    let depth = indent_to_depth(spaces)
+    if match_kw_at(line, p, "def") is .Some(after_def) {
+        let name_col = skip_ws(line, after_def)
+        if name_col >= n || is_comment_or_string_at(spans, name_col) { return .None }
+        let (name, _) = read_ident(line, name_col, false, false)
+        if name.is_empty() { return .None }
+        let kind = if spaces == 0u64 { SymbolKind.Function } else { SymbolKind.Method }
+        let detail = if is_async { "async def" } else { "def" }
+        return .Some(OutlineSymbol { name, kind, line: ln, col: name_col, depth, detail })
+    }
+    if !is_async {
+        if match_kw_at(line, p, "class") is .Some(after_cls) {
+            let name_col = skip_ws(line, after_cls)
+            if name_col >= n || is_comment_or_string_at(spans, name_col) { return .None }
+            let (name, _) = read_ident(line, name_col, false, false)
+            if name.is_empty() { return .None }
+            return .Some(OutlineSymbol { name, kind: .Class, line: ln, col: name_col, depth, detail: "class" })
+        }
+    }
+    .None
+}
+
+/// Parses Go (`source.go`) `func`, receiver methods `func (r *T) Name`, and `type Name struct/interface`.
+priv fn parse_go_line(
+    line: str,
+    ln: u64,
+    indent_col: u64,
+    spaces: u64,
+    spans: [bloodpad.textmate.TokenSpan],
+) -> Option<OutlineSymbol> {
+    let n = line.len()
+    let depth = indent_to_depth(spaces)
+
+    if match_kw_at(line, indent_col, "func") is .Some(after_f) {
+        let q = skip_ws(line, after_f)
+        if q >= n { return .None }
+        if line.byte(q) == '(' {
+            let .Some(after_recv) = skip_paren_group(line, q) else { return .None }
+            let name_col = skip_ws(line, after_recv)
+            if name_col >= n || is_comment_or_string_at(spans, name_col) { return .None }
+            let (name, _) = read_ident(line, name_col, false, false)
+            if name.is_empty() { return .None }
+            return .Some(OutlineSymbol { name, kind: .Method, line: ln, col: name_col, depth, detail: "method" })
+        }
+        if is_comment_or_string_at(spans, q) { return .None }
+        let (name, _) = read_ident(line, q, false, false)
+        if name.is_empty() { return .None }
+        return .Some(OutlineSymbol { name, kind: .Function, line: ln, col: q, depth, detail: "func" })
+    }
+
+    if match_kw_at(line, indent_col, "type") is .Some(after_t) {
+        let name_col = skip_ws(line, after_t)
+        if name_col >= n || is_comment_or_string_at(spans, name_col) { return .None }
+        let (name, after_name) = read_ident(line, name_col, false, false)
+        if name.is_empty() { return .None }
+        let q = skip_ws(line, skip_square_brackets(line, after_name))
+        if match_kw_at(line, q, "struct").is_some() {
+            return .Some(OutlineSymbol { name, kind: .Struct, line: ln, col: name_col, depth, detail: "struct" })
+        }
+        if match_kw_at(line, q, "interface").is_some() {
+            return .Some(OutlineSymbol { name, kind: .Interface, line: ln, col: name_col, depth, detail: "interface" })
+        }
+    }
+
+    .None
+}
+
+/// Checks whether the tail after `)` looks like a valid C/C++/Java/C# declaration header (no call chaining or binary expression).
+priv fn c_decl_tail_ok(line: str, after_close: u64, spans: [bloodpad.textmate.TokenSpan]) -> bool {
+    let n = line.len()
+    let i = after_close
+    while i < n {
+        if role_at_col(spans, i) is .Comment { break }
+        let b = line.byte(i)
+        if is_ws(b) {
+            i += 1u64
+            continue
+        }
+        if b == '{' || b == ';' { return true }
+        if b == '=' && i + 1u64 < n && line.byte(i + 1u64) == '>' { return true }
+        if b == '-' && i + 1u64 < n && line.byte(i + 1u64) == '>' {
+            i += 2u64
+            continue
+        }
+        if b == '.' || b == '+' || b == '*' || b == '/' || b == '%' || b == '&' || b == '|' || b == '?' || b == '!' || b == '=' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Peels one leading C/C++/Java/C#/Swift declaration modifier at `p`, returning the next offset.
+priv fn peel_c_modifier(line: str, p: u64) -> Option<u64> {
+    if match_kw_at(line, p, "public") is .Some(a) { return .Some(a) }
+    if match_kw_at(line, p, "private") is .Some(a) { return .Some(a) }
+    if match_kw_at(line, p, "protected") is .Some(a) { return .Some(a) }
+    if match_kw_at(line, p, "internal") is .Some(a) { return .Some(a) }
+    if match_kw_at(line, p, "fileprivate") is .Some(a) { return .Some(a) }
+    if match_kw_at(line, p, "open") is .Some(a) { return .Some(a) }
+    if match_kw_at(line, p, "static") is .Some(a) { return .Some(a) }
+    if match_kw_at(line, p, "final") is .Some(a) { return .Some(a) }
+    if match_kw_at(line, p, "abstract") is .Some(a) { return .Some(a) }
+    if match_kw_at(line, p, "sealed") is .Some(a) { return .Some(a) }
+    if match_kw_at(line, p, "partial") is .Some(a) { return .Some(a) }
+    if match_kw_at(line, p, "virtual") is .Some(a) { return .Some(a) }
+    if match_kw_at(line, p, "override") is .Some(a) { return .Some(a) }
+    if match_kw_at(line, p, "inline") is .Some(a) { return .Some(a) }
+    if match_kw_at(line, p, "constexpr") is .Some(a) { return .Some(a) }
+    if match_kw_at(line, p, "consteval") is .Some(a) { return .Some(a) }
+    if match_kw_at(line, p, "async") is .Some(a) { return .Some(a) }
+    if match_kw_at(line, p, "unsafe") is .Some(a) { return .Some(a) }
+    if match_kw_at(line, p, "mutating") is .Some(a) { return .Some(a) }
+    if match_kw_at(line, p, "nonmutating") is .Some(a) { return .Some(a) }
+    if match_kw_at(line, p, "synchronized") is .Some(a) { return .Some(a) }
+    if match_kw_at(line, p, "native") is .Some(a) { return .Some(a) }
+    if match_kw_at(line, p, "typedef") is .Some(a) { return .Some(a) }
+    if match_kw_at(line, p, "indirect") is .Some(a) { return .Some(a) }
+    if match_kw_at(line, p, "convenience") is .Some(a) { return .Some(a) }
+    if match_kw_at(line, p, "required") is .Some(a) { return .Some(a) }
+    if match_kw_at(line, p, "extern") is .Some(a) {
+        let q = skip_ws(line, a)
+        if q < line.len() && line.byte(q) == '"' {
+            if read_quoted_string(line, q, '"') is .Some((_, after_abi)) {
+                return .Some(after_abi)
+            }
+        }
+        return .Some(q)
+    }
+    .None
+}
+
+/// Parses C / C++ / Java / C# / Swift type, protocol, extension, and function/method declarations.
+priv fn parse_c_family_line(
+    line: str,
+    ln: u64,
+    indent_col: u64,
+    spaces: u64,
+    scope_name: str,
+    spans: [bloodpad.textmate.TokenSpan],
+) -> Option<OutlineSymbol> {
+    let n = line.len()
+    if indent_col >= n { return .None }
+    let b0 = line.byte(indent_col)
+    if b0 == '#' || b0 == '@' || b0 == '[' || b0 == '}' || b0 == '{' { return .None }
+
+    let p = indent_col
+    let has_mod = false
+
+    loop {
+        p = skip_ws(line, p)
+        if p >= n { return .None }
+        if peel_c_modifier(line, p) is .Some(next_p) {
+            has_mod = true
+            p = next_p
+            continue
+        }
+        break
+    }
+
+    let depth = indent_to_depth(spaces)
+
+    if match_kw_at(line, p, "struct") is .Some(after_s) {
+        let name_col = skip_ws(line, after_s)
+        if name_col >= n || is_comment_or_string_at(spans, name_col) { return .None }
+        let (name, _) = read_ident(line, name_col, false, false)
+        if name.is_empty() { return .None }
+        return .Some(OutlineSymbol { name, kind: .Struct, line: ln, col: name_col, depth, detail: "struct" })
+    }
+
+    if match_kw_at(line, p, "enum") is .Some(after_e) {
+        let q = skip_ws(line, after_e)
+        if match_kw_at(line, q, "class") is .Some(ac) {
+            q = skip_ws(line, ac)
+        } else if match_kw_at(line, q, "struct") is .Some(as_p) {
+            q = skip_ws(line, as_p)
+        }
+        if q >= n || is_comment_or_string_at(spans, q) { return .None }
+        let (name, _) = read_ident(line, q, false, false)
+        if name.is_empty() { return .None }
+        return .Some(OutlineSymbol { name, kind: .Enum, line: ln, col: q, depth, detail: "enum" })
+    }
+
+    if match_kw_at(line, p, "class") is .Some(after_c) {
+        let name_col = skip_ws(line, after_c)
+        if name_col >= n || is_comment_or_string_at(spans, name_col) { return .None }
+        let (name, _) = read_ident(line, name_col, false, false)
+        if name.is_empty() { return .None }
+        return .Some(OutlineSymbol { name, kind: .Class, line: ln, col: name_col, depth, detail: "class" })
+    }
+
+    if match_kw_at(line, p, "record") is .Some(after_r) {
+        let q = skip_ws(line, after_r)
+        if match_kw_at(line, q, "struct") is .Some(as_p) {
+            q = skip_ws(line, as_p)
+        } else if match_kw_at(line, q, "class") is .Some(ac) {
+            q = skip_ws(line, ac)
+        }
+        if q >= n || is_comment_or_string_at(spans, q) { return .None }
+        let (name, _) = read_ident(line, q, false, false)
+        if name.is_empty() { return .None }
+        return .Some(OutlineSymbol { name, kind: .Class, line: ln, col: q, depth, detail: "record" })
+    }
+
+    if match_kw_at(line, p, "actor") is .Some(after_act) {
+        let name_col = skip_ws(line, after_act)
+        if name_col >= n || is_comment_or_string_at(spans, name_col) { return .None }
+        let (name, _) = read_ident(line, name_col, false, false)
+        if name.is_empty() { return .None }
+        return .Some(OutlineSymbol { name, kind: .Class, line: ln, col: name_col, depth, detail: "actor" })
+    }
+
+    if match_kw_at(line, p, "interface") is .Some(after_if) {
+        let name_col = skip_ws(line, after_if)
+        if name_col >= n || is_comment_or_string_at(spans, name_col) { return .None }
+        let (name, _) = read_ident(line, name_col, false, false)
+        if name.is_empty() { return .None }
+        return .Some(OutlineSymbol { name, kind: .Interface, line: ln, col: name_col, depth, detail: "interface" })
+    }
+
+    if match_kw_at(line, p, "protocol") is .Some(after_pr) {
+        let name_col = skip_ws(line, after_pr)
+        if name_col >= n || is_comment_or_string_at(spans, name_col) { return .None }
+        let (name, _) = read_ident(line, name_col, false, false)
+        if name.is_empty() { return .None }
+        return .Some(OutlineSymbol { name, kind: .Interface, line: ln, col: name_col, depth, detail: "protocol" })
+    }
+
+    if match_kw_at(line, p, "extension") is .Some(after_ext) {
+        let name_col = skip_ws(line, after_ext)
+        if name_col >= n || is_comment_or_string_at(spans, name_col) { return .None }
+        let (name, _) = read_ident(line, name_col, true, false)
+        if name.is_empty() { return .None }
+        return .Some(OutlineSymbol { name, kind: .Impl, line: ln, col: name_col, depth, detail: "extension" })
+    }
+
+    if match_kw_at(line, p, "func") is .Some(after_fn) {
+        let name_col = skip_ws(line, after_fn)
+        if name_col >= n || is_comment_or_string_at(spans, name_col) { return .None }
+        let (name, _) = read_ident(line, name_col, false, false)
+        if name.is_empty() { return .None }
+        let kind = if spaces > 0u64 { SymbolKind.Method } else { SymbolKind.Function }
+        return .Some(OutlineSymbol { name, kind, line: ln, col: name_col, depth, detail: "func" })
+    }
+
+    if scope_name == "source.swift" {
+        if match_kw_at(line, p, "init") is .Some(after_init) {
+            let q = skip_ws(line, after_init)
+            if q < n && (line.byte(q) == '(' || line.byte(q) == '?' || line.byte(q) == '!') {
+                return .Some(OutlineSymbol { name: "init", kind: .Method, line: ln, col: p, depth, detail: "init" })
+            }
+        }
+        return .None
+    }
+
+    // C / C++ / Java / C# function or method declaration.
+    let (first_word, _) = read_ident(line, p, false, false)
+    if !first_word.is_empty() && is_control_keyword(first_word) { return .None }
+
+    let scan = skip_ws(line, skip_generic_angle(line, p))
+    let open_p: Option<u64> = .None
+    let angle_depth: u64 = 0u64
+    let si = scan
+    while si < n {
+        if is_comment_or_string_at(spans, si) {
+            si += 1u64
+            continue
+        }
+        let b = line.byte(si)
+        if b == '<' {
+            angle_depth += 1u64
+        } else if b == '>' {
+            if angle_depth > 0u64 { angle_depth -= 1u64 }
+        } else if angle_depth == 0u64 {
+            if b == '=' || b == ';' || b == '{' || b == '}' || b == ',' {
+                return .None
+            }
+            if b == '(' {
+                open_p = .Some(si)
+                break
+            }
+        }
+        si += 1u64
+    }
+    let .Some(paren_pos) = open_p else { return .None }
+
+    // Walk backward from `(` skipping whitespace and optional generic method args `<T>`.
+    let name_hi = paren_pos
+    while name_hi > scan && is_ws(line.byte(name_hi - 1u64)) {
+        name_hi -= 1u64
+    }
+    if name_hi > scan && line.byte(name_hi - 1u64) == '>' {
+        let gd: u64 = 0u64
+        let back = name_hi
+        while back > scan {
+            back -= 1u64
+            let ch = line.byte(back)
+            if ch == '>' {
+                gd += 1u64
+            } else if ch == '<' {
+                if gd <= 1u64 {
+                    name_hi = back
+                    break
+                }
+                gd -= 1u64
+            }
+        }
+        while name_hi > scan && is_ws(line.byte(name_hi - 1u64)) {
+            name_hi -= 1u64
+        }
+    }
+
+    let name_lo = name_hi
+    while name_lo > scan {
+        let ch = line.byte(name_lo - 1u64)
+        if is_ident_char(ch) || ch == ':' || ch == '~' {
+            name_lo -= 1u64
+        } else {
+            break
+        }
+    }
+    if name_lo >= name_hi { return .None }
+    let name = slice_owned(line, name_lo, name_hi)
+    if name.is_empty() || is_control_keyword(name) { return .None }
+    if is_comment_or_string_at(spans, name_lo) { return .None }
+
+    // Reject member calls (`obj.foo(` or `ptr->foo(`).
+    let prev = name_lo
+    while prev > scan && is_ws(line.byte(prev - 1u64)) {
+        prev -= 1u64
+    }
+    if prev > scan {
+        let pb = line.byte(prev - 1u64)
+        if pb == '.' { return .None }
+        if pb == '>' && prev >= 2u64 && line.byte(prev - 2u64) == '-' { return .None }
+    }
+    let has_ret_type = prev > scan
+    // Require a return type (or explicit access modifier for constructors in classes).
+    if !has_ret_type && !(has_mod && spaces > 0u64) { return .None }
+
+    let valid_sig = match skip_paren_group(line, paren_pos) {
+        .Some(after_close) => {
+            let has_brace = has_byte_outside_comment(line, after_close, '{', spans)
+            let has_arrow = has_arrow_outside_comment(line, after_close, spans)
+            if spaces == 0u64 {
+                has_brace || has_arrow || c_decl_tail_ok(line, after_close, spans)
+            } else {
+                has_brace || has_arrow || (has_mod && c_decl_tail_ok(line, after_close, spans))
+            }
+        }
+        .None => (spaces == 0u64 || has_mod) && has_ret_type
+    }
+    if !valid_sig { return .None }
+
+    let kind = if spaces > 0u64 || name.contains("::") { SymbolKind.Method } else { SymbolKind.Function }
+    let detail = if kind is .Method { "method" } else { "fn" }
+    .Some(OutlineSymbol { name, kind, line: ln, col: name_lo, depth, detail })
+}
+
+/// Parses top-level JSON keys (`indent <= 2`).
+priv fn parse_json_line(
+    line: str,
+    ln: u64,
+    indent_col: u64,
+    spaces: u64,
+    spans: [bloodpad.textmate.TokenSpan],
+) -> Option<OutlineSymbol> {
+    if spaces > 2u64 { return .None }
+    if role_at_col(spans, indent_col) is .Comment { return .None }
+    let .Some((key, after_q)) = read_quoted_string(line, indent_col, '"') else { return .None }
+    if key.is_empty() { return .None }
+    let colon = skip_ws(line, after_q)
+    if colon >= line.len() || line.byte(colon) != ':' { return .None }
+    .Some(OutlineSymbol {
+        name: key
+        kind: .Key
+        line: ln
+        col: indent_col + 1u64
+        depth: 0u8
+        detail: "key"
+    })
+}
+
+/// Parses top-level YAML keys (`indent <= 2`).
+priv fn parse_yaml_line(
+    line: str,
+    ln: u64,
+    indent_col: u64,
+    spaces: u64,
+    spans: [bloodpad.textmate.TokenSpan],
+) -> Option<OutlineSymbol> {
+    if spaces > 2u64 { return .None }
+    let n = line.len()
+    if indent_col >= n { return .None }
+    let b0 = line.byte(indent_col)
+    if b0 == '#' || b0 == '-' || b0 == '.' || b0 == '[' || b0 == '{' || b0 == ']' || b0 == '}' {
+        return .None
+    }
+    let depth: u8 = if spaces == 0u64 { 0u8 } else { 1u8 }
+    if b0 == '"' || b0 == '\'' {
+        let .Some((key, after_q)) = read_quoted_string(line, indent_col, b0) else { return .None }
+        if key.is_empty() { return .None }
+        let colon = skip_ws(line, after_q)
+        if colon < n && line.byte(colon) == ':' && (colon + 1u64 >= n || is_ws(line.byte(colon + 1u64))) {
+            return .Some(OutlineSymbol { name: key, kind: .Key, line: ln, col: indent_col + 1u64, depth, detail: "key" })
+        }
+        return .None
+    }
+
+    let i = indent_col
+    while i < n {
+        let b = line.byte(i)
+        if b == '#' && (i == indent_col || is_ws(line.byte(i - 1u64))) {
+            return .None
+        }
+        if b == ':' && (i + 1u64 >= n || is_ws(line.byte(i + 1u64))) {
+            if is_comment_or_string_at(spans, indent_col) { return .None }
+            let end = i
+            while end > indent_col && is_ws(line.byte(end - 1u64)) {
+                end -= 1u64
+            }
+            let key = slice_owned(line, indent_col, end)
+            if key.is_empty() { return .None }
+            return .Some(OutlineSymbol { name: key, kind: .Key, line: ln, col: indent_col, depth, detail: "key" })
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Generic TextMate scope-based fallback for any other built-in or pluggable `.tmLanguage` grammar.
+priv fn parse_generic_textmate_line(
+    line: str,
+    ln: u64,
+    spaces: u64,
+    spans: [bloodpad.textmate.TokenSpan],
+) -> Option<OutlineSymbol> {
+    let depth = indent_to_depth(spaces)
+    for i in 0u64..spans.len() {
+        let matched = false
+        let kind = SymbolKind.Function
+        let detail = ""
+        if spans[i].scope.starts_with("entity.name.function") {
+            matched = true
+            kind = if spaces > 0u64 || spans[i].scope.contains("method") { SymbolKind.Method } else { SymbolKind.Function }
+            detail = if kind is .Method { "method" } else { "fn" }
+        } else if spans[i].scope.starts_with("entity.name.class") {
+            matched = true
+            kind = .Class
+            detail = "class"
+        } else if spans[i].scope.starts_with("entity.name.struct") {
+            matched = true
+            kind = .Struct
+            detail = "struct"
+        } else if spans[i].scope.starts_with("entity.name.enum") {
+            matched = true
+            kind = .Enum
+            detail = "enum"
+        } else if spans[i].scope.starts_with("entity.name.interface") {
+            matched = true
+            kind = .Interface
+            detail = "interface"
+        } else if spans[i].scope.starts_with("entity.name.type") {
+            matched = true
+            kind = .Struct
+            detail = "type"
+        } else if spans[i].scope.starts_with("markup.heading") {
+            matched = true
+            kind = .Heading
+            detail = "heading"
+        }
+        if matched {
+            let raw = slice_owned(line, spans[i].start, spans[i].end)
+            let trimmed = raw.trim()
+            let clean = if kind is .Heading {
+                let k: u64 = 0u64
+                while k < trimmed.len() && (trimmed.byte(k) == '#' || is_ws(trimmed.byte(k))) {
+                    k += 1u64
+                }
+                slice_owned(trimmed, k, trimmed.len())
+            } else {
+                trimmed
+            }
+            if !clean.is_empty() && !is_control_keyword(clean) {
+                return .Some(OutlineSymbol {
+                    name: clean
+                    kind
+                    line: ln
+                    col: spans[i].start
+                    depth
+                    detail
+                })
+            }
+        }
+    }
+    .None
+}
+
+/// Dispatches structural symbol extraction for one tokenized line according to `scope_name`.
+priv fn extract_line_symbol(
+    scope_name: str,
+    line: str,
+    ln: u64,
+    in_state: bloodpad.textmate.LineState,
+    spans: [bloodpad.textmate.TokenSpan],
+) -> Option<OutlineSymbol> {
+    if line.is_empty() { return .None }
+    let (indent_col, spaces) = leading_indent(line)
+    if indent_col >= line.len() { return .None }
+
+    if scope_name == "text.html.markdown" || scope_name == "source.gfm" {
+        return parse_markdown_line(line, ln, indent_col, spaces, in_state)
+    }
+
+    if state_in_comment_or_string(in_state) { return .None }
+
+    if scope_name == "source.json" || scope_name.starts_with("source.json.") {
+        return parse_json_line(line, ln, indent_col, spaces, spans)
+    }
+
+    if is_comment_or_string_at(spans, indent_col) { return .None }
+
+    if scope_name == "source.blood" || scope_name == "source.rust" {
+        return parse_blood_rust_line(line, ln, indent_col, spaces, spans)
+    }
+    if scope_name == "source.ts" || scope_name == "source.tsx" || scope_name == "source.js" || scope_name == "source.jsx" {
+        return parse_ts_js_line(line, ln, indent_col, spaces, spans)
+    }
+    if scope_name == "source.python" {
+        return parse_python_line(line, ln, indent_col, spaces, spans)
+    }
+    if scope_name == "source.go" {
+        return parse_go_line(line, ln, indent_col, spaces, spans)
+    }
+    if scope_name == "source.c" || scope_name == "source.cpp" || scope_name == "source.c++"
+        || scope_name == "source.java" || scope_name == "source.cs" || scope_name == "source.swift"
+    {
+        return parse_c_family_line(line, ln, indent_col, spaces, scope_name, spans)
+    }
+    if scope_name == "source.yaml" {
+        return parse_yaml_line(line, ln, indent_col, spaces, spans)
+    }
+    parse_generic_textmate_line(line, ln, spaces, spans)
+}
+
+/// Extracts structural symbols from `buf` up to `max_lines` using TextMate multi-line state
+/// tracking combined with language-aware parsing (and a TextMate scope fallback for custom grammars).
+pub fn extract_outline(
+    mut buf: bloodpad.buffer.TextBuffer,
+    grammar: bloodpad.textmate.TmGrammar,
+    max_lines: u64,
+) -> OutlineResult {
+    let total = buf.total_lines
+    let limit = if total < max_lines { total } else { max_lines }
+    let truncated = total > max_lines
+    let symbols: Vec<OutlineSymbol> = []
+    if limit == 0u64 {
+        return OutlineResult { symbols: move symbols, truncated, scanned_lines: 0u64 }
+    }
+
+    let state = bloodpad.textmate.LineState.initial()
+    let scanned: u64 = 0u64
+    let batch_start: u64 = 0u64
+    let hit_cap = false
+
+    while batch_start < limit && !hit_cap {
+        let rem = limit - batch_start
+        let want = if rem < OUTLINE_BATCH_LINES { rem } else { OUTLINE_BATCH_LINES }
+        let batch = buf.read_lines_batch(batch_start, want)
+        if batch.len() == 0u64 { break }
+
+        for bi in 0u64..batch.len() {
+            let ln = batch_start + bi
+            let (spans, next_state) = bloodpad.textmate.tokenize_line(grammar, batch[bi].1, state)
+            if extract_line_symbol(grammar.scope_name, batch[bi].1, ln, state, spans.view_of()) is .Some(sym) {
+                if !sym.name.is_empty() {
+                    if symbols.len() >= MAX_OUTLINE_SYMBOLS {
+                        truncated = true
+                        hit_cap = true
+                        break
+                    }
+                    let s = move sym
+                    if s.depth > 4u8 {
+                        s.depth = 4u8
+                    }
+                    symbols.push(move s)
+                }
+            }
+            state = move next_state
+            scanned += 1u64
+        }
+
+        batch_start += batch.len()
+    }
+
+    OutlineResult {
+        symbols: move symbols
+        truncated
+        scanned_lines: scanned
+    }
+}
+
+priv fn matches_ascii_ci_at(haystack: str, start: u64, needle: str) -> bool {
+    for j in 0u64..needle.len() {
+        if ascii_lower(haystack.byte(start + j)) != ascii_lower(needle.byte(j)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn contains_ascii_ci(haystack: str, needle: str) -> bool {
+    let nlen = needle.len()
+    if nlen == 0u64 { return true }
+    let hlen = haystack.len()
+    if nlen > hlen { return false }
+    let max_start = hlen - nlen
+    for i in 0u64..=max_start {
+        if matches_ascii_ci_at(haystack, i, needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cmp_str_ascii_ci(a: str, b: str) -> Ordering {
+    let alen = a.len()
+    let blen = b.len()
+    let lim = if alen < blen { alen } else { blen }
+    for i in 0u64..lim {
+        let ca = ascii_lower(a.byte(i))
+        let cb = ascii_lower(b.byte(i))
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    if alen < blen {
+        .Less
+    } else if alen > blen {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_outline_alpha(a: OutlineSymbol, b: OutlineSymbol) -> Ordering {
+    match cmp_str_ascii_ci(a.name, b.name) {
+        .Less => return .Less
+        .Greater => return .Greater
+        .Equal => {}
+    }
+    if a.line < b.line {
+        .Less
+    } else if a.line > b.line {
+        .Greater
+    } else if a.col < b.col {
+        .Less
+    } else if a.col > b.col {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Filters `symbols` by a case-insensitive substring query against `name` and `detail`,
+/// preserving file order when `!sort_alpha` or sorting case-insensitively A–Z by `name`
+/// (tie-breaking by `line`) when `sort_alpha`.
+pub fn filter_and_sort_outline(
+    symbols: [OutlineSymbol],
+    query: str,
+    sort_alpha: bool,
+) -> Vec<OutlineSymbol> {
+    let q = query.trim()
+    let has_q = !q.is_empty()
+    let out: Vec<OutlineSymbol> = Vec.with_capacity(symbols.len())
+    for i in 0u64..symbols.len() {
+        let matches = if has_q {
+            contains_ascii_ci(symbols[i].name, q) || contains_ascii_ci(symbols[i].detail, q)
+        } else {
+            true
+        }
+        if matches {
+            out.push(symbols[i].clone())
+        }
+    }
+    if sort_alpha && out.len() > 1u64 {
+        out.sort_by { a, b => cmp_outline_alpha(a, b) }
+    }
+    move out
+}
+
+/// Returns the index in `symbols` of the symbol whose `line <= caret_line` is closest to
+/// `caret_line`. Works accurately for both file-ordered and alphabetically sorted symbol slices.
+pub fn active_symbol_index(symbols: [OutlineSymbol], caret_line: u64) -> Option<u64> {
+    let best_idx: Option<u64> = .None
+    let best_line: u64 = 0u64
+    for i in 0u64..symbols.len() {
+        let ln = symbols[i].line
+        if ln <= caret_line {
+            match best_idx {
+                .None => {
+                    best_idx = .Some(i)
+                    best_line = ln
+                }
+                .Some(_) => {
+                    if ln > best_line {
+                        best_idx = .Some(i)
+                        best_line = ln
+                    }
+                }
+            }
+        }
+    }
+    best_idx
+}

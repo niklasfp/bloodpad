@@ -1,0 +1,69 @@
+{
+  "primary_machine_id": "macos:apple-m2-pro:12c:32gb",
+  "machines": [
+    {
+      "machine_id": "macos:apple-m2-pro:12c:32gb",
+      "machine_label": "Apple M2 Pro (12 cores, 32 GiB, macOS)",
+      "baseline_idx": 0,
+      "runs": [
+        {
+          "label": "Tier 1 Baseline",
+          "timestamp": "2026-12-28 09:12 UTC",
+          "git_sha": "f34c4f1",
+          "toolchain": "blood 0.0.25",
+          "is_baseline": true,
+          "cold_ttfr_us": 84151,
+          "warm_ttfr_us": 20082,
+          "startup_fp_bytes": 1786192,
+          "mem_100mb_fp_bytes": 21463424,
+          "gpu_session_fp_bytes": 89850624,
+          "exe_bytes": 4195834,
+          "src_bytes": 1138656,
+          "code_frame_us": 3743,
+          "scroll_50mb_us": 3335,
+          "aurora_frame_us": 4940,
+          "syntax_lps": 345811,
+          "piece_seq_ns": 35
+        },
+        {
+          "label": "Tier 2 Complete",
+          "timestamp": "2026-12-28 09:45 UTC",
+          "git_sha": "3878193",
+          "toolchain": "blood 0.0.25",
+          "is_baseline": false,
+          "cold_ttfr_us": 80112,
+          "warm_ttfr_us": 20160,
+          "startup_fp_bytes": 1786192,
+          "mem_100mb_fp_bytes": 21315968,
+          "gpu_session_fp_bytes": 88916736,
+          "exe_bytes": 4295130,
+          "src_bytes": 1272844,
+          "code_frame_us": 4218,
+          "scroll_50mb_us": 3331,
+          "aurora_frame_us": 4955,
+          "syntax_lps": 342574,
+          "piece_seq_ns": 35
+        },
+        {
+          "label": "Tier 3 Complete",
+          "timestamp": "2026-12-28 11:51 UTC",
+          "git_sha": "4044b00",
+          "toolchain": "blood 0.0.25",
+          "is_baseline": false,
+          "cold_ttfr_us": 91393,
+          "warm_ttfr_us": 19926,
+          "startup_fp_bytes": 1769808,
+          "mem_100mb_fp_bytes": 28901760,
+          "gpu_session_fp_bytes": 97551104,
+          "exe_bytes": 4891386,
+          "src_bytes": 1468088,
+          "code_frame_us": 2691,
+          "scroll_50mb_us": 4017,
+          "aurora_frame_us": 6315,
+          "syntax_lps": 315408,
+          "piece_seq_ns": 37
+        }
+      ]
+    }
+  ]
+}

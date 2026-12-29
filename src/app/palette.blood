@@ -1,0 +1,401 @@
+/// Cross-platform Command Palette (`Cmd+K` / `Ctrl+K`) fuzzy scorer and command catalog.
+namespace bloodpad.state
+
+// =============================================================================
+// Cross-Platform Command Palette (`Cmd+K` on macOS, `Ctrl+K` on Linux/Windows)
+// =============================================================================
+
+priv fn palette_lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn palette_score_token(haystack: str, tok: str) -> u64 {
+    let hl = haystack.len()
+    let tl = tok.len()
+    if tl == 0u64 { return 10u64 }
+    if tl > hl { return 0u64 }
+
+    // 1. Contiguous case-insensitive substring match (highest priority, bonus for prefix/word boundary)
+    let limit = hl - tl
+    for i in 0u64..=limit {
+        let ok = for j in 0u64..tl {
+            if palette_lower_ascii(haystack.byte(i + j)) != palette_lower_ascii(tok.byte(j)) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            let bonus: u64 = if i == 0u64 {
+                120u64
+            } else {
+                let prev = haystack.byte(i - 1u64)
+                if prev == ' ' || prev == ':' || prev == '-' || prev == '/' || prev == '(' { 90u64 } else { 55u64 }
+            }
+            return bonus + (if tl * 3u64 < 40u64 { tl * 3u64 } else { 40u64 })
+        }
+    }
+
+    // 2. Ordered fuzzy subsequence match (e.g. "ghb" -> "GitHub Black", "ww" -> "Word Wrap")
+    let ti: u64 = 0u64
+    let first_match: u64 = 0u64
+    let consec: u64 = 0u64
+    let prev_pos: u64 = 0u64
+    for hi in 0u64..hl {
+        if palette_lower_ascii(haystack.byte(hi)) == palette_lower_ascii(tok.byte(ti)) {
+            if ti == 0u64 {
+                first_match = hi
+            } else if hi == prev_pos + 1u64 {
+                consec += 1u64
+            }
+            prev_pos = hi
+            ti += 1u64
+            if ti >= tl { break }
+        }
+    }
+    if ti < tl { return 0u64 }
+    let span = prev_pos + 1u64 - first_match
+    let compact: u64 = if span <= tl * 2u64 { 20u64 } else if span <= tl * 4u64 { 10u64 } else { 4u64 }
+    16u64 + compact + consec * 4u64
+}
+
+priv fn palette_match_score(cat: str, label: str, query: str) -> u64 {
+    let trimmed = query.trim()
+    if trimmed.is_empty() { return 100u64 }
+    // Allow optional leading `>` (VS Code habit)
+    let q_str = if trimmed.byte(0u64) == '>' {
+        let rest: view str = trimmed[1u64..trimmed.len()]
+        rest.trim()
+    } else {
+        trimmed.clone()
+    }
+    if q_str.is_empty() { return 100u64 }
+
+    let full = "$cat $label"
+    let total_score: u64 = 0u64
+    let start: u64 = 0u64
+    let ql = q_str.len()
+    while start < ql {
+        while start < ql && (q_str.byte(start) == ' ' || q_str.byte(start) == '\t') {
+            start += 1u64
+        }
+        if start >= ql { break }
+        let end = start
+        while end < ql && q_str.byte(end) != ' ' && q_str.byte(end) != '\t' {
+            end += 1u64
+        }
+        let tok_v: view str = q_str[start..end]
+        let tok = tok_v.to_owned()
+        let label_sc = palette_score_token(label, tok)
+        let full_sc = palette_score_token(full, tok)
+        let best = if label_sc > 0u64 { label_sc + 25u64 } else { full_sc }
+        if best == 0u64 { return 0u64 }
+        total_score += best
+        start = end
+    }
+    total_score
+}
+
+priv fn push_pal(
+    mut out: Vec<bloodpad.model.PaletteCommand>,
+    cat: str,
+    label: str,
+    shortcut: str,
+    active: bool,
+    move msg: bloodpad.model.Msg,
+) {
+    out.push(bloodpad.model.PaletteCommand {
+        category: cat.clone()
+        label: label.clone()
+        shortcut: shortcut.clone()
+        active
+        msg: move msg
+    })
+}
+
+/// Builds and filters all cross-platform Command Palette entries for `query`,
+/// ranked by exact prefix / word-boundary / substring / fuzzy subsequence score.
+pub fn filter_palette_commands(
+    s: bloodpad.model.EditorState,
+    query: str,
+) -> Vec<bloodpad.model.PaletteCommand> {
+    let mk = if std.os.macos() { "⌘" } else { "Ctrl+" }
+    let sh_k = if std.os.macos() { "⇧" } else { "Shift+" }
+    let opt_k = if std.os.macos() { "⌥" } else { "Alt+" }
+    let all: Vec<bloodpad.model.PaletteCommand> = []
+
+    let trimmed = query.trim()
+    if trimmed.len() >= 2u64 && trimmed.byte(0u64) == ':' {
+        let arg_v: view str = trimmed[1u64..trimmed.len()]
+        let arg = arg_v.to_owned()
+        push_pal(mut all, "Go To", "Go to Line $arg", "↵", true, .OpenGoToLine)
+        return all
+    }
+
+    let has_doc = !s.tabs.is_empty() && s.active_tab < s.tabs.len()
+    let has_file = has_doc && !s.tabs[s.active_tab].path.is_empty()
+    let is_paged = has_doc && s.tabs[s.active_tab].buf.is_paged()
+    let has_text = has_doc && s.tabs[s.active_tab].buf.total_bytes > 0u64
+    let multi_line = has_doc && s.tabs[s.active_tab].buf.total_lines > 1u64
+    let can_edit = has_doc && !s.tabs[s.active_tab].read_only
+    let can_edit_mem = can_edit && !is_paged
+    let has_sel = has_doc && (s.tabs[s.active_tab].cursor != s.tabs[s.active_tab].anchor)
+    let (cur_ln, _) = if has_doc {
+        s.tabs[s.active_tab].buf.offset_to_line_col(s.tabs[s.active_tab].cursor)
+    } else {
+        (0u64, 0u64)
+    }
+    let can_move_up = can_edit && cur_ln > 0u64
+    let can_move_dn = can_edit && (cur_ln + 1u64 < s.tabs[s.active_tab].buf.total_lines)
+    let has_pen = for pi in 0u64..s.pens.len() {
+        if !s.pens[pi].is_empty() { break true }
+    } else {
+        false
+    }
+    let has_macro = !s.macro_last_lua.is_empty() && !s.macro_recording
+    let can_fold = has_doc && s.settings.code_folding
+    let has_folds = can_fold && !s.tabs[s.active_tab].fold_ranges.is_empty()
+    let has_folded = can_fold && !s.tabs[s.active_tab].folded_starts.is_empty()
+
+    // Core File commands
+    push_pal(mut all, "File", "New File", "${mk}N", false, .NewTab)
+    push_pal(mut all, "File", "Open File…", "${mk}O", false, .RequestOpenFile)
+    push_pal(mut all, "File", "Open Folder as Workspace…", "", false, .RequestOpenWorkspaceFolder)
+    if has_doc {
+        if can_edit { push_pal(mut all, "File", "Save", "${mk}S", false, .RequestSave) }
+        push_pal(mut all, "File", "Save As…", "${sh_k}${mk}S", false, .RequestSaveAs)
+        if has_file {
+            push_pal(mut all, "File", "Reload File from Disk", "", false, .RequestReload)
+            push_pal(mut all, "File", "Move File to Trash", "", false, .RequestTrashTab { idx: s.active_tab })
+            push_pal(mut all, "File", if std.os.macos() { "Reveal in Finder" } else { "Reveal in File Manager" }, "", false, .RequestRevealTab { idx: s.active_tab })
+            push_pal(mut all, "File", "Copy File Path", "", false, .RequestCopyTabPath { idx: s.active_tab })
+        }
+        push_pal(mut all, "File", "Close Active Tab", "${mk}W", false, .CloseTab { idx: s.active_tab })
+        if s.tabs.len() > 1u64 { push_pal(mut all, "File", "Close Other Tabs", "", false, .CloseOtherTabs) }
+        if s.active_tab + 1u64 < s.tabs.len() { push_pal(mut all, "File", "Close Tabs to the Right", "", false, .CloseTabsToRight { idx: s.active_tab }) }
+        push_pal(mut all, "File", "Close All Tabs", "", false, .CloseAllTabs)
+        push_pal(mut all, "File", "Rename File…", "", false, .OpenRenameFile { idx: s.active_tab })
+        push_pal(mut all, "File", "Document Summary…", "", false, .OpenDocumentSummary)
+        push_pal(mut all, "File", "Encoding… (Convert / Reload)", "", false, .OpenEncodingPicker)
+        let ro_on = s.tabs[s.active_tab].read_only
+        push_pal(mut all, "File", "Toggle Read-Only Lock", "", ro_on, .ToggleReadOnly)
+    }
+    push_pal(mut all, "File", "Discard Session & Start Fresh", "", false, .RequestDiscardSession)
+    if !s.closed_tabs.is_empty() {
+        push_pal(mut all, "File", "Reopen Closed Tab", "${sh_k}${mk}T", false, .ReopenClosedTab)
+    }
+    if !s.recent_files.is_empty() {
+        push_pal(mut all, "File", "Clear Recent Files", "", false, .ClearRecentFiles)
+    }
+
+    // Search & Navigation
+    if has_doc {
+        push_pal(mut all, "Search", "Find…", "${mk}F", s.find_open && !s.replace_open && (s.find_scope is .ActiveTab), .OpenFind { with_replace: false })
+        push_pal(mut all, "Search", "Find and Replace…", if std.os.macos() { "${opt_k}${mk}F" } else { "${mk}H" }, s.find_open && s.replace_open, .OpenFind { with_replace: true })
+        push_pal(mut all, "Search", "Find in All Open Tabs…", "${sh_k}${mk}F", s.find_open && (s.find_scope is .OpenTabs), .OpenFindInTabs)
+        push_pal(mut all, "Search", "Incremental Search Bar", if std.os.macos() { "⌃⌥I" } else { "Ctrl+Alt+I" }, s.inc_search_open, .OpenIncrementalSearch)
+        if !s.find_query.is_empty() { push_pal(mut all, "Search", "Bookmark All Matching Lines", "", false, .BookmarkAllMatches) }
+        push_pal(mut all, "Search", "Toggle Extended Search Mode (\\n \\r \\t \\xNN)", "", s.find_opts.use_extended, .ToggleFindExtended)
+        push_pal(mut all, "Search", "Go to Line…", "${mk}G", false, .OpenGoToLine)
+        push_pal(mut all, "Search", "Jump to Matching Bracket", "${mk}M", false, .JumpToMatchingBracket)
+        push_pal(mut all, "Search", "Toggle Bookmark at Line", "", false, .ToggleBookmarkAtCursor)
+        if !s.tabs[s.active_tab].bookmarks.is_empty() {
+            push_pal(mut all, "Search", "Next Bookmark", "", false, .NextBookmark)
+            push_pal(mut all, "Search", "Previous Bookmark", "", false, .PrevBookmark)
+            push_pal(mut all, "Search", "Clear All Bookmarks", "", false, .ClearBookmarks)
+            push_pal(mut all, "Search", "Copy Bookmarked Lines", "", false, .CopyBookmarkedLines)
+            if can_edit_mem {
+                push_pal(mut all, "Search", "Cut Bookmarked Lines", "", false, .CutBookmarkedLines)
+                push_pal(mut all, "Search", "Remove Bookmarked Lines", "", false, .RemoveBookmarkedLines)
+                push_pal(mut all, "Search", "Remove Unmarked Lines", "", false, .RemoveUnmarkedLines)
+            }
+        }
+        push_pal(mut all, "Search", "Invert Bookmarks", "", false, .InvertBookmarks)
+        push_pal(mut all, "Search", "Mark Word — Highlighter Pen 1", "${mk}1", false, .MarkPenAtCursor { pen: 0u64 })
+        push_pal(mut all, "Search", "Mark Word — Highlighter Pen 2", "${mk}2", false, .MarkPenAtCursor { pen: 1u64 })
+        push_pal(mut all, "Search", "Mark Word — Highlighter Pen 3", "${mk}3", false, .MarkPenAtCursor { pen: 2u64 })
+        if has_pen { push_pal(mut all, "Search", "Clear All Highlighter Pens", "", false, .ClearAllPens) }
+    }
+    push_pal(mut all, "Search", "Find in Files…", "", s.find_open && (s.find_scope is .InFiles), .OpenFindInFiles)
+    push_pal(mut all, "Search", "Toggle Search Results Drawer", "", s.search_drawer_open, .ToggleSearchDrawer)
+
+    // Edit & Selection (only when a document is open)
+    if has_doc {
+        if can_edit {
+            if !s.tabs[s.active_tab].buf.undo_stack.is_empty() { push_pal(mut all, "Edit", "Undo", "${mk}Z", false, .Undo) }
+            if !s.tabs[s.active_tab].buf.redo_stack.is_empty() { push_pal(mut all, "Edit", "Redo", "${sh_k}${mk}Z", false, .Redo) }
+            push_pal(mut all, "Edit", "Toggle Line Comment", "${mk}/", false, .ToggleLineComment)
+            push_pal(mut all, "Edit", "Duplicate Line", "${mk}D", false, .DuplicateLine)
+            push_pal(mut all, "Edit", "Delete Line", "${sh_k}${mk}K", false, .DeleteLine)
+            if can_move_up { push_pal(mut all, "Edit", "Move Line Up", "${opt_k}↑", false, .MoveLineUp) }
+            if can_move_dn { push_pal(mut all, "Edit", "Move Line Down", "${opt_k}↓", false, .MoveLineDown) }
+            push_pal(mut all, "Edit", "Indent Line", "Tab", false, .InsertTab)
+            push_pal(mut all, "Edit", "Outdent Line", "${sh_k}Tab", false, .OutdentLine)
+            if can_edit_mem && has_text { push_pal(mut all, "Edit", "Trim Trailing Whitespace", "", false, .TrimTrailingWhitespace) }
+            if can_edit_mem && multi_line {
+                push_pal(mut all, "Edit", "Sort Lines Ascending", "", false, .SortLinesAsc)
+                push_pal(mut all, "Edit", "Sort Lines Descending", "", false, .TransformLines { op: .SortDesc })
+                push_pal(mut all, "Edit", "Sort Lines Numerically (Ascending)", "", false, .TransformLines { op: .SortNumericAsc })
+                push_pal(mut all, "Edit", "Sort Lines Numerically (Descending)", "", false, .TransformLines { op: .SortNumericDesc })
+                push_pal(mut all, "Edit", "Remove Duplicate Lines", "", false, .TransformLines { op: .RemoveDuplicates })
+                push_pal(mut all, "Edit", "Remove Consecutive Duplicate Lines", "", false, .TransformLines { op: .RemoveConsecutiveDuplicates })
+                push_pal(mut all, "Edit", "Remove Empty Lines", "", false, .TransformLines { op: .RemoveEmptyLines })
+                push_pal(mut all, "Edit", "Remove Whitespace-Only Lines", "", false, .TransformLines { op: .RemoveWhitespaceOnlyLines })
+                push_pal(mut all, "Edit", "Join Lines", "", false, .TransformLines { op: .JoinLines })
+                push_pal(mut all, "Edit", "Reverse Line Order", "", false, .TransformLines { op: .ReverseLines })
+            }
+            if has_sel {
+                if can_edit_mem {
+                    push_pal(mut all, "Edit", "Transform to UPPERCASE", "", false, .TransformCase { op: .Upper })
+                    push_pal(mut all, "Edit", "Transform to lowercase", "", false, .TransformCase { op: .Lower })
+                    push_pal(mut all, "Edit", "Transform to Title Case", "", false, .TransformCase { op: .Title })
+                    push_pal(mut all, "Edit", "Invert Case", "", false, .TransformCase { op: .Invert })
+                }
+                push_pal(mut all, "Edit", "Cut", "${mk}X", false, .RequestCut)
+            }
+            push_pal(mut all, "Edit", "Paste", "${mk}V", false, .RequestPaste)
+        }
+        if has_sel { push_pal(mut all, "Edit", "Copy", "${mk}C", false, .RequestCopy) }
+        if s.tabs[s.active_tab].buf.total_bytes > 0u64 { push_pal(mut all, "Selection", "Select All", "${mk}A", false, .SelectAll) }
+        push_pal(mut all, "Selection", "Select Current Line", "${mk}L", false, .SelectLine)
+        push_pal(mut all, "Selection", "Expand Selection to Word", "", false, .ExpandSelectionToWord)
+        push_pal(mut all, "Selection", "Select Next Occurrence (Multi-Cursor)", "${mk}D", false, .SelectNextOccurrence)
+        if !s.tabs[s.active_tab].extra_carets.is_empty() { push_pal(mut all, "Selection", "Clear Extra Carets", "Esc", false, .ClearExtraCarets) }
+    }
+
+    // View & Editor toggles
+    push_pal(mut all, "View", "Toggle Word Wrap", "${opt_k}Z", s.word_wrap, .ToggleWordWrap)
+    push_pal(mut all, "View", "Toggle Workspace Sidebar", "${mk}B", s.workspace.open, .ToggleWorkspaceSidebar)
+    if has_doc { push_pal(mut all, "View", "Toggle Symbol Outline Sidebar", "${sh_k}${mk}O", s.outline_open, .ToggleOutlineSidebar) }
+    if !s.workspace.root_path.is_empty() {
+        push_pal(mut all, "View", "Workspace: Refresh Folder Tree", "", false, .RequestRefreshWorkspace)
+        push_pal(mut all, "View", "Workspace: Collapse All Folders", "", false, .WorkspaceCollapseAll)
+        push_pal(mut all, "View", "Workspace: Search in Workspace Folder", "", false, .WorkspaceSearchInFolder)
+        push_pal(mut all, "View", "Workspace: Close Folder", "", false, .CloseWorkspace)
+    }
+    if s.macro_recording || can_edit_mem {
+        push_pal(mut all, "Macro", if s.macro_recording { "Stop Recording Macro (Lua)" } else { "Start Recording Macro (Lua)" }, "${sh_k}${mk}R", s.macro_recording, .ToggleMacroRecording)
+    }
+    if can_edit_mem && has_macro {
+        push_pal(mut all, "Macro", "Playback Last Macro", "${sh_k}${mk}P", false, .PlayLastMacro)
+        push_pal(mut all, "Macro", "Run Macro Multiple Times…", "", false, .OpenRunMacroModal)
+    }
+    if has_macro {
+        push_pal(mut all, "Macro", "Save Last Macro as Lua…", "", false, .OpenSaveMacroModal)
+        push_pal(mut all, "Macro", "Open Last Macro in New Tab", "", false, .OpenLastMacroInTab)
+    }
+    if can_edit_mem && has_text {
+        push_pal(mut all, "Macro", "Run Current Buffer as Lua Script", "", false, .RunCurrentBufferAsLua)
+    }
+    if can_edit_mem {
+        for mi in 0u64..s.macro_saved.len() {
+            let mname = s.macro_saved[mi].name.clone()
+            let mpath = s.macro_saved[mi].path.clone()
+            push_pal(mut all, "Macro", "Run Saved Macro: $mname", "Lua", false, .RequestRunSavedMacro { name: move mname, path: move mpath })
+        }
+    }
+    push_pal(mut all, "View", "Toggle Minimap", "", s.show_minimap, .ToggleMinimap)
+    push_pal(mut all, "View", "Toggle Whitespace & EOL", "", s.show_whitespace, .ToggleWhitespace)
+    push_pal(mut all, "View", "Toggle Line Numbers", "", s.settings.show_line_numbers, .ToggleShowLineNumbers)
+    push_pal(mut all, "View", "Toggle Highlight Current Line", "", s.settings.highlight_current_line, .ToggleHighlightCurrentLine)
+    push_pal(mut all, "View", "Toggle Status Bar", "", s.settings.show_status_bar, .ToggleShowStatusBar)
+    push_pal(mut all, "View", "Enable / Disable Code Folding", "", s.settings.code_folding, .ToggleCodeFolding)
+    if can_fold { push_pal(mut all, "View", "Toggle Fold at Line", if std.os.macos() { "${opt_k}${mk}[" } else { "${mk}${sh_k}[" }, false, .ToggleFoldAtCursor) }
+    if has_folds {
+        push_pal(mut all, "View", "Fold All", "", false, .FoldAll)
+        push_pal(mut all, "View", "Fold Level 1", "", false, .FoldLevel { level: 1u64 })
+        push_pal(mut all, "View", "Fold Level 2", "", false, .FoldLevel { level: 2u64 })
+        push_pal(mut all, "View", "Fold Level 3", "", false, .FoldLevel { level: 3u64 })
+        push_pal(mut all, "View", "Fold Level 4", "", false, .FoldLevel { level: 4u64 })
+    }
+    if has_folded { push_pal(mut all, "View", "Unfold All", "", false, .UnfoldAll) }
+    if has_file {
+        let tail_on = s.tabs[s.active_tab].tail_mode
+        push_pal(mut all, "View", "Toggle Monitoring (Live Tail -f)", "", tail_on, .ToggleTailMode)
+    }
+    if has_doc {
+        push_pal(mut all, "View", "Toggle Side-by-Side Split View", "${mk}\\", s.split_open, .ToggleSplitView)
+        push_pal(mut all, "View", "Clone Active Tab to Right Split Pane", "", false, .CloneTabToSplit { idx: s.active_tab })
+        if s.split_open {
+            push_pal(mut all, "View", "Split View: Synchronize Vertical Scroll", "", s.split_sync_v, .ToggleSplitSyncV)
+            push_pal(mut all, "View", "Split View: Synchronize Horizontal Scroll", "", s.split_sync_h, .ToggleSplitSyncH)
+        }
+    }
+    push_pal(mut all, "View", "Toggle Smart Word Highlighting", "", s.settings.highlight_selection_occurrences, .ToggleHighlightOccurrences)
+    push_pal(mut all, "View", "Toggle Insert / Overwrite Mode", "", s.overtype, .ToggleOvertype)
+    if can_edit_mem { push_pal(mut all, "View", "Cycle Line Endings (LF / CRLF / CR)", "", false, .CycleEol) }
+    push_pal(mut all, "View", "Zoom In", "${mk}=", false, .ZoomIn)
+    push_pal(mut all, "View", "Zoom Out", "${mk}-", false, .ZoomOut)
+    push_pal(mut all, "View", "Reset Zoom (13.5 pt)", "${mk}0", false, .ZoomReset)
+    if has_doc { push_pal(mut all, "View", "Inspect Syntax Scope…", "", false, .OpenScopeInspector) }
+    push_pal(mut all, "View", "Toggle Developer Tools", if std.os.macos() { "${opt_k}${mk}I" } else { "${mk}${sh_k}I" }, s.devtools_open, .ToggleDevTools)
+
+    // Settings, Tools & Info
+    push_pal(mut all, "Settings", "Open Settings…", "${mk},", false, .OpenSettings)
+    push_pal(mut all, "Settings", "Fetch Syntax Grammars Catalog", "", false, .RequestSyncLinguist)
+    push_pal(mut all, "Settings", "Load Syntax Grammar File…", "", false, .RequestLoadGrammar)
+    let upd_busy = (s.update_status is .Checking { .. }) || (s.update_status is .Staging { .. })
+    if !upd_busy && bloodpad.model.has_embedded_update_keys() {
+        push_pal(mut all, "Updates", "Check for Updates", "", false, .RequestUpdateCheck)
+    }
+    if s.update_status is .StagedReady { staged } {
+        push_pal(mut all, "Updates", "Restart to Apply Update (${staged.tag})", "", true, .RequestRestartToUpdate)
+    }
+    push_pal(mut all, "Tools", "Generate & Open 50 MiB Paged Demo", "", false, .RequestGenerateLargeDemo)
+    push_pal(mut all, "Help", "About BloodPad", "", false, .OpenAbout)
+
+    // All 13 Themes (6 Matte + 7 GPU Animated)
+    let themes: [bloodpad.theme.ThemeId; 13] = [
+        .ObsidianDark, .GitHubBlack, .BloodCrimson, .ClassicLight, .MonokaiPro, .SolarizedDark,
+        .BorealAurora, .PlasticBlood, .BioluminescentAbyss, .VolcanicForge, .SakuraTwilight, .SynthwaveHorizon, .SolarSilk,
+    ]
+    for ti in 0u64..13u64 {
+        let tid = themes[ti]
+        let tag = if tid.is_gpu_fancy() { " (GPU Animated)" } else { "" }
+        push_pal(mut all, "Theme", "${tid.label()}${tag}", "", s.theme == tid, .SetTheme { id: tid })
+    }
+
+    // All active Syntax Languages (only when a document is open)
+    if has_doc {
+        let active_g = s.tabs[s.active_tab].grammar_idx
+        for gi in 0u64..s.grammars.len() {
+            push_pal(mut all, "Syntax", "Set Language: ${s.grammars[gi].name}", s.grammars[gi].scope_name.clone(), gi == active_g, .SelectGrammar { idx: gi })
+        }
+    }
+
+    // Recent files directly launchable from Command Palette!
+    for ri in 0u64..s.recent_files.len() {
+        let rp = s.recent_files[ri].clone()
+        push_pal(mut all, "Recent", basename_of(rp), rp.clone(), false, .RequestOpenRecent { path: move rp })
+    }
+
+    // Score & rank matches (drain `all` in original order with zero clones)
+    let matched: Vec<bloodpad.model.PaletteCommand> = []
+    let scores: Vec<u64> = []
+    let rev_all: Vec<bloodpad.model.PaletteCommand> = []
+    while !all.is_empty() {
+        let c0 = try { all.pop()? } catch { std.NotFound { .. } => break }
+        rev_all.push(move c0)
+    }
+    while !rev_all.is_empty() {
+        let cmd = try { rev_all.pop()? } catch { std.NotFound { .. } => break }
+        let sc = palette_match_score(cmd.category, cmd.label, query)
+        if sc > 0u64 {
+            matched.push(move cmd)
+            scores.push(sc)
+        }
+    }
+
+    // Stable insertion sort by descending score (<= 100 items, takes < 10 us)
+    let mn = matched.len()
+    for i in 1u64..mn {
+        let key_sc = scores[i]
+        let j = i
+        while j > 0u64 && scores[j - 1u64] < key_sc {
+            scores.swap(j - 1u64, j)
+            matched.swap(j - 1u64, j)
+            j -= 1u64
+        }
+    }
+    matched
+}

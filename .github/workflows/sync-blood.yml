@@ -1,0 +1,77 @@
+name: Sync Blood Toolchain & API Drift
+
+on:
+  schedule:
+    # Weekly read-only drift check every Monday at 09:00 UTC (never pushes directly to main)
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Workflow mode: read-only drift check or create upgrade PR"
+        type: choice
+        default: check
+        options:
+          - check
+          - pr
+      target_version:
+        description: "Optional Blood target version (e.g. 0.0.26); blank uses latest installed/release"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync-blood:
+    name: Blood Toolchain & API Sync (${{ inputs.mode || 'check' }})
+    runs-on: macos-15
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout BloodPad
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Blood toolchain
+        run: |
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/install-blood.sh
+          sh /tmp/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood --version
+          PINNED="$(grep -m1 'toolchain:' package.blood | sed 's/.*"\(.*\)".*/\1/')"
+          echo "PINNED_TOOLCHAIN=$PINNED" >> "$GITHUB_ENV"
+          if [ -n "$PINNED" ] && [ ! -d "$HOME/.blood/toolchains/v$PINNED" ]; then
+            blood toolchain install "$PINNED" || true
+          fi
+
+      - name: Run read-only Blood Drift & Update Report
+        env:
+          TARGET_VERSION: ${{ inputs.target_version }}
+        run: |
+          set -euo pipefail
+          if [ -n "$TARGET_VERSION" ]; then
+            BLOOD_TOOLCHAIN="$PINNED_TOOLCHAIN" blood run -- --sync-blood --sync-target "$TARGET_VERSION"
+            BLOOD_TOOLCHAIN="$PINNED_TOOLCHAIN" blood run -- --sync-blood --sync-markdown --sync-target "$TARGET_VERSION" >> "$GITHUB_STEP_SUMMARY"
+          else
+            BLOOD_TOOLCHAIN="$PINNED_TOOLCHAIN" blood run -- --sync-blood
+            BLOOD_TOOLCHAIN="$PINNED_TOOLCHAIN" blood run -- --sync-blood --sync-markdown >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Run PR-driven Blood upgrade workflow (manual dispatch only)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'pr' }}
+        env:
+          TARGET_VERSION: ${{ inputs.target_version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -n "$TARGET_VERSION" ]; then
+            BLOOD_TOOLCHAIN="$PINNED_TOOLCHAIN" blood run -- --sync-pr --sync-target "$TARGET_VERSION"
+          else
+            BLOOD_TOOLCHAIN="$PINNED_TOOLCHAIN" blood run -- --sync-pr
+          fi

@@ -1,0 +1,166 @@
+namespace bloodpad.samples
+
+/// Sample Blood source file shown in Tab 1 on default launch.
+pub fn sample_blood_code() -> str {
+    r##"namespace bloodpad.demo
+
+/// Paged piece-table engine for instant editing of 100 MiB+ source & log files.
+/// Zero hidden refcounts; bounded 2 MiB LRU page cache over `std.sys.Fs.read_exact_at`.
+@derive(Copy, Eq, Show)
+pub enum BufferMode {
+    InMemory
+    Paged64K
+}
+
+pub struct EditSummary {
+    pub bytes: u64
+    pub lines: u64
+    pub pieces: u64
+    pub mode: BufferMode
+}
+
+/// Computes a compact telemetry banner for the active document.
+@budget(max_heap_allocs: 0)
+pub fn is_large_file(byte_len: u64) -> bool {
+    let threshold: u64 = 0x0040_0000u64 // 4 MiB paged threshold
+    byte_len > threshold
+}
+
+pub fn format_summary(name: str, summary: EditSummary) -> str {
+    let tag = match summary.mode {
+        .InMemory => "RAM"
+        .Paged64K => "PAGED-64K"
+    }
+    let header = """
+    BloodPad Telemetry Report
+    -------------------------
+    """
+    if summary.lines == 0u64 {
+        return "$name [empty]"
+    }
+    "$header$name ($tag): ${summary.lines} lines, ${summary.bytes} bytes, ${summary.pieces} pieces"
+}
+
+pub fn demo_pipeline(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    let large = is_large_file(st.len)
+    if large {
+        // Jump straight to sparse checkpoint without materializing file in RAM.
+        return st.len / 65_536u64
+    }
+    for i in 0u64..8u64 {
+        if i == 7u64 { break }
+    }
+    1u64
+}
+"##
+}
+
+/// Sample TypeScript file shown in Tab 2 to demonstrate multi-line TextMate `begin`/`end` scopes.
+pub fn sample_ts_code() -> str {
+    r##"/*
+ * TextMate Grammar Showcase (source.ts)
+ * Multi-line block comments, template literals, captures & decorators.
+ */
+
+@Injectable("textmate-engine")
+export interface TokenSpan {
+  readonly start: number;
+  readonly end: number;
+  readonly scope: string;
+}
+
+export class GrammarHighlighter {
+  private readonly cache = new Map<number, TokenSpan[]>();
+
+  public async highlightViewport(
+    lines: string[],
+    startLine: number,
+  ): Promise<TokenSpan[][]> {
+    const out: TokenSpan[][] = [];
+    for (let i = 0; i < lines.length; i++) {
+      const lineNo = startLine + i;
+      const cached = this.cache.get(lineNo);
+      if (cached !== undefined) {
+        out.push(cached);
+        continue;
+      }
+      // Template literal with nested interpolation + escape sequence:
+      const label = `line=${lineNo}\tlen=${lines[i].length}`;
+      if (label.length > 0 && lineNo >= 0) {
+        out.push([{ start: 0, end: lines[i].length, scope: "source.ts" }]);
+      }
+    }
+    return out;
+  }
+}
+"##
+}
+
+/// Sample structured server log shown in Tab 3 (highlights timestamps, severity levels, IPs, key=value).
+pub fn sample_log_code() -> str {
+    r##"2026-12-27T17:42:01.004Z INFO  [gateway-01] peer=10.24.8.14:44320 status=200 latency=1.42ms msg="TLS handshake complete"
+2026-12-27T17:42:01.118Z DEBUG [piece-tbl]  pages_cached=4 cache_bytes=262144 checkpoints=1953 addr=0x00004000
+2026-12-27T17:42:01.290Z INFO  [tm-parser]  grammar="source.blood" rules_compiled=21 rules_skipped=0 elapsed=0.38ms
+2026-12-27T17:42:01.412Z WARN  [ingest-04]  peer=192.168.14.77:51822 queue_depth=94% retry_in=250ms msg="backpressure threshold crossed"
+2026-12-27T17:42:01.688Z ERROR [storage-02] peer=10.24.9.102:9000 code=0xE014 latency=842.5ms msg="checksum mismatch on block 0x8F2A"
+2026-12-27T17:42:01.701Z INFO  [storage-02] replica=10.24.9.103:9000 recovered=true latency=6.12ms msg="repaired from quorum"
+2026-12-27T17:42:02.019Z WARN  [compactor]  segment=seg_004819 size=104MB ratio=1.84x msg="high fragmentation detected"
+2026-12-27T17:42:02.310Z INFO  [scheduler]  workers=16 active=14 throughput=482100/s mem_rss=42.8MB status="READY"
+2026-12-27T17:42:02.599Z ERROR [auth-edge]  peer=203.0.113.45:60412 reason="token expired" action="FAIL"
+2026-12-27T17:42:02.845Z INFO  [snapshot]   file="/var/log/cluster-100mb.log" lines=1048576 mode="PAGED-64K" msg="COMMIT"
+"##
+}
+
+/// Generates a realistic multi-megabyte structured log file on disk in fast 256 KiB chunks
+/// for testing and benchmarking BloodPad's large-file paged piece-table engine.
+pub fn generate_large_log_file(path: str, target_mb: u64) -> (u64, u64)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let target_bytes = if target_mb == 0u64 { 1_048_576u64 } else { target_mb * 1_048_576u64 }
+    let af = std.sys.AtomicFile.create(path, 0o644u32)?
+    let written: u64 = 0u64
+    let lines: u64 = 0u64
+    let chunk = std.bytes.Bytes.with_capacity(262_144u64)
+
+    let ok = try {
+        while written < target_bytes {
+            chunk.clear()
+            while chunk.len() < 260_000u64 && written + chunk.len() < target_bytes {
+                let sec = (lines / 1000u64) % 60u64
+                let ms = lines % 1000u64
+                let sec_s = if sec < 10u64 { "0$sec" } else { "$sec" }
+                let ms_s = if ms < 10u64 { "00$ms" } else if ms < 100u64 { "0$ms" } else { "$ms" }
+                let sev = if lines % 97u64 == 0u64 {
+                    "ERROR"
+                } else if lines % 23u64 == 0u64 {
+                    "WARN "
+                } else if lines % 5u64 == 0u64 {
+                    "DEBUG"
+                } else {
+                    "INFO "
+                }
+                let node = lines % 16u64
+                let oct = (lines % 250u64) + 2u64
+                let lat = (lines % 400u64) + 1u64
+                let row = "2026-12-27T18:05:$sec_s.${ms_s}Z $sev [worker-$node] seq=$lines peer=10.42.8.$oct:44300 latency=${lat}.2ms msg=\"processed batch segment #$lines\"\n"
+                chunk.push_str(row)
+                lines += 1u64
+            }
+            af.write_all(chunk.view_of())?
+            written += chunk.len()
+        }
+        true
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            af.abort()
+            fail std.sys.IoError { kind, path: ep }
+        }
+    }
+    if ok {
+        af.commit()?
+    } else {
+        af.abort()
+    }
+    (written, lines)
+}

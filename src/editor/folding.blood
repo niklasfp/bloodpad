@@ -1,0 +1,792 @@
+namespace bloodpad.folding
+
+/// One foldable logical line block in a document.
+/// Invariant: `end_line > start_line` and `depth >= 1u64`.
+@derive(Copy, Eq, Show)
+pub struct FoldRange {
+    pub start_line: u64
+    pub end_line: u64
+    pub depth: u64
+}
+
+/// One inclusive hidden logical line interval `[lo, hi]` with cumulative hidden count.
+/// Invariants: `lo >= 1u64`, `lo <= hi`, spans are sorted, strictly disjoint, and
+/// non-adjacent (`spans[i].hi + 1u64 < spans[i + 1u64].lo`), and `prefix_hidden` equals
+/// the cumulative count of hidden lines across `spans[0..=i]`.
+@derive(Copy, Eq, Show)
+pub struct HiddenSpan {
+    pub lo: u64
+    pub hi: u64
+    pub prefix_hidden: u64
+}
+
+@derive(Copy, Eq)
+priv struct OpenBrace {
+    line: u64
+    delim: u8
+}
+
+@derive(Copy, Eq)
+priv struct BraceScanState {
+    cur_line: u64
+    in_block_comment: bool
+    in_line_comment: bool
+    quote_char: u8
+    escaped: bool
+    pending_slash: bool
+    pending_star: bool
+}
+
+@derive(Copy, Eq)
+priv struct IndentLine {
+    line: u64
+    indent: u64
+}
+
+@derive(Copy, Eq)
+priv struct IndentOpen {
+    start_line: u64
+    indent: u64
+}
+
+@derive(Copy, Eq)
+priv struct RawSpan {
+    lo: u64
+    hi: u64
+}
+
+/// Returns `true` for indentation-scoped languages where fold regions are derived from
+/// leading whitespace rather than `{}` / `[]` delimiters.
+pub fn is_indent_fold_scope(scope_name: str) -> bool {
+    scope_name == "source.python"
+        || scope_name == "source.yaml"
+        || scope_name == "source.makefile"
+        || scope_name == "source.coffee"
+        || scope_name == "source.coffeescript"
+        || scope_name == "text.pug"
+}
+
+/// Checks whether a single-quoted literal opened before `start` has an unescaped closing `'`
+/// later in the same line segment (prevents Rust lifetimes like `'a` from swallowing `{`).
+priv fn has_closing_single_quote(seg: [u8], start: u64) -> bool {
+    let i = start
+    let esc = false
+    while i < seg.len() {
+        let b = seg[i]
+        if esc {
+            esc = false
+        } else if b == '\\' {
+            esc = true
+        } else if b == '\'' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Scans one newline-free byte segment for `{}` / `[]` fold ranges, ignoring `//` line
+/// comments, `/* ... */` block comments, and `"..."` / `'...'` quoted literals.
+priv fn scan_brace_segment(
+    seg: [u8],
+    mut st: BraceScanState,
+    mut stack: Vec<OpenBrace>,
+    mut candidates: Vec<FoldRange>,
+) {
+    for i in 0u64..seg.len() {
+        if st.in_line_comment { break }
+        let b = seg[i]
+
+        if st.in_block_comment {
+            if st.pending_star {
+                st.pending_star = false
+                if b == '/' {
+                    st.in_block_comment = false
+                } else if b == '*' {
+                    st.pending_star = true
+                }
+            } else if b == '*' {
+                st.pending_star = true
+            }
+            continue
+        }
+
+        if st.quote_char != 0u8 {
+            if st.escaped {
+                st.escaped = false
+            } else if b == '\\' {
+                st.escaped = true
+            } else if b == st.quote_char {
+                st.quote_char = 0u8
+            }
+            continue
+        }
+
+        if st.pending_slash {
+            st.pending_slash = false
+            if b == '/' {
+                st.in_line_comment = true
+                break
+            } else if b == '*' {
+                st.in_block_comment = true
+                continue
+            }
+        }
+
+        if b == '/' {
+            st.pending_slash = true
+        } else if b == '"' {
+            st.quote_char = '"'
+            st.escaped = false
+        } else if b == '\'' {
+            if has_closing_single_quote(seg, i + 1u64) {
+                st.quote_char = '\''
+                st.escaped = false
+            }
+        } else if b == '{' || b == '[' {
+            stack.push(OpenBrace { line: st.cur_line, delim: b })
+        } else if b == '}' || b == ']' {
+            let want: u8 = if b == '}' { '{' } else { '[' }
+            let found = false
+            let match_idx: u64 = 0u64
+            let k = stack.len()
+            while k > 0u64 {
+                k -= 1u64
+                if stack[k].delim == want {
+                    match_idx = k
+                    found = true
+                    break
+                }
+            }
+            if found {
+                let open_line = stack[match_idx].line
+                stack.truncate(match_idx)
+                if st.cur_line > open_line {
+                    candidates.push(FoldRange {
+                        start_line: open_line
+                        end_line: st.cur_line
+                        depth: match_idx + 1u64
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Computes brace/bracket fold ranges over the first `lim` lines in a single chunked byte pass.
+priv fn compute_brace_fold_ranges(buf: bloodpad.buffer.TextBuffer, lim: u64) -> Vec<FoldRange> {
+    let stack: Vec<OpenBrace> = []
+    let candidates: Vec<FoldRange> = []
+    let st = BraceScanState {
+        cur_line: 0u64
+        in_block_comment: false
+        in_line_comment: false
+        quote_char: 0u8
+        escaped: false
+        pending_slash: false
+        pending_star: false
+    }
+
+    let chunk_size: u64 = 262_144u64
+    let doc_pos: u64 = 0u64
+
+    while doc_pos < buf.total_bytes && st.cur_line < lim {
+        let want = if buf.total_bytes - doc_pos < chunk_size {
+            buf.total_bytes - doc_pos
+        } else {
+            chunk_size
+        }
+        let chunk = buf.read_range_cached(doc_pos, want)
+        if chunk.len() == 0u64 { break }
+
+        let valid_len = chunk.len()
+        if doc_pos + valid_len < buf.total_bytes {
+            let k = valid_len
+            while k > 0u64 {
+                if chunk[k - 1u64] == '\n' {
+                    valid_len = k
+                    break
+                }
+                k -= 1u64
+            }
+        }
+
+        let slice = chunk.view_of()
+        let view = slice[0u64..valid_len]
+        let pos: u64 = 0u64
+
+        while pos < valid_len && st.cur_line < lim {
+            let seg_start = pos
+            let found_nl = false
+            while pos < valid_len {
+                if view[pos] == '\n' {
+                    found_nl = true
+                    break
+                }
+                pos += 1u64
+            }
+            if pos > seg_start {
+                scan_brace_segment(view[seg_start..pos], mut st, mut stack, mut candidates)
+            }
+            if found_nl {
+                st.in_line_comment = false
+                st.quote_char = 0u8
+                st.escaped = false
+                st.pending_slash = false
+                st.pending_star = false
+                st.cur_line += 1u64
+                pos += 1u64
+            }
+        }
+        doc_pos += valid_len
+    }
+
+    if candidates.len() == 0u64 { return [] }
+
+    // Sort by start_line ascending, then largest end_line (outermost) first, then smallest depth.
+    candidates.sort_by { a, b =>
+        if a.start_line < b.start_line {
+            Ordering.Less
+        } else if a.start_line > b.start_line {
+            Ordering.Greater
+        } else if a.end_line > b.end_line {
+            Ordering.Less
+        } else if a.end_line < b.end_line {
+            Ordering.Greater
+        } else if a.depth < b.depth {
+            Ordering.Less
+        } else if a.depth > b.depth {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+
+    let out: Vec<FoldRange> = Vec.with_capacity(candidates.len())
+    for i in 0u64..candidates.len() {
+        let c = candidates[i]
+        if out.len() == 0u64 || out[out.len() - 1u64].start_line != c.start_line {
+            out.push(c)
+        }
+    }
+    move out
+}
+
+/// Computes indentation-based fold ranges over the first `lim` lines in O(N) time.
+priv fn compute_indent_fold_ranges(buf: bloodpad.buffer.TextBuffer, lim: u64) -> Vec<FoldRange> {
+    let sig: Vec<IndentLine> = []
+    let cur_line: u64 = 0u64
+    let in_leading_ws = true
+    let indent: u64 = 0u64
+    let first_non_ws: u8 = 0u8
+    let chunk_size: u64 = 262_144u64
+    let doc_pos: u64 = 0u64
+
+    while doc_pos < buf.total_bytes && cur_line < lim {
+        let want = if buf.total_bytes - doc_pos < chunk_size {
+            buf.total_bytes - doc_pos
+        } else {
+            chunk_size
+        }
+        let chunk = buf.read_range_cached(doc_pos, want)
+        if chunk.len() == 0u64 { break }
+        let bytes = chunk.view_of()
+        for i in 0u64..bytes.len() {
+            if cur_line >= lim { break }
+            let b = bytes[i]
+            if b == '\n' {
+                if !in_leading_ws && first_non_ws != '#' {
+                    sig.push(IndentLine { line: cur_line, indent })
+                }
+                cur_line += 1u64
+                in_leading_ws = true
+                indent = 0u64
+                first_non_ws = 0u8
+            } else if in_leading_ws {
+                if b == ' ' {
+                    indent += 1u64
+                } else if b == '\t' {
+                    indent += 4u64
+                } else if b != '\r' {
+                    in_leading_ws = false
+                    first_non_ws = b
+                }
+            }
+        }
+        doc_pos += chunk.len()
+    }
+    if cur_line < lim && !in_leading_ws && first_non_ws != '#' {
+        sig.push(IndentLine { line: cur_line, indent })
+    }
+
+    if sig.len() < 2u64 { return [] }
+
+    let stack: Vec<IndentOpen> = []
+    let out: Vec<FoldRange> = []
+
+    for i in 0u64..sig.len() {
+        let cur = sig[i]
+        while stack.len() > 0u64 {
+            let top_idx = stack.len() - 1u64
+            if stack[top_idx].indent >= cur.indent {
+                let open_start = stack[top_idx].start_line
+                stack.truncate(top_idx)
+                if i > 0u64 {
+                    let end_line = sig[i - 1u64].line
+                    if end_line > open_start {
+                        out.push(FoldRange {
+                            start_line: open_start
+                            end_line
+                            depth: top_idx + 1u64
+                        })
+                    }
+                }
+            } else {
+                break
+            }
+        }
+        if i + 1u64 < sig.len() && sig[i + 1u64].indent > cur.indent {
+            stack.push(IndentOpen { start_line: cur.line, indent: cur.indent })
+        }
+    }
+
+    let last_line = sig[sig.len() - 1u64].line
+    while stack.len() > 0u64 {
+        let top_idx = stack.len() - 1u64
+        let open_start = stack[top_idx].start_line
+        stack.truncate(top_idx)
+        if last_line > open_start {
+            out.push(FoldRange {
+                start_line: open_start
+                end_line: last_line
+                depth: top_idx + 1u64
+            })
+        }
+    }
+
+    out.sort_by { a, b =>
+        if a.start_line < b.start_line {
+            Ordering.Less
+        } else if a.start_line > b.start_line {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    move out
+}
+
+/// Detects all foldable line blocks in `buf` (up to `max_lines`), returning them sorted by
+/// `start_line` ascending with unique `start_line` keys.
+/// For large paged buffers exceeding `max_lines`, returns `[]` immediately so huge files never stall.
+pub fn compute_fold_ranges(
+    buf: bloodpad.buffer.TextBuffer,
+    scope_name: str,
+    max_lines: u64,
+) -> Vec<FoldRange> {
+    if buf.total_lines <= 1u64 || max_lines <= 1u64 { return [] }
+    if buf.is_paged() && buf.total_lines > max_lines { return [] }
+    let lim = if buf.total_lines < max_lines { buf.total_lines } else { max_lines }
+    if is_indent_fold_scope(scope_name) {
+        compute_indent_fold_ranges(buf, lim)
+    } else {
+        compute_brace_fold_ranges(buf, lim)
+    }
+}
+
+/// Looks up the fold range starting at `start_line` in sorted `ranges` via O(log R) binary search.
+pub fn fold_range_at_start(ranges: [FoldRange], start_line: u64) -> Option<FoldRange> {
+    let lo: u64 = 0u64
+    let hi = ranges.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let s = ranges[mid].start_line
+        if s == start_line {
+            return .Some(ranges[mid])
+        } else if s < start_line {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Returns `true` if `start_line` is present in sorted `folded_starts` via O(log F) binary search.
+pub fn is_folded_start(folded_starts: [u64], start_line: u64) -> bool {
+    let lo: u64 = 0u64
+    let hi = folded_starts.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = folded_starts[mid]
+        if v == start_line {
+            return true
+        } else if v < start_line {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+/// Returns the number of lines hidden when the fold starting at `start_line` is collapsed
+/// (`end_line - start_line`), or `0u64` if no fold range starts at `start_line`.
+pub fn hidden_lines_for_start(ranges: [FoldRange], start_line: u64) -> u64 {
+    if fold_range_at_start(ranges, start_line) is .Some(r) {
+        if r.end_line > r.start_line { r.end_line - r.start_line } else { 0u64 }
+    } else {
+        0u64
+    }
+}
+
+/// Compiles sorted `ranges` and active `folded_starts` into minimal, sorted, strictly disjoint,
+/// non-adjacent `HiddenSpan`s with cumulative `prefix_hidden` counts.
+pub fn build_hidden_spans(ranges: [FoldRange], folded_starts: [u64]) -> Vec<HiddenSpan> {
+    if ranges.len() == 0u64 || folded_starts.len() == 0u64 { return [] }
+    let raw: Vec<RawSpan> = Vec.with_capacity(folded_starts.len())
+    for i in 0u64..folded_starts.len() {
+        if fold_range_at_start(ranges, folded_starts[i]) is .Some(r) {
+            if r.end_line > r.start_line {
+                raw.push(RawSpan { lo: r.start_line + 1u64, hi: r.end_line })
+            }
+        }
+    }
+    if raw.len() == 0u64 { return [] }
+
+    raw.sort_by { a, b =>
+        if a.lo < b.lo {
+            Ordering.Less
+        } else if a.lo > b.lo {
+            Ordering.Greater
+        } else if a.hi < b.hi {
+            Ordering.Less
+        } else if a.hi > b.hi {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+
+    let out: Vec<HiddenSpan> = Vec.with_capacity(raw.len())
+    let cur_lo = raw[0].lo
+    let cur_hi = raw[0].hi
+    let acc: u64 = 0u64
+
+    for i in 1u64..raw.len() {
+        let nxt = raw[i]
+        if nxt.lo <= cur_hi || (nxt.lo > 0u64 && nxt.lo - 1u64 == cur_hi) {
+            if nxt.hi > cur_hi {
+                cur_hi = nxt.hi
+            }
+        } else {
+            acc += (cur_hi - cur_lo) + 1u64
+            out.push(HiddenSpan { lo: cur_lo, hi: cur_hi, prefix_hidden: acc })
+            cur_lo = nxt.lo
+            cur_hi = nxt.hi
+        }
+    }
+    acc += (cur_hi - cur_lo) + 1u64
+    out.push(HiddenSpan { lo: cur_lo, hi: cur_hi, prefix_hidden: acc })
+    move out
+}
+
+/// Counts hidden logical lines strictly `< logical_line` in O(log H) time.
+pub fn hidden_count_before(logical_line: u64, hidden: [HiddenSpan]) -> u64 {
+    if hidden.len() == 0u64 || logical_line == 0u64 { return 0u64 }
+    let lo: u64 = 0u64
+    let hi = hidden.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if hidden[mid].hi < logical_line {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let before: u64 = if lo > 0u64 { hidden[lo - 1u64].prefix_hidden } else { 0u64 }
+    if lo < hidden.len() && logical_line > hidden[lo].lo {
+        before + (logical_line - hidden[lo].lo)
+    } else {
+        before
+    }
+}
+
+/// Returns the number of visible lines in a document of `total_lines` logical lines
+/// (clamped to at least `1u64` whenever `total_lines >= 1u64`).
+pub fn visible_line_count(total_lines: u64, hidden: [HiddenSpan]) -> u64 {
+    if total_lines == 0u64 { return 0u64 }
+    let hid = hidden_count_before(total_lines, hidden)
+    if total_lines > hid { total_lines - hid } else { 1u64 }
+}
+
+/// Returns `true` if logical `line` is hidden inside any span in `hidden` in O(log H) time.
+pub fn is_line_hidden(line: u64, hidden: [HiddenSpan]) -> bool {
+    let lo: u64 = 0u64
+    let hi = hidden.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let sp = hidden[mid]
+        if line < sp.lo {
+            hi = mid
+        } else if line > sp.hi {
+            lo = mid + 1u64
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// Maps a 0-based `logical_line` to its 0-based visible row index in O(log H) time.
+/// If `logical_line` lies inside a hidden span `[lo, hi]`, snaps to the visible row of its
+/// fold header line `lo - 1u64`.
+pub fn logical_to_visible(logical_line: u64, hidden: [HiddenSpan]) -> u64 {
+    if hidden.len() == 0u64 { return logical_line }
+    let lo: u64 = 0u64
+    let hi = hidden.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if hidden[mid].hi < logical_line {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let before: u64 = if lo > 0u64 { hidden[lo - 1u64].prefix_hidden } else { 0u64 }
+    if lo < hidden.len() && logical_line >= hidden[lo].lo {
+        let header: u64 = if hidden[lo].lo > 0u64 { hidden[lo].lo - 1u64 } else { 0u64 }
+        return if header >= before { header - before } else { 0u64 }
+    }
+    if logical_line >= before { logical_line - before } else { 0u64 }
+}
+
+/// Maps a 0-based `visible_line` to its unique unhidden 0-based logical line in O(log H) time,
+/// clamped to the document's visible range.
+pub fn visible_to_logical(visible_line: u64, total_lines: u64, hidden: [HiddenSpan]) -> u64 {
+    if total_lines == 0u64 { return 0u64 }
+    let max_logical = total_lines - 1u64
+    if hidden.len() == 0u64 {
+        return if visible_line > max_logical { max_logical } else { visible_line }
+    }
+    let vis_count = visible_line_count(total_lines, hidden)
+    let clamped_vis = if visible_line >= vis_count { vis_count - 1u64 } else { visible_line }
+
+    let lo: u64 = 0u64
+    let hi = hidden.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let prev_hid: u64 = if mid > 0u64 { hidden[mid - 1u64].prefix_hidden } else { 0u64 }
+        let after_vis: u64 = if hidden[mid].lo >= prev_hid { hidden[mid].lo - prev_hid } else { 0u64 }
+        if after_vis <= clamped_vis {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let hid: u64 = if lo > 0u64 { hidden[lo - 1u64].prefix_hidden } else { 0u64 }
+    let logical = clamped_vis + hid
+    if logical > max_logical { max_logical } else { logical }
+}
+
+/// Advances from logical `line` to the next visible logical line in O(log H) time,
+/// staying at the last visible line when already at or beyond the end.
+pub fn next_visible_line(line: u64, total_lines: u64, hidden: [HiddenSpan]) -> u64 {
+    if total_lines == 0u64 { return 0u64 }
+    let last_logical = total_lines - 1u64
+    let cur = if line > last_logical { last_logical } else { line }
+    if hidden.len() == 0u64 {
+        return if cur < last_logical { cur + 1u64 } else { last_logical }
+    }
+    let vis_count = visible_line_count(total_lines, hidden)
+    let cur_vis = logical_to_visible(cur, hidden)
+    let next_vis = if cur_vis + 1u64 < vis_count { cur_vis + 1u64 } else { vis_count - 1u64 }
+    visible_to_logical(next_vis, total_lines, hidden)
+}
+
+/// Moves backward from logical `line` to the previous visible logical line in O(log H) time,
+/// clamping at `0u64`.
+pub fn prev_visible_line(line: u64, hidden: [HiddenSpan]) -> u64 {
+    if line == 0u64 { return 0u64 }
+    let cand = line - 1u64
+    let lo: u64 = 0u64
+    let hi = hidden.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let sp = hidden[mid]
+        if cand < sp.lo {
+            hi = mid
+        } else if cand > sp.hi {
+            lo = mid + 1u64
+        } else {
+            return if sp.lo > 0u64 { sp.lo - 1u64 } else { 0u64 }
+        }
+    }
+    cand
+}
+
+/// Toggles the fold starting at `line` — or, if none starts at `line`, the innermost fold
+/// range enclosing `line` (`r.start_line <= line && line <= r.end_line`).
+/// Keeps `folded_starts` sorted ascending and returns `.Some(target_start_line)` if toggled,
+/// or `.None` if no foldable block covers `line`.
+pub fn toggle_fold_at_line(
+    mut folded_starts: Vec<u64>,
+    ranges: [FoldRange],
+    line: u64,
+) -> Option<u64> {
+    if ranges.len() == 0u64 { return .None }
+
+    let target_opt: Option<u64> = if fold_range_at_start(ranges, line) is .Some(r) {
+        .Some(r.start_line)
+    } else {
+        // Find upper bound of ranges with start_line <= line, then scan backward for
+        // the innermost (largest start_line) range enclosing `line`.
+        let lo: u64 = 0u64
+        let hi = ranges.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if ranges[mid].start_line <= line {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+        let found: Option<u64> = .None
+        let idx = lo
+        while idx > 0u64 {
+            idx -= 1u64
+            let r = ranges[idx]
+            if r.start_line <= line && line <= r.end_line {
+                found = .Some(r.start_line)
+                break
+            }
+        }
+        found
+    }
+
+    let .Some(target) = target_opt else { return .None }
+
+    // Binary search sorted `folded_starts` to remove or insert `target` in place.
+    let lo: u64 = 0u64
+    let hi = folded_starts.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = folded_starts[mid]
+        if v == target {
+            let j = mid
+            while j + 1u64 < folded_starts.len() {
+                folded_starts[j] = folded_starts[j + 1u64]
+                j += 1u64
+            }
+            folded_starts.truncate(folded_starts.len() - 1u64)
+            return .Some(target)
+        } else if v < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+
+    folded_starts.push(target)
+    let j = folded_starts.len() - 1u64
+    while j > lo {
+        folded_starts[j] = folded_starts[j - 1u64]
+        j -= 1u64
+    }
+    folded_starts[lo] = target
+    .Some(target)
+}
+
+/// Deduplicates and sorts `xs` in place when out of order.
+priv fn normalize_sorted_starts(mut xs: Vec<u64>) {
+    if xs.len() <= 1u64 { return }
+    let sorted = for i in 1u64..xs.len() {
+        if xs[i] <= xs[i - 1u64] {
+            break false
+        }
+    } else {
+        true
+    }
+    if sorted { return }
+    xs.sort()
+    let w: u64 = 1u64
+    for i in 1u64..xs.len() {
+        if xs[i] != xs[w - 1u64] {
+            xs[w] = xs[i]
+            w += 1u64
+        }
+    }
+    xs.truncate(w)
+}
+
+/// Returns the sorted `start_line` of every foldable range in `ranges`.
+pub fn fold_all(ranges: [FoldRange]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(ranges.len())
+    for i in 0u64..ranges.len() {
+        let r = ranges[i]
+        if r.end_line > r.start_line {
+            out.push(r.start_line)
+        }
+    }
+    normalize_sorted_starts(mut out)
+    move out
+}
+
+/// Returns the sorted `start_line` of every foldable range in `ranges` with `depth >= level`
+/// (for `level >= 1u64`; returns `[]` when `level == 0u64`).
+pub fn fold_level(ranges: [FoldRange], level: u64) -> Vec<u64> {
+    if level == 0u64 { return [] }
+    let out: Vec<u64> = Vec.with_capacity(ranges.len())
+    for i in 0u64..ranges.len() {
+        let r = ranges[i]
+        if r.end_line > r.start_line && r.depth >= level {
+            out.push(r.start_line)
+        }
+    }
+    normalize_sorted_starts(mut out)
+    move out
+}
+
+/// Removes every folded start from `folded_starts` whose hidden interior `[s + 1, e]`
+/// intersects `[lo_line, hi_line]` (inclusive). Returns `true` if any fold was unfolded.
+pub fn unfold_intersecting(
+    mut folded_starts: Vec<u64>,
+    ranges: [FoldRange],
+    lo_line: u64,
+    hi_line: u64,
+) -> bool {
+    if folded_starts.len() == 0u64 || ranges.len() == 0u64 { return false }
+    let a = if lo_line <= hi_line { lo_line } else { hi_line }
+    let b = if lo_line <= hi_line { hi_line } else { lo_line }
+
+    let write_idx: u64 = 0u64
+    let removed = false
+    for i in 0u64..folded_starts.len() {
+        let s = folded_starts[i]
+        let touches = false
+        if fold_range_at_start(ranges, s) is .Some(r) {
+            touches = r.end_line > r.start_line && a <= r.end_line && b > r.start_line
+        }
+        if touches {
+            removed = true
+        } else {
+            folded_starts[write_idx] = s
+            write_idx += 1u64
+        }
+    }
+    if removed {
+        folded_starts.truncate(write_idx)
+    }
+    removed
+}
+
+/// Removes every folded start from `folded_starts` whose hidden interior `(s + 1)..=e`
+/// contains `line` (editing the header line `s == line` stays folded).
+/// Returns `true` if any fold was unfolded.
+pub fn unfold_containing(
+    mut folded_starts: Vec<u64>,
+    ranges: [FoldRange],
+    line: u64,
+) -> bool {
+    unfold_intersecting(mut folded_starts, ranges, line, line)
+}

@@ -1,0 +1,1626 @@
+namespace bloodpad.buffer
+
+/// Threshold above which files open in lazy paged mode (4 MiB).
+pub const LARGE_FILE_THRESHOLD: u64 = 4_194_304u64
+
+/// Size of each paged file block in bytes (64 KiB).
+pub const PAGE_SIZE: u64 = 65_536u64
+
+/// Maximum resident pages per paged buffer (32 × 64 KiB = 2 MiB max RAM).
+pub const MAX_CACHED_PAGES: u64 = 32u64
+
+/// Sparse newline checkpoint stride (one checkpoint every 512 newlines).
+pub const CHECKPOINT_STRIDE: u64 = 512u64
+
+/// Line-ending convention detected or selected for a document.
+@derive(Copy, Eq, Show)
+pub enum EolMode {
+    Lf
+    CrLf
+    Cr
+}
+
+pub fn EolMode.label(m: EolMode) -> str {
+    match m {
+        .Lf => "LF"
+        .CrLf => "CRLF"
+        .Cr => "CR"
+    }
+}
+
+pub fn EolMode.bytes(m: EolMode) -> str {
+    match m {
+        .Lf => "\n"
+        .CrLf => "\r\n"
+        .Cr => "\r"
+    }
+}
+
+/// Which backing store a piece references.
+@derive(Copy, Eq, Show)
+pub enum PieceSource {
+    Original
+    Add
+}
+
+/// One contiguous byte span in the piece table.
+@derive(Copy, Eq, Show)
+pub struct Piece {
+    pub source: PieceSource
+    pub start: u64
+    pub len: u64
+    pub newlines: u64
+}
+
+/// One 64 KiB page cached from a large file on disk.
+pub struct PageEntry {
+    pub page_idx: u64
+    pub data: Vec<u8>
+    pub last_used: u64
+}
+
+/// Backing store for the immutable original document bytes.
+pub enum OriginalStore {
+    InMemory {
+        bytes: Vec<u8>
+    }
+    PagedFile {
+        path: str
+        file_len: u64
+        page_size: u64
+        cache: Vec<PageEntry>
+        clock: u64
+    }
+}
+
+/// One reversible edit recorded on the undo/redo stack.
+pub struct UndoEntry {
+    pub offset: u64
+    pub deleted: Vec<u8>
+    pub inserted: Vec<u8>
+    pub cursor_before: u64
+    pub cursor_after: u64
+}
+
+/// Search options matching Notepad++ Find & Replace controls.
+@derive(Copy, Eq, Show)
+pub struct SearchOptions {
+    pub case_sensitive: bool = false
+    pub whole_word: bool = false
+    pub use_regex: bool = false
+    pub use_extended: bool = false
+}
+
+/// One match hit in the buffer.
+@derive(Copy, Eq, Show)
+pub struct SearchHit {
+    pub start: u64
+    pub end: u64
+    pub line: u64
+    pub col: u64
+}
+
+/// Result of a buffer search (possibly capped for huge files).
+pub struct SearchResult {
+    pub hits: Vec<SearchHit>
+    pub truncated: bool
+    pub error: str
+}
+
+/// Piece-table text buffer supporting both eager in-memory editing and
+/// constant-RAM paged editing of multi-hundred-MB files.
+pub struct TextBuffer {
+    pub original: OriginalStore
+    /// Sparse byte offsets of every `CHECKPOINT_STRIDE`-th `\n` in `original`
+    /// (`orig_checkpoints[k]` is byte offset right AFTER the `(k+1)*CHECKPOINT_STRIDE`-th `\n`).
+    pub orig_checkpoints: Vec<u64>
+    pub add_buf: Vec<u8>
+    pub pieces: Vec<Piece>
+    pub total_bytes: u64
+    pub total_lines: u64
+    pub eol: EolMode
+    pub encoding: bloodpad.encoding.TextEncoding = bloodpad.encoding.TextEncoding.Utf8
+    pub has_bom: bool
+    pub dirty: bool
+    pub rev: u64
+    pub undo_stack: Vec<UndoEntry>
+    pub redo_stack: Vec<UndoEntry>
+}
+
+/// Counts `\n` bytes in a byte slice.
+pub fn count_newlines(data: [u8]) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..data.len() {
+        if data[i] == 10u8 {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Detects the dominant line ending in a byte sample.
+pub fn detect_eol(sample: [u8]) -> EolMode {
+    let crlf: u64 = 0u64
+    let lf: u64 = 0u64
+    let cr: u64 = 0u64
+    let i: u64 = 0u64
+    let lim = if sample.len() > 8192u64 { 8192u64 } else { sample.len() }
+    while i < lim {
+        let b = sample[i]
+        if b == 13u8 {
+            if i + 1u64 < lim && sample[i + 1u64] == 10u8 {
+                crlf += 1u64
+                i += 2u64
+            } else {
+                cr += 1u64
+                i += 1u64
+            }
+        } else if b == 10u8 {
+            lf += 1u64
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    if crlf > lf && crlf >= cr {
+        .CrLf
+    } else if cr > lf && cr > crlf {
+        .Cr
+    } else {
+        .Lf
+    }
+}
+
+/// Decodes arbitrary bytes into valid UTF-8, replacing invalid byte sequences with U+FFFD.
+pub fn bytes_to_utf8_lossy(data: [u8]) -> str {
+    if data.len() == 0u64 { return "" }
+    let strict: Option<str> = try {
+        .Some(std.text.from_utf8_slice(data)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if strict is .Some(s) {
+        return move s
+    }
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let i: u64 = 0u64
+    let n = data.len()
+    while i < n {
+        let b0 = data[i]
+        if b0 < 0x80u8 {
+            out.push_byte(b0)
+            i += 1u64
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 && i + 1u64 < n {
+            let b1 = data[i + 1u64]
+            if (b1 & 0xC0u8) == 0x80u8 {
+                out.push_byte(b0)
+                out.push_byte(b1)
+                i += 2u64
+            } else {
+                out.push_str("\u{FFFD}")
+                i += 1u64
+            }
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 && i + 2u64 < n {
+            let b1 = data[i + 1u64]
+            let b2 = data[i + 2u64]
+            if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+                let s: Option<str> = try {
+                    .Some(std.text.from_utf8_slice(data[i..(i + 3u64)])?)
+                } catch {
+                    std.Malformed { .. } => .None
+                }
+                if s is .Some(ok3) {
+                    out.push_str(ok3)
+                    i += 3u64
+                } else {
+                    out.push_str("\u{FFFD}")
+                    i += 1u64
+                }
+            } else {
+                out.push_str("\u{FFFD}")
+                i += 1u64
+            }
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 && i + 3u64 < n {
+            let s: Option<str> = try {
+                .Some(std.text.from_utf8_slice(data[i..(i + 4u64)])?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            if s is .Some(ok4) {
+                out.push_str(ok4)
+                i += 4u64
+            } else {
+                out.push_str("\u{FFFD}")
+                i += 1u64
+            }
+        } else {
+            out.push_str("\u{FFFD}")
+            i += 1u64
+        }
+    }
+    let fin: Option<str> = try {
+        .Some(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    fin ?? "\u{FFFD}"
+}
+
+/// Builds sparse newline checkpoints over an in-memory byte slice.
+priv fn build_checkpoints_mem(data: [u8]) -> (Vec<u64>, u64) {
+    let cps: Vec<u64> = []
+    let nl: u64 = 0u64
+    for i in 0u64..data.len() {
+        if data[i] == 10u8 {
+            nl += 1u64
+            if nl % CHECKPOINT_STRIDE == 0u64 {
+                cps.push(i + 1u64)
+            }
+        }
+    }
+    (move cps, nl)
+}
+
+/// Creates an empty in-memory buffer.
+pub fn TextBuffer.empty() -> TextBuffer {
+    TextBuffer {
+        original: .InMemory { bytes: [] }
+        orig_checkpoints: []
+        add_buf: []
+        pieces: []
+        total_bytes: 0u64
+        total_lines: 1u64
+        eol: .Lf
+        has_bom: false
+        dirty: false
+        rev: 0u64
+        undo_stack: []
+        redo_stack: []
+    }
+}
+
+/// Creates an in-memory buffer from a UTF-8 string.
+pub fn TextBuffer.from_str(text: str) -> TextBuffer {
+    let raw = std.bytes.of_str(text)
+    TextBuffer.from_bytes(move raw)
+}
+
+/// Creates an in-memory buffer from raw bytes, automatically detecting & decoding
+/// UTF-8, UTF-8 BOM, UTF-16 LE/BE, Windows-1252, and ISO-8859-1 into clean internal UTF-8.
+pub fn TextBuffer.from_bytes(move raw: Vec<u8>) -> TextBuffer {
+    let enc = bloodpad.encoding.detect_encoding(raw.view_of())
+    TextBuffer.from_bytes_with_encoding(move raw, enc)
+}
+
+/// Creates an in-memory buffer from raw bytes decoded with an explicit `TextEncoding`.
+pub fn TextBuffer.from_bytes_with_encoding(move raw: Vec<u8>, enc: bloodpad.encoding.TextEncoding) -> TextBuffer {
+    let utf8_bytes = if enc is .Utf8 {
+        move raw
+    } else {
+        bloodpad.encoding.decode_to_utf8(raw.view_of(), enc)
+    }
+    let has_bom = enc is .Utf8Bom
+    let eol = detect_eol(utf8_bytes.view_of())
+    let (cps, nl) = build_checkpoints_mem(utf8_bytes.view_of())
+    let len = utf8_bytes.len()
+    let pieces: Vec<Piece> = []
+    if len > 0u64 {
+        pieces.push(Piece {
+            source: .Original
+            start: 0u64
+            len
+            newlines: nl
+        })
+    }
+    TextBuffer {
+        original: .InMemory { bytes: move utf8_bytes }
+        orig_checkpoints: move cps
+        add_buf: []
+        pieces: move pieces
+        total_bytes: len
+        total_lines: nl + 1u64
+        eol
+        encoding: enc
+        has_bom
+        dirty: false
+        rev: 0u64
+        undo_stack: []
+        redo_stack: []
+    }
+}
+
+/// Opens a file from disk decoded explicitly with `enc` (for `Reload with Encoding`).
+pub fn TextBuffer.open_file_with_encoding(path: str, enc: bloodpad.encoding.TextEncoding) -> TextBuffer
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let raw = std.sys.Fs.read(path)?
+    TextBuffer.from_bytes_with_encoding(move raw, enc)
+}
+
+/// Opens a file from disk, automatically choosing lazy paged mode above `LARGE_FILE_THRESHOLD`.
+pub fn TextBuffer.open_file(path: str) -> TextBuffer needs { std.sys.Fs } fails { std.sys.IoError } {
+    TextBuffer.open_file_with_threshold(path, LARGE_FILE_THRESHOLD)?
+}
+
+/// Opens a file from disk with a custom paged-mode threshold (useful for tests and benchmarks).
+pub fn TextBuffer.open_file_with_threshold(path: str, threshold_bytes: u64) -> TextBuffer
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let st = std.sys.Fs.lstat(path)?
+    let file_len = st.len
+    if file_len <= threshold_bytes {
+        let raw = std.sys.Fs.read(path)?
+        return TextBuffer.from_bytes(move raw)
+    }
+
+    // Large-file streaming pass: compute exact newline count, sparse checkpoints,
+    // EOL/BOM detection, and seed the first page in the LRU cache — constant RAM!
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let cps: Vec<u64> = []
+    let nl: u64 = 0u64
+    let off: u64 = 0u64
+    let chunk_sz: u64 = 262_144u64
+    let eol: EolMode = .Lf
+    let has_bom = false
+    let cache: Vec<PageEntry> = []
+    let buf = std.bytes.Bytes.with_capacity(chunk_sz)
+
+    while off < file_len {
+        let want = if file_len - off < chunk_sz { file_len - off } else { chunk_sz }
+        buf.clear()
+        let got = std.sys.Fs.read_at(fd, off, want, mut buf)?
+        if got == 0u64 { break }
+        let view = buf.view_of()
+        if off == 0u64 {
+            has_bom = got >= 3u64 && view[0] == 0xEFu8 && view[1] == 0xBBu8 && view[2] == 0xBFu8
+            eol = detect_eol(view)
+            // Seed page 0 into LRU cache so the initial viewport renders immediately.
+            let p0_len = if got < PAGE_SIZE { got } else { PAGE_SIZE }
+            let p0: Vec<u8> = Vec.with_capacity(p0_len)
+            for k in 0u64..p0_len {
+                p0.push(view[k])
+            }
+            cache.push(PageEntry { page_idx: 0u64, data: move p0, last_used: 1u64 })
+        }
+        for k in 0u64..got {
+            if view[k] == 10u8 {
+                nl += 1u64
+                if nl % CHECKPOINT_STRIDE == 0u64 {
+                    cps.push(off + k + 1u64)
+                }
+            }
+        }
+        off += got
+    }
+
+    let pieces: Vec<Piece> = []
+    if file_len > 0u64 {
+        pieces.push(Piece {
+            source: .Original
+            start: 0u64
+            len: file_len
+            newlines: nl
+        })
+    }
+
+    TextBuffer {
+        original: .PagedFile {
+            path: path.clone()
+            file_len
+            page_size: PAGE_SIZE
+            cache: move cache
+            clock: 1u64
+        }
+        orig_checkpoints: move cps
+        add_buf: []
+        pieces: move pieces
+        total_bytes: file_len
+        total_lines: nl + 1u64
+        eol
+        has_bom
+        dirty: false
+        rev: 0u64
+        undo_stack: []
+        redo_stack: []
+    }
+}
+
+/// Returns true if the buffer is backed by a lazy paged file on disk.
+pub fn TextBuffer.is_paged(b: TextBuffer) -> bool {
+    b.original is .PagedFile
+}
+
+/// Returns the number of cached 64 KiB pages currently resident in memory.
+pub fn TextBuffer.cached_pages(b: TextBuffer) -> u64 {
+    match b.original {
+        .InMemory { .. } => 0u64
+        .PagedFile { cache, .. } => cache.len()
+    }
+}
+
+/// Ensures all paged blocks overlapping original byte range `[orig_start, orig_end)` are loaded in LRU cache.
+/// Returns `true` if any new pages were fetched from disk (returns `false` immediately on cache hit).
+pub fn TextBuffer.prefetch_original_range(mut b: TextBuffer, orig_start: u64, orig_end: u64) -> bool needs { std.sys.Fs } {
+    match b.original {
+        .InMemory { .. } => false
+        .PagedFile { path, file_len, page_size, cache, clock } => {
+            if orig_start >= file_len || orig_end <= orig_start { return false }
+            let clamped_end = if orig_end > file_len { file_len } else { orig_end }
+            let first_pg = orig_start / page_size
+            let last_pg = (clamped_end - 1u64) / page_size
+            let max_pg = if last_pg - first_pg >= MAX_CACHED_PAGES {
+                first_pg + MAX_CACHED_PAGES - 1u64
+            } else {
+                last_pg
+            }
+            let missing: Vec<u64> = []
+            let pg = first_pg
+            while pg <= max_pg {
+                let found = for ci in 0u64..cache.len() {
+                    if cache[ci].page_idx == pg {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !found {
+                    missing.push(pg)
+                }
+                pg += 1u64
+            }
+            if missing.len() == 0u64 { return false }
+
+            let open_res = try {
+                let fd = std.sys.Fs.open(path, .Read)?
+                defer std.sys.Fs.close_quiet(move fd)
+                let loaded: Vec<PageEntry> = []
+                for mi in 0u64..missing.len() {
+                    let p = missing[mi]
+                    let at = p * page_size
+                    if at < file_len {
+                        let want = if file_len - at < page_size { file_len - at } else { page_size }
+                        let data = std.sys.Fs.read_exact_at(fd, at, want)?
+                        loaded.push(PageEntry { page_idx: p, data: move data, last_used: 0u64 })
+                    }
+                }
+                loaded
+            } catch {
+                std.sys.IoError { .. } => []
+            }
+
+            // Merge loaded pages into LRU cache, evicting oldest if needed.
+            let new_cache = cache.clone()
+            let new_clock = clock
+            for li in 0u64..open_res.len() {
+                new_clock += 1u64
+                let entry = PageEntry {
+                    page_idx: open_res[li].page_idx
+                    data: open_res[li].data.clone()
+                    last_used: new_clock
+                }
+                if new_cache.len() >= MAX_CACHED_PAGES {
+                    let victim: u64 = 0u64
+                    let best_age = new_cache[0].last_used
+                    for ci in 1u64..new_cache.len() {
+                        if new_cache[ci].last_used < best_age {
+                            best_age = new_cache[ci].last_used
+                            victim = ci
+                        }
+                    }
+                    new_cache[victim] = move entry
+                } else {
+                    new_cache.push(move entry)
+                }
+            }
+            b.original = .PagedFile {
+                path: path.clone()
+                file_len
+                page_size
+                cache: move new_cache
+                clock: new_clock
+            }
+            open_res.len() > 0u64
+        }
+    }
+}
+
+/// Reads one byte from original storage using only in-memory bytes or cached pages (zero syscalls).
+priv fn TextBuffer.orig_byte_cached(b: TextBuffer, orig_off: u64) -> Option<u8> {
+    match b.original {
+        .InMemory { bytes } => {
+            if orig_off < bytes.len() { .Some(bytes[orig_off]) } else { .None }
+        }
+        .PagedFile { file_len, page_size, cache, .. } => {
+            if orig_off >= file_len { return .None }
+            let pg = orig_off / page_size
+            let in_pg = orig_off % page_size
+            for ci in 0u64..cache.len() {
+                if cache[ci].page_idx == pg {
+                    if in_pg < cache[ci].data.len() {
+                        return .Some(cache[ci].data[in_pg])
+                    }
+                    return .None
+                }
+            }
+            .None
+        }
+    }
+}
+
+/// Reads a slice `[start, start+len)` from original storage using only cached/in-memory bytes.
+priv fn TextBuffer.append_orig_cached(b: TextBuffer, orig_start: u64, len: u64, mut out: Vec<u8>) {
+    if len == 0u64 { return }
+    match b.original {
+        .InMemory { bytes } => {
+            let end = if orig_start + len > bytes.len() { bytes.len() } else { orig_start + len }
+            let i = orig_start
+            while i < end {
+                out.push(bytes[i])
+                i += 1u64
+            }
+        }
+        .PagedFile { file_len, page_size, cache, .. } => {
+            let end = if orig_start + len > file_len { file_len } else { orig_start + len }
+            let pos = orig_start
+            while pos < end {
+                let pg = pos / page_size
+                let in_pg = pos % page_size
+                let pg_end = (pg + 1u64) * page_size
+                let take_end = if end < pg_end { end } else { pg_end }
+                let take_len = take_end - pos
+                let found_idx: u64 = cache.len()
+                for ci in 0u64..cache.len() {
+                    if cache[ci].page_idx == pg {
+                        found_idx = ci
+                        break
+                    }
+                }
+                if found_idx < cache.len() {
+                    let data = cache[found_idx].data.view_of()
+                    let k: u64 = 0u64
+                    while k < take_len && in_pg + k < data.len() {
+                        out.push(data[in_pg + k])
+                        k += 1u64
+                    }
+                } else {
+                    for _ in 0u64..take_len {
+                        out.push(32u8)
+                    }
+                }
+                pos = take_end
+            }
+        }
+    }
+}
+
+/// Reads bytes `[doc_start, doc_start + len)` from the piece table using only in-memory/cached pages.
+pub fn TextBuffer.read_range_cached(b: TextBuffer, doc_start: u64, len: u64) -> Vec<u8> {
+    if len == 0u64 || doc_start >= b.total_bytes { return [] }
+    let want_end = if doc_start + len > b.total_bytes { b.total_bytes } else { doc_start + len }
+    let out: Vec<u8> = Vec.with_capacity(want_end - doc_start)
+    let cur: u64 = 0u64
+    for pi in 0u64..b.pieces.len() {
+        let p = b.pieces[pi]
+        let p_end = cur + p.len
+        if p_end <= doc_start {
+            cur = p_end
+            continue
+        }
+        if cur >= want_end {
+            break
+        }
+        let lo = if doc_start > cur { doc_start - cur } else { 0u64 }
+        let hi = if want_end < p_end { want_end - cur } else { p.len }
+        let take = hi - lo
+        match p.source {
+            .Original => b.append_orig_cached(p.start + lo, take, mut out)
+            .Add => {
+                let s = p.start + lo
+                for k in 0u64..take {
+                    if s + k < b.add_buf.len() {
+                        out.push(b.add_buf[s + k])
+                    }
+                }
+            }
+        }
+        cur = p_end
+    }
+    move out
+}
+
+/// Reads bytes `[doc_start, doc_start + len)`, transparently prefetching paged blocks from disk if needed.
+pub fn TextBuffer.read_range(mut b: TextBuffer, doc_start: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } {
+    if len == 0u64 || doc_start >= b.total_bytes { return [] }
+    let want_end = if doc_start + len > b.total_bytes { b.total_bytes } else { doc_start + len }
+    if b.is_paged() {
+        let cur: u64 = 0u64
+        for pi in 0u64..b.pieces.len() {
+            let p = b.pieces[pi]
+            let p_end = cur + p.len
+            if p_end <= doc_start {
+                cur = p_end
+                continue
+            }
+            if cur >= want_end { break }
+            if p.source is .Original {
+                let lo = if doc_start > cur { doc_start - cur } else { 0u64 }
+                let hi = if want_end < p_end { want_end - cur } else { p.len }
+                let _ = b.prefetch_original_range(p.start + lo, p.start + hi)
+            }
+            cur = p_end
+        }
+    }
+    b.read_range_cached(doc_start, want_end - doc_start)
+}
+
+/// Finds the byte offset of the `nth` (1-based) `\n` inside `orig[orig_start .. orig_start + len]`
+/// using sparse checkpoints + cached bytes (returns offset right AFTER that `\n`).
+priv fn TextBuffer.find_nth_nl_in_orig_cached(b: TextBuffer, orig_start: u64, orig_len: u64, nth: u64) -> u64 {
+    let orig_end = orig_start + orig_len
+    if nth == 0u64 { return orig_start }
+    let scan_from = orig_start
+    let remaining = nth
+    if orig_start == 0u64 && nth >= CHECKPOINT_STRIDE {
+        let cp_idx = (nth / CHECKPOINT_STRIDE) - 1u64
+        if cp_idx < b.orig_checkpoints.len() {
+            let cp_off = b.orig_checkpoints[cp_idx]
+            if cp_off <= orig_end {
+                scan_from = cp_off
+                remaining = nth % CHECKPOINT_STRIDE
+                if remaining == 0u64 {
+                    return cp_off
+                }
+            }
+        }
+    } else if b.orig_checkpoints.len() > 0u64 && remaining > CHECKPOINT_STRIDE {
+        let lo: u64 = 0u64
+        let hi = b.orig_checkpoints.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if b.orig_checkpoints[mid] <= orig_start {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+        if lo > 0u64 && b.orig_checkpoints[lo - 1u64] == orig_start {
+            let jump = remaining / CHECKPOINT_STRIDE
+            let target_cp = (lo - 1u64) + jump
+            if target_cp < b.orig_checkpoints.len() && b.orig_checkpoints[target_cp] <= orig_end {
+                scan_from = b.orig_checkpoints[target_cp]
+                remaining = remaining % CHECKPOINT_STRIDE
+                if remaining == 0u64 {
+                    return scan_from
+                }
+            }
+        }
+    }
+
+    // Fast page-at-a-time scan (avoids per-byte LRU cache lookup overhead!).
+    let pos = scan_from
+    match b.original {
+        .InMemory { bytes } => {
+            let lim = if orig_end < bytes.len() { orig_end } else { bytes.len() }
+            while pos < lim && remaining > 0u64 {
+                if bytes[pos] == 10u8 {
+                    remaining -= 1u64
+                    if remaining == 0u64 { return pos + 1u64 }
+                }
+                pos += 1u64
+            }
+        }
+        .PagedFile { file_len, page_size, cache, .. } => {
+            let lim = if orig_end < file_len { orig_end } else { file_len }
+            while pos < lim && remaining > 0u64 {
+                let pg = pos / page_size
+                let in_pg = pos % page_size
+                let found_idx: u64 = cache.len()
+                for ci in 0u64..cache.len() {
+                    if cache[ci].page_idx == pg {
+                        found_idx = ci
+                        break
+                    }
+                }
+                if found_idx >= cache.len() { break }
+                let data = cache[found_idx].data.view_of()
+                let pg_base = pg * page_size
+                let max_k = if lim - pg_base < data.len() { lim - pg_base } else { data.len() }
+                let k = in_pg
+                while k < max_k {
+                    if data[k] == 10u8 {
+                        remaining -= 1u64
+                        if remaining == 0u64 { return pg_base + k + 1u64 }
+                    }
+                    k += 1u64
+                }
+                pos = pg_base + max_k
+                if max_k == 0u64 { break }
+            }
+        }
+    }
+    orig_end
+}
+
+/// Ensures pages needed to resolve `line_idx` and the next `viewport_lines` are resident in the LRU cache.
+/// Returns `true` if any new pages had to be fetched from disk.
+pub fn TextBuffer.prefetch_viewport(mut b: TextBuffer, first_line: u64, viewport_lines: u64) -> bool needs { std.sys.Fs } {
+    if !b.is_paged() { return false }
+    let target_nl = first_line
+    let orig_hint: u64 = 0u64
+    if target_nl >= CHECKPOINT_STRIDE && b.orig_checkpoints.len() > 0u64 {
+        let cp_idx = (target_nl / CHECKPOINT_STRIDE) - 1u64
+        let clamped = if cp_idx < b.orig_checkpoints.len() { cp_idx } else { b.orig_checkpoints.len() - 1u64 }
+        orig_hint = b.orig_checkpoints[clamped]
+    }
+    let win_start = if orig_hint >= PAGE_SIZE { orig_hint - PAGE_SIZE } else { 0u64 }
+    let approx_bytes = (viewport_lines + CHECKPOINT_STRIDE) * 160u64
+    let win_len = if approx_bytes < 4u64 * PAGE_SIZE { 4u64 * PAGE_SIZE } else { approx_bytes }
+    let fetched1 = b.prefetch_original_range(win_start, orig_hint + win_len)
+
+    let doc_start = b.line_start_offset(first_line)
+    let doc_span = (viewport_lines + 32u64) * 256u64
+    let want_end = if doc_start + doc_span > b.total_bytes { b.total_bytes } else { doc_start + doc_span }
+    let fetched2 = false
+    let cur: u64 = 0u64
+    for pi in 0u64..b.pieces.len() {
+        let p = b.pieces[pi]
+        let p_end = cur + p.len
+        if p_end <= doc_start {
+            cur = p_end
+            continue
+        }
+        if cur >= want_end { break }
+        if p.source is .Original {
+            let lo = if doc_start > cur { doc_start - cur } else { 0u64 }
+            let hi = if want_end < p_end { want_end - cur } else { p.len }
+            if b.prefetch_original_range(p.start + lo, p.start + hi) {
+                fetched2 = true
+            }
+        }
+        cur = p_end
+    }
+    fetched1 || fetched2
+}
+
+/// Reads `count` consecutive lines starting at `first_line` in a single contiguous cached pass,
+/// returning `(byte_start, line_text)` pairs with O(1) checkpoint lookup (100x faster than per-line calls!).
+pub fn TextBuffer.read_lines_batch(b: TextBuffer, first_line: u64, count: u64) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = Vec.with_capacity(count)
+    if count == 0u64 || first_line >= b.total_lines { return move out }
+    let avail = b.total_lines - first_line
+    let want = if count < avail { count } else { avail }
+    let start_off = b.line_start_offset(first_line)
+    // Read a generous contiguous window covering `want` lines in ONE pass.
+    let est_bytes = want * 256u64 + 4096u64
+    let chunk = b.read_range_cached(start_off, est_bytes)
+    let bytes = chunk.view_of()
+    let pos: u64 = 0u64
+    let produced: u64 = 0u64
+    while produced < want && pos <= bytes.len() {
+        let line_begin = pos
+        let found_nl = false
+        while pos < bytes.len() {
+            if bytes[pos] == 10u8 {
+                found_nl = true
+                break
+            }
+            pos += 1u64
+        }
+        if !found_nl && start_off + pos < b.total_bytes {
+            // Very long line exceeded initial batch window; fall back cleanly for remaining lines.
+            let ln = first_line + produced
+            let (ls, _) = b.line_byte_bounds(ln)
+            out.push((ls, b.line_text(ln)))
+            produced += 1u64
+            while produced < want {
+                let ln2 = first_line + produced
+                let (ls2, _) = b.line_byte_bounds(ln2)
+                out.push((ls2, b.line_text(ln2)))
+                produced += 1u64
+            }
+            return move out
+        }
+        let line_end = pos
+        if line_end > line_begin && bytes[line_end - 1u64] == 13u8 {
+            line_end -= 1u64
+        }
+        let txt = bytes_to_utf8_lossy(bytes[line_begin..line_end])
+        out.push((start_off + line_begin, move txt))
+        produced += 1u64
+        if found_nl {
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+    move out
+}
+
+/// Returns the document byte offset of the start of 0-based `line_idx`.
+pub fn TextBuffer.line_start_offset(b: TextBuffer, line_idx: u64) -> u64 {
+    if line_idx == 0u64 || b.pieces.len() == 0u64 { return 0u64 }
+    if line_idx >= b.total_lines { return b.total_bytes }
+
+    let target_nl = line_idx
+    let seen_nl: u64 = 0u64
+    let doc_off: u64 = 0u64
+
+    for pi in 0u64..b.pieces.len() {
+        let p = b.pieces[pi]
+        if seen_nl + p.newlines < target_nl {
+            seen_nl += p.newlines
+            doc_off += p.len
+            continue
+        }
+        let need = target_nl - seen_nl
+        match p.source {
+            .Original => {
+                let hit = b.find_nth_nl_in_orig_cached(p.start, p.len, need)
+                return doc_off + (hit - p.start)
+            }
+            .Add => {
+                let rem = need
+                for k in 0u64..p.len {
+                    if b.add_buf[p.start + k] == 10u8 {
+                        rem -= 1u64
+                        if rem == 0u64 {
+                            return doc_off + k + 1u64
+                        }
+                    }
+                }
+                return doc_off + p.len
+            }
+        }
+    }
+    b.total_bytes
+}
+
+/// Returns the start and end byte offsets (excluding `\n` and trailing `\r`) of 0-based `line_idx`.
+pub fn TextBuffer.line_byte_bounds(b: TextBuffer, line_idx: u64) -> (u64, u64) {
+    if line_idx >= b.total_lines {
+        return (b.total_bytes, b.total_bytes)
+    }
+    let start = b.line_start_offset(line_idx)
+    let next_start = if line_idx + 1u64 < b.total_lines {
+        b.line_start_offset(line_idx + 1u64)
+    } else {
+        b.total_bytes
+    }
+    let end = next_start
+    if end > start {
+        let tail = b.read_range_cached(end - 1u64, 1u64)
+        if tail.len() == 1u64 && tail[0] == 10u8 {
+            end -= 1u64
+            if end > start {
+                let prev = b.read_range_cached(end - 1u64, 1u64)
+                if prev.len() == 1u64 && prev[0] == 13u8 {
+                    end -= 1u64
+                }
+            }
+        }
+    }
+    (start, end)
+}
+
+/// Reads 0-based `line_idx` as a UTF-8 string (capped to `max_bytes` to keep ultra-long single lines fast).
+pub fn TextBuffer.line_text_capped(b: TextBuffer, line_idx: u64, max_bytes: u64) -> str {
+    let (s, e) = b.line_byte_bounds(line_idx)
+    if e <= s { return "" }
+    let len = if e - s > max_bytes { max_bytes } else { e - s }
+    let raw = b.read_range_cached(s, len)
+    bytes_to_utf8_lossy(raw.view_of())
+}
+
+/// Reads 0-based `line_idx` as a UTF-8 string (default 4096-byte UI cap).
+pub fn TextBuffer.line_text(b: TextBuffer, line_idx: u64) -> str {
+    b.line_text_capped(line_idx, 4096u64)
+}
+
+/// Converts a document byte offset to `(line_idx, byte_col)` (both 0-based).
+pub fn TextBuffer.offset_to_line_col(b: TextBuffer, offset: u64) -> (u64, u64) {
+    let off = if offset > b.total_bytes { b.total_bytes } else { offset }
+    if off == 0u64 { return (0u64, 0u64) }
+
+    let cur: u64 = 0u64
+    let nl: u64 = 0u64
+
+    for pi in 0u64..b.pieces.len() {
+        let p = b.pieces[pi]
+        let p_end = cur + p.len
+        if p_end <= off {
+            nl += p.newlines
+            cur = p_end
+            continue
+        }
+        let within = off - cur
+        match p.source {
+            .Original => {
+                let scan_from = p.start
+                if p.start == 0u64 && b.orig_checkpoints.len() > 0u64 {
+                    let lo: u64 = 0u64
+                    let hi = b.orig_checkpoints.len()
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2u64
+                        if b.orig_checkpoints[mid] <= within {
+                            lo = mid + 1u64
+                        } else {
+                            hi = mid
+                        }
+                    }
+                    if lo > 0u64 {
+                        nl += lo * CHECKPOINT_STRIDE
+                        scan_from = b.orig_checkpoints[lo - 1u64]
+                    }
+                }
+                let pos = scan_from
+                let lim = p.start + within
+                while pos < lim {
+                    match b.orig_byte_cached(pos) {
+                        .Some(byte) => {
+                            if byte == 10u8 { nl += 1u64 }
+                        }
+                        .None => break
+                    }
+                    pos += 1u64
+                }
+            }
+            .Add => {
+                for k in 0u64..within {
+                    if b.add_buf[p.start + k] == 10u8 {
+                        nl += 1u64
+                    }
+                }
+            }
+        }
+        break
+    }
+    let last_nl_doc = b.line_start_offset(nl)
+    let col = if off >= last_nl_doc { off - last_nl_doc } else { 0u64 }
+    (nl, col)
+}
+
+/// Converts `(line_idx, byte_col)` into a clamped document byte offset.
+pub fn TextBuffer.line_col_to_offset(b: TextBuffer, line_idx: u64, col: u64) -> u64 {
+    let clamped_line = if line_idx >= b.total_lines {
+        if b.total_lines > 0u64 { b.total_lines - 1u64 } else { 0u64 }
+    } else {
+        line_idx
+    }
+    let (s, e) = b.line_byte_bounds(clamped_line)
+    let line_len = if e >= s { e - s } else { 0u64 }
+    let c = if col > line_len { line_len } else { col }
+    s + c
+}
+
+/// Counts newlines in a subrange of a piece using cached/in-memory bytes.
+priv fn TextBuffer.count_piece_subrange_nl(b: TextBuffer, p: Piece, lo: u64, len: u64) -> u64 {
+    if len == 0u64 { return 0u64 }
+    if lo == 0u64 && len == p.len { return p.newlines }
+    match p.source {
+        .Original => {
+            let nl: u64 = 0u64
+            let pos = p.start + lo
+            let end = pos + len
+            if p.start + lo == 0u64 && b.orig_checkpoints.len() > 0u64 && len > PAGE_SIZE {
+                let lo_i: u64 = 0u64
+                let hi_i = b.orig_checkpoints.len()
+                while lo_i < hi_i {
+                    let mid = lo_i + (hi_i - lo_i) / 2u64
+                    if b.orig_checkpoints[mid] <= end {
+                        lo_i = mid + 1u64
+                    } else {
+                        hi_i = mid
+                    }
+                }
+                if lo_i > 0u64 {
+                    nl += lo_i * CHECKPOINT_STRIDE
+                    pos = b.orig_checkpoints[lo_i - 1u64]
+                }
+            }
+            while pos < end {
+                match b.orig_byte_cached(pos) {
+                    .Some(byte) => { if byte == 10u8 { nl += 1u64 } }
+                    .None => break
+                }
+                pos += 1u64
+            }
+            nl
+        }
+        .Add => {
+            let nl: u64 = 0u64
+            for k in 0u64..len {
+                if b.add_buf[p.start + lo + k] == 10u8 {
+                    nl += 1u64
+                }
+            }
+            nl
+        }
+    }
+}
+
+/// Internal low-level insert without touching undo/redo stacks.
+priv fn TextBuffer.apply_insert_raw(mut b: TextBuffer, offset: u64, data: [u8]) {
+    if data.len() == 0u64 { return }
+    let at = if offset > b.total_bytes { b.total_bytes } else { offset }
+    let add_start = b.add_buf.len()
+    let add_nl = count_newlines(data)
+    for i in 0u64..data.len() {
+        b.add_buf.push(data[i])
+    }
+    let new_piece = Piece {
+        source: .Add
+        start: add_start
+        len: data.len()
+        newlines: add_nl
+    }
+
+    if b.pieces.len() == 0u64 {
+        b.pieces.push(new_piece)
+        b.total_bytes += data.len()
+        b.total_lines += add_nl
+        b.dirty = true
+        b.rev += 1u64
+        return
+    }
+
+    let next_pieces: Vec<Piece> = Vec.with_capacity(b.pieces.len() + 2u64)
+    let cur: u64 = 0u64
+    let inserted = false
+
+    for pi in 0u64..b.pieces.len() {
+        let p = b.pieces[pi]
+        let p_end = cur + p.len
+        if !inserted && at == cur {
+            if next_pieces.len() > 0u64 {
+                let prev_idx = next_pieces.len() - 1u64
+                let prev = next_pieces[prev_idx]
+                if prev.source is .Add && prev.start + prev.len == new_piece.start {
+                    next_pieces[prev_idx] = Piece {
+                        source: .Add
+                        start: prev.start
+                        len: prev.len + new_piece.len
+                        newlines: prev.newlines + new_piece.newlines
+                    }
+                } else {
+                    next_pieces.push(new_piece)
+                }
+            } else {
+                next_pieces.push(new_piece)
+            }
+            next_pieces.push(p)
+            inserted = true
+        } else if !inserted && at > cur && at < p_end {
+            let left_len = at - cur
+            let right_len = p.len - left_len
+            let left_nl = b.count_piece_subrange_nl(p, 0u64, left_len)
+            let right_nl = if p.newlines >= left_nl { p.newlines - left_nl } else { 0u64 }
+            next_pieces.push(Piece {
+                source: p.source
+                start: p.start
+                len: left_len
+                newlines: left_nl
+            })
+            next_pieces.push(new_piece)
+            next_pieces.push(Piece {
+                source: p.source
+                start: p.start + left_len
+                len: right_len
+                newlines: right_nl
+            })
+            inserted = true
+        } else {
+            next_pieces.push(p)
+        }
+        cur = p_end
+    }
+
+    if !inserted {
+        if next_pieces.len() > 0u64 {
+            let last_idx = next_pieces.len() - 1u64
+            let last = next_pieces[last_idx]
+            if last.source is .Add && last.start + last.len == new_piece.start {
+                next_pieces[last_idx] = Piece {
+                    source: .Add
+                    start: last.start
+                    len: last.len + new_piece.len
+                    newlines: last.newlines + new_piece.newlines
+                }
+            } else {
+                next_pieces.push(new_piece)
+            }
+        } else {
+            next_pieces.push(new_piece)
+        }
+    }
+
+    b.pieces = move next_pieces
+    b.total_bytes += data.len()
+    b.total_lines += add_nl
+    b.dirty = true
+    b.rev += 1u64
+}
+
+/// Internal low-level delete of `[start, end)` without touching undo/redo stacks.
+priv fn TextBuffer.apply_delete_raw(mut b: TextBuffer, start: u64, end: u64) -> Vec<u8> {
+    let lo = if start > b.total_bytes { b.total_bytes } else { start }
+    let hi = if end > b.total_bytes { b.total_bytes } else { end }
+    if hi <= lo { return [] }
+
+    let removed = b.read_range_cached(lo, hi - lo)
+    let next_pieces: Vec<Piece> = Vec.with_capacity(b.pieces.len() + 1u64)
+    let cur: u64 = 0u64
+    let new_bytes: u64 = 0u64
+    let new_nl: u64 = 0u64
+
+    for pi in 0u64..b.pieces.len() {
+        let p = b.pieces[pi]
+        let p_end = cur + p.len
+        if p_end <= lo || cur >= hi {
+            next_pieces.push(p)
+            new_bytes += p.len
+            new_nl += p.newlines
+        } else {
+            if lo > cur {
+                let left_len = lo - cur
+                let left_nl = b.count_piece_subrange_nl(p, 0u64, left_len)
+                next_pieces.push(Piece {
+                    source: p.source
+                    start: p.start
+                    len: left_len
+                    newlines: left_nl
+                })
+                new_bytes += left_len
+                new_nl += left_nl
+            }
+            if hi < p_end {
+                let right_off = hi - cur
+                let right_len = p_end - hi
+                let right_nl = b.count_piece_subrange_nl(p, right_off, right_len)
+                next_pieces.push(Piece {
+                    source: p.source
+                    start: p.start + right_off
+                    len: right_len
+                    newlines: right_nl
+                })
+                new_bytes += right_len
+                new_nl += right_nl
+            }
+        }
+        cur = p_end
+    }
+
+    b.pieces = move next_pieces
+    b.total_bytes = new_bytes
+    b.total_lines = new_nl + 1u64
+    b.dirty = true
+    b.rev += 1u64
+    move removed
+}
+
+/// Inserts UTF-8 text at `offset` and pushes an undo record.
+pub fn TextBuffer.insert_str(mut b: TextBuffer, offset: u64, text: str, cursor_before: u64, cursor_after: u64) {
+    if text.is_empty() { return }
+    let raw = std.bytes.of_str(text)
+    b.apply_insert_raw(offset, raw.view_of())
+    b.redo_stack.clear()
+    if raw.len() == 1u64 && raw[0] != 10u8 && b.undo_stack.len() > 0u64 {
+        let top_idx = b.undo_stack.len() - 1u64
+        let top_off = b.undo_stack[top_idx].offset
+        let top_ins_len = b.undo_stack[top_idx].inserted.len()
+        let top_del_len = b.undo_stack[top_idx].deleted.len()
+        if top_del_len == 0u64 && top_off + top_ins_len == offset && top_ins_len < 64u64 {
+            b.undo_stack[top_idx].inserted.push(raw[0])
+            b.undo_stack[top_idx].cursor_after = cursor_after
+            return
+        }
+    }
+    b.undo_stack.push(UndoEntry {
+        offset
+        deleted: []
+        inserted: move raw
+        cursor_before
+        cursor_after
+    })
+}
+
+/// Deletes byte range `[start, end)` and pushes an undo record.
+pub fn TextBuffer.delete_range(mut b: TextBuffer, start: u64, end: u64, cursor_before: u64, cursor_after: u64) {
+    if end <= start { return }
+    let deleted = b.apply_delete_raw(start, end)
+    if deleted.len() == 0u64 { return }
+    b.redo_stack.clear()
+    b.undo_stack.push(UndoEntry {
+        offset: start
+        deleted: move deleted
+        inserted: []
+        cursor_before
+        cursor_after
+    })
+}
+
+/// Replaces byte range `[start, end)` with `text` as one atomic undo step.
+pub fn TextBuffer.replace_range(mut b: TextBuffer, start: u64, end: u64, text: str, cursor_before: u64, cursor_after: u64) {
+    let deleted = if end > start { b.apply_delete_raw(start, end) } else { [] }
+    let inserted = std.bytes.of_str(text)
+    if inserted.len() > 0u64 {
+        b.apply_insert_raw(start, inserted.view_of())
+    }
+    if deleted.len() == 0u64 && inserted.len() == 0u64 { return }
+    b.redo_stack.clear()
+    b.undo_stack.push(UndoEntry {
+        offset: start
+        deleted: move deleted
+        inserted: move inserted
+        cursor_before
+        cursor_after
+    })
+}
+
+/// Undoes the most recent edit, returning the restored cursor byte offset.
+pub fn TextBuffer.undo(mut b: TextBuffer) -> Option<u64> {
+    if b.undo_stack.len() == 0u64 { return .None }
+    let entry = b.undo_stack.pop() catch { NotFound => return .None }
+    if entry.inserted.len() > 0u64 {
+        let _ = b.apply_delete_raw(entry.offset, entry.offset + entry.inserted.len())
+    }
+    if entry.deleted.len() > 0u64 {
+        b.apply_insert_raw(entry.offset, entry.deleted.view_of())
+    }
+    let c = entry.cursor_before
+    b.redo_stack.push(move entry)
+    .Some(c)
+}
+
+/// Redoes the most recently undone edit, returning the restored cursor byte offset.
+pub fn TextBuffer.redo(mut b: TextBuffer) -> Option<u64> {
+    if b.redo_stack.len() == 0u64 { return .None }
+    let entry = b.redo_stack.pop() catch { NotFound => return .None }
+    if entry.deleted.len() > 0u64 {
+        let _ = b.apply_delete_raw(entry.offset, entry.offset + entry.deleted.len())
+    }
+    if entry.inserted.len() > 0u64 {
+        b.apply_insert_raw(entry.offset, entry.inserted.view_of())
+    }
+    let c = entry.cursor_after
+    b.undo_stack.push(move entry)
+    .Some(c)
+}
+
+/// Streams the piece table in 64 KiB chunks into an atomic file and commits it safely to disk.
+/// Never materializes a large file in RAM during save.
+priv fn stream_pieces_to_atomic(b: TextBuffer, af: std.sys.AtomicFile) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let has_paged = b.is_paged()
+    let paged_path = match b.original {
+        .InMemory { .. } => ""
+        .PagedFile { path, .. } => path.clone()
+    }
+    if has_paged {
+        let src_fd = std.sys.Fs.open(paged_path, .Read)?
+        defer std.sys.Fs.close_quiet(move src_fd)
+        let scratch = std.bytes.Bytes.with_capacity(PAGE_SIZE)
+        for pi in 0u64..b.pieces.len() {
+            let p = b.pieces[pi]
+            match p.source {
+                .Original => {
+                    let rem = p.len
+                    let off = p.start
+                    while rem > 0u64 {
+                        let step = if rem < PAGE_SIZE { rem } else { PAGE_SIZE }
+                        scratch.clear()
+                        let got = std.sys.Fs.read_at(src_fd, off, step, mut scratch)?
+                        if got == 0u64 { break }
+                        af.write_all(scratch.view_of())?
+                        off += got
+                        rem -= got
+                    }
+                }
+                .Add => {
+                    let s = p.start
+                    let e = p.start + p.len
+                    let slice = b.add_buf.view_of()
+                    if e <= slice.len() {
+                        af.write_all(slice[s..e])?
+                    }
+                }
+            }
+        }
+    } else {
+        for pi in 0u64..b.pieces.len() {
+            let p = b.pieces[pi]
+            match p.source {
+                .Original => {
+                    match b.original {
+                        .InMemory { bytes } => {
+                            let slice = bytes.view_of()
+                            if p.start + p.len <= slice.len() {
+                                af.write_all(slice[p.start..(p.start + p.len)])?
+                            }
+                        }
+                        .PagedFile { .. } => {}
+                    }
+                }
+                .Add => {
+                    let slice = b.add_buf.view_of()
+                    if p.start + p.len <= slice.len() {
+                        af.write_all(slice[p.start..(p.start + p.len)])?
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn TextBuffer.save_atomic(mut b: TextBuffer, target_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !b.is_paged() && !(b.encoding is .Utf8) {
+        let utf8_raw = b.read_range_cached(0u64, b.total_bytes)
+        let encoded = bloodpad.encoding.encode_from_utf8(utf8_raw.view_of(), b.encoding)
+        std.sys.Fs.write_atomic(target_path, encoded.view_of())?
+        b.dirty = false
+        return
+    }
+    let af = std.sys.AtomicFile.create(target_path, 0o644u32)?
+    let wrote = try {
+        stream_pieces_to_atomic(b, af)?
+        true
+    } catch {
+        std.sys.IoError { kind, path } => {
+            af.abort()
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    if wrote {
+        af.commit()?
+        b.dirty = false
+    } else {
+        af.abort()
+    }
+}
+
+/// Checks if byte is an ASCII identifier / word byte (`[A-Za-z0-9_]`).
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// Escapes regex metacharacters for literal search via `pkg/regex`.
+pub fn escape_regex_literal(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c == '\\' || c == '.' || c == '+' || c == '*' || c == '?' ||
+            c == '(' || c == ')' || c == '|' || c == '[' || c == ']' ||
+            c == '{' || c == '}' || c == '^' || c == '$'
+        {
+            out.push_byte('\\')
+        }
+        out.push_byte(c)
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Builds a compiled `regex.Matcher` from a user query and `SearchOptions`.
+priv fn compile_search_matcher(query: str, opts: SearchOptions) -> Result<regex.Matcher, str> {
+    let pat = if opts.use_regex {
+        query.clone()
+    } else if opts.use_extended {
+        escape_regex_literal(bloodpad.encoding.unescape_extended(query))
+    } else {
+        escape_regex_literal(query)
+    }
+    let full_pat = if !opts.case_sensitive { "(?i)$pat" } else { pat }
+    let copts = regex.CompileOptions {
+        unicode: false
+        word: opts.whole_word
+    }
+    try {
+        let m = regex.Matcher.compile(full_pat, copts)?
+        .Ok(move m)
+    } catch {
+        regex.Refused { .. } => .Err("Invalid regex pattern")
+    }
+}
+
+/// Searches the buffer (in-memory or streaming over paged chunks) using `pkg/regex`.
+pub fn search_buffer(
+    mut b: TextBuffer,
+    query: str,
+    opts: SearchOptions,
+    max_hits: u64,
+) -> SearchResult needs { std.sys.Fs } {
+    if query.is_empty() {
+        return SearchResult { hits: [], truncated: false, error: "" }
+    }
+    let m = match compile_search_matcher(query, opts) {
+        .Ok(matcher) => move matcher
+        .Err(err) => return SearchResult { hits: [], truncated: false, error: err }
+    }
+
+    let hits: Vec<SearchHit> = []
+    let truncated = false
+    let scratch = m.scratch()
+    let chunk_size: u64 = 262_144u64
+    let doc_pos: u64 = 0u64
+    let cur_line: u64 = 0u64
+    let cur_line_start: u64 = 0u64
+
+    while doc_pos < b.total_bytes && hits.len() < max_hits {
+        let want = if b.total_bytes - doc_pos < chunk_size {
+            b.total_bytes - doc_pos
+        } else {
+            chunk_size
+        }
+        let chunk = b.read_range(doc_pos, want)
+        if chunk.len() == 0u64 { break }
+
+        // Trim chunk to the last newline (unless at EOF) so matches never split across lines.
+        let valid_len = chunk.len()
+        if doc_pos + valid_len < b.total_bytes {
+            let k = valid_len
+            while k > 0u64 {
+                if chunk[k - 1u64] == 10u8 {
+                    valid_len = k
+                    break
+                }
+                k -= 1u64
+            }
+        }
+        let slice = chunk.view_of()
+        let view = slice[0u64..valid_len]
+
+        // Scan matches inside `view`, tracking exact line/col incrementally in O(chunk_len).
+        let search_at: u64 = 0u64
+        let nl_scan: u64 = 0u64
+        while search_at < valid_len && hits.len() < max_hits {
+            match m.find_bytes_at_scratch(view, search_at, mut scratch) {
+                .Some(sp) => {
+                    while nl_scan < sp.lo {
+                        if view[nl_scan] == 10u8 {
+                            cur_line += 1u64
+                            cur_line_start = doc_pos + nl_scan + 1u64
+                        }
+                        nl_scan += 1u64
+                    }
+                    let abs_lo = doc_pos + sp.lo
+                    let abs_hi = doc_pos + sp.hi
+                    let col = if abs_lo >= cur_line_start { abs_lo - cur_line_start } else { 0u64 }
+                    // Double-check ASCII word boundaries when whole_word is active.
+                    let ok_word = if opts.whole_word {
+                        let left_ok = sp.lo == 0u64 || !is_word_byte(view[sp.lo - 1u64])
+                        let right_ok = sp.hi >= valid_len || !is_word_byte(view[sp.hi])
+                        left_ok && right_ok
+                    } else {
+                        true
+                    }
+                    if ok_word {
+                        hits.push(SearchHit {
+                            start: abs_lo
+                            end: abs_hi
+                            line: cur_line
+                            col
+                        })
+                    }
+                    search_at = if sp.hi > sp.lo { sp.hi } else { sp.lo + 1u64 }
+                }
+                .None => break
+            }
+        }
+        if hits.len() >= max_hits {
+            truncated = true
+            break
+        }
+        while nl_scan < valid_len {
+            if view[nl_scan] == 10u8 {
+                cur_line += 1u64
+                cur_line_start = doc_pos + nl_scan + 1u64
+            }
+            nl_scan += 1u64
+        }
+        doc_pos += valid_len
+    }
+
+    SearchResult {
+        hits: move hits
+        truncated
+        error: ""
+    }
+}
+
+/// Pure in-memory/cached search (no `std.sys.Fs` needed; used inside UI reducer for in-memory buffers & tests).
+pub fn search_buffer_cached(
+    b: TextBuffer,
+    query: str,
+    opts: SearchOptions,
+    max_hits: u64,
+) -> SearchResult {
+    if query.is_empty() {
+        return SearchResult { hits: [], truncated: false, error: "" }
+    }
+    let m = match compile_search_matcher(query, opts) {
+        .Ok(matcher) => move matcher
+        .Err(err) => return SearchResult { hits: [], truncated: false, error: err }
+    }
+    let hits: Vec<SearchHit> = []
+    let truncated = false
+    let scratch = m.scratch()
+    let chunk_size: u64 = 262_144u64
+    let doc_pos: u64 = 0u64
+    let cur_line: u64 = 0u64
+    let cur_line_start: u64 = 0u64
+
+    while doc_pos < b.total_bytes && hits.len() < max_hits {
+        let want = if b.total_bytes - doc_pos < chunk_size {
+            b.total_bytes - doc_pos
+        } else {
+            chunk_size
+        }
+        let chunk = b.read_range_cached(doc_pos, want)
+        if chunk.len() == 0u64 { break }
+        let valid_len = chunk.len()
+        if doc_pos + valid_len < b.total_bytes {
+            let k = valid_len
+            while k > 0u64 {
+                if chunk[k - 1u64] == 10u8 {
+                    valid_len = k
+                    break
+                }
+                k -= 1u64
+            }
+        }
+        let slice = chunk.view_of()
+        let view = slice[0u64..valid_len]
+        let search_at: u64 = 0u64
+        let nl_scan: u64 = 0u64
+        while search_at < valid_len && hits.len() < max_hits {
+            match m.find_bytes_at_scratch(view, search_at, mut scratch) {
+                .Some(sp) => {
+                    while nl_scan < sp.lo {
+                        if view[nl_scan] == 10u8 {
+                            cur_line += 1u64
+                            cur_line_start = doc_pos + nl_scan + 1u64
+                        }
+                        nl_scan += 1u64
+                    }
+                    let abs_lo = doc_pos + sp.lo
+                    let abs_hi = doc_pos + sp.hi
+                    let col = if abs_lo >= cur_line_start { abs_lo - cur_line_start } else { 0u64 }
+                    let ok_word = if opts.whole_word {
+                        let left_ok = sp.lo == 0u64 || !is_word_byte(view[sp.lo - 1u64])
+                        let right_ok = sp.hi >= valid_len || !is_word_byte(view[sp.hi])
+                        left_ok && right_ok
+                    } else {
+                        true
+                    }
+                    if ok_word {
+                        hits.push(SearchHit {
+                            start: abs_lo
+                            end: abs_hi
+                            line: cur_line
+                            col
+                        })
+                    }
+                    search_at = if sp.hi > sp.lo { sp.hi } else { sp.lo + 1u64 }
+                }
+                .None => break
+            }
+        }
+        if hits.len() >= max_hits {
+            truncated = true
+            break
+        }
+        while nl_scan < valid_len {
+            if view[nl_scan] == 10u8 {
+                cur_line += 1u64
+                cur_line_start = doc_pos + nl_scan + 1u64
+            }
+            nl_scan += 1u64
+        }
+        doc_pos += valid_len
+    }
+
+    SearchResult {
+        hits: move hits
+        truncated
+        error: ""
+    }
+}

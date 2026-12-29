@@ -1,0 +1,374 @@
+namespace bloodpad.watch
+
+/// Chunk size used when streaming newly appended bytes from disk (256 KiB).
+priv const TAIL_CHUNK_SIZE: u64 = 262_144u64
+
+/// Snapshot of a file's on-disk existence, byte size, and modification timestamp.
+@derive(Copy, Eq, Show)
+pub struct FileStatStamp {
+    pub exists: bool = false
+    pub size: u64 = 0u64
+    pub mtime_ns: i64 = 0i64
+}
+
+/// Outcome of polling an open file buffer for external disk changes or live tail appends.
+@derive(Copy, Eq, Show)
+pub enum TailUpdate {
+    Unchanged
+    Appended {
+        added_bytes: u64
+        added_lines: u64
+    }
+    Reloaded
+}
+
+/// Internal result of streaming newly appended bytes from disk.
+@derive(Copy)
+priv enum ScanTailOutcome {
+    Complete(u64)
+    Truncated
+    IoFailed
+}
+
+/// Stats `path` via `lstat`, returning `exists: false` when the file is missing or unreadable.
+pub fn stat_file(path: str) -> FileStatStamp needs { std.sys.Fs } {
+    if path.is_empty() {
+        return FileStatStamp {
+            exists: false
+            size: 0u64
+            mtime_ns: 0i64
+        }
+    }
+    try {
+        let st = std.sys.Fs.lstat(path)?
+        FileStatStamp {
+            exists: true
+            size: st.len
+            mtime_ns: st.modified.ns
+        }
+    } catch {
+        std.sys.IoError { .. } => FileStatStamp {
+            exists: false
+            size: 0u64
+            mtime_ns: 0i64
+        }
+    }
+}
+
+/// Returns `true` when both stamps exist and either size or nanosecond mtime changed.
+pub fn stamp_changed(prev: FileStatStamp, cur: FileStatStamp) -> bool {
+    prev.exists && cur.exists && (prev.size != cur.size || prev.mtime_ns != cur.mtime_ns)
+}
+
+/// Returns `true` when `buf` is clean and maps `original[0..expected_len]` as a single piece
+/// (or zero pieces when empty).
+priv fn is_clean_original(buf: bloodpad.buffer.TextBuffer, expected_len: u64) -> bool {
+    if buf.dirty { return false }
+    if buf.total_bytes != expected_len { return false }
+    if buf.pieces.len() == 0u64 {
+        expected_len == 0u64
+    } else if buf.pieces.len() == 1u64 {
+        let p = buf.pieces[0]
+        p.source is .Original && p.start == 0u64 && p.len == expected_len
+    } else {
+        false
+    }
+}
+
+/// Reloads `buf` from `path` using `threshold_bytes`, bumping `buf.rev` and refreshing `stamp`.
+priv fn reload_buffer_into(
+    mut buf: bloodpad.buffer.TextBuffer,
+    path: str,
+    mut stamp: FileStatStamp,
+    cur: FileStatStamp,
+    threshold_bytes: u64,
+) -> Result<TailUpdate, str> needs { std.sys.Fs } {
+    let prev_rev = buf.rev
+    try {
+        let next = bloodpad.buffer.TextBuffer.open_file_with_threshold(path, threshold_bytes)?
+        buf = move next
+        buf.rev = prev_rev + 1u64
+        let fresh = stat_file(path)
+        stamp = if fresh.exists { fresh } else { cur }
+        .Ok(.Reloaded)
+    } catch {
+        std.sys.IoError { .. } => .Err("Failed to reopen file from disk")
+    }
+}
+
+/// Copies all fully-covered cached pages strictly below `drop_from_page` out of a paged store,
+/// evicting any trailing partial page affected by an append.
+priv fn extract_paged_keep_cache(
+    orig: bloodpad.buffer.OriginalStore,
+    drop_from_page: u64,
+    fallback_path: str,
+) -> (str, Vec<bloodpad.buffer.PageEntry>) {
+    let kept: Vec<bloodpad.buffer.PageEntry> = []
+    match orig {
+        .PagedFile { path, cache, .. } => {
+            for ci in 0u64..cache.len() {
+                if cache[ci].page_idx < drop_from_page {
+                    kept.push(bloodpad.buffer.PageEntry {
+                        page_idx: cache[ci].page_idx
+                        data: cache[ci].data.clone()
+                        last_used: cache[ci].last_used
+                    })
+                }
+            }
+            let out_path = if path.is_empty() { fallback_path.clone() } else { path.clone() }
+            (move out_path, move kept)
+        }
+        .InMemory { .. } => (fallback_path.clone(), move kept)
+    }
+}
+
+/// Streams appended bytes `[start_off..target_size)` from disk in 256 KiB chunks, counting
+/// appended `\n` bytes and recording new sparse checkpoints every `CHECKPOINT_STRIDE` newlines.
+priv fn scan_paged_tail(
+    path: str,
+    start_off: u64,
+    target_size: u64,
+    existing_nl: u64,
+    mut new_cps: Vec<u64>,
+) -> ScanTailOutcome needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+
+        let chunk = std.bytes.Bytes.with_capacity(TAIL_CHUNK_SIZE)
+        let off = start_off
+        let nl_total = existing_nl
+        let added_nl: u64 = 0u64
+        let truncated = false
+
+        while off < target_size {
+            let want = if target_size - off < TAIL_CHUNK_SIZE {
+                target_size - off
+            } else {
+                TAIL_CHUNK_SIZE
+            }
+            chunk.clear()
+            let got = std.sys.Fs.read_at(fd, off, want, mut chunk)?
+            if got == 0u64 {
+                truncated = true
+                break
+            }
+            let view = chunk.view_of()
+            for k in 0u64..got {
+                if view[k] == '\n' {
+                    nl_total += 1u64
+                    added_nl += 1u64
+                    if nl_total % bloodpad.buffer.CHECKPOINT_STRIDE == 0u64 {
+                        new_cps.push(off + k + 1u64)
+                    }
+                }
+            }
+            off += got
+        }
+        if truncated {
+            .Truncated
+        } else {
+            .Complete(added_nl)
+        }
+    } catch {
+        std.sys.IoError { .. } => .IoFailed
+    }
+}
+
+/// Reads appended bytes `[start_off..target_size)` into `appended_buf`, counting appended `\n`
+/// bytes and recording new sparse checkpoints every `CHECKPOINT_STRIDE` newlines.
+priv fn read_mem_tail(
+    path: str,
+    start_off: u64,
+    target_size: u64,
+    existing_nl: u64,
+    mut appended_buf: std.bytes.Bytes,
+    mut new_cps: Vec<u64>,
+) -> ScanTailOutcome needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+
+        let off = start_off
+        let nl_total = existing_nl
+        let added_nl: u64 = 0u64
+        let truncated = false
+
+        while off < target_size {
+            let want = if target_size - off < TAIL_CHUNK_SIZE {
+                target_size - off
+            } else {
+                TAIL_CHUNK_SIZE
+            }
+            let before = appended_buf.len()
+            let got = std.sys.Fs.read_at(fd, off, want, mut appended_buf)?
+            if got == 0u64 {
+                truncated = true
+                break
+            }
+            let view = appended_buf.view_of()
+            for k in 0u64..got {
+                if view[before + k] == '\n' {
+                    nl_total += 1u64
+                    added_nl += 1u64
+                    if nl_total % bloodpad.buffer.CHECKPOINT_STRIDE == 0u64 {
+                        new_cps.push(off + k + 1u64)
+                    }
+                }
+            }
+            off += got
+        }
+        if truncated {
+            .Truncated
+        } else {
+            .Complete(added_nl)
+        }
+    } catch {
+        std.sys.IoError { .. } => .IoFailed
+    }
+}
+
+/// Polls `path` on disk and incrementally tails appended bytes into `buf` (for both paged and
+/// in-memory clean buffers), or performs a clean reload when the file shrank, changed in place,
+/// crossed `threshold_bytes`, or has unsaved local edits.
+pub fn poll_tail_buffer(
+    mut buf: bloodpad.buffer.TextBuffer,
+    path: str,
+    mut stamp: FileStatStamp,
+    threshold_bytes: u64,
+) -> Result<TailUpdate, str> needs { std.sys.Fs } {
+    let cur = stat_file(path)
+    if !cur.exists {
+        return .Err("File no longer exists on disk")
+    }
+
+    let is_paged = false
+    let old_len: u64 = 0u64
+    let orig_page_size: u64 = bloodpad.buffer.PAGE_SIZE
+    let orig_clock: u64 = 0u64
+    match buf.original {
+        .InMemory { bytes } => {
+            old_len = bytes.len()
+        }
+        .PagedFile { file_len, page_size, clock, .. } => {
+            is_paged = true
+            old_len = file_len
+            orig_page_size = page_size
+            orig_clock = clock
+        }
+    }
+
+    if !stamp_changed(stamp, cur) && cur.size == old_len {
+        stamp = cur
+        return .Ok(.Unchanged)
+    }
+
+    let existing_nl = if buf.total_lines > 0u64 { buf.total_lines - 1u64 } else { 0u64 }
+
+    // Case A — Paged file: stream only newly appended bytes and evict any trailing partial page.
+    if is_paged {
+        if cur.size > old_len && orig_page_size > 0u64 && is_clean_original(buf, old_len) {
+            let new_cps: Vec<u64> = []
+            match scan_paged_tail(path, old_len, cur.size, existing_nl, mut new_cps) {
+                .Complete(added_nl) => {
+                    let drop_from_page = old_len / orig_page_size
+                    let (orig_path, kept_cache) = extract_paged_keep_cache(
+                        buf.original,
+                        drop_from_page,
+                        path,
+                    )
+                    buf.original = .PagedFile {
+                        path: move orig_path
+                        file_len: cur.size
+                        page_size: orig_page_size
+                        cache: move kept_cache
+                        clock: orig_clock
+                    }
+                    buf.orig_checkpoints.append_copy(new_cps)
+                    let total_nl = existing_nl + added_nl
+                    let updated_piece = bloodpad.buffer.Piece {
+                        source: .Original
+                        start: 0u64
+                        len: cur.size
+                        newlines: total_nl
+                    }
+                    if buf.pieces.len() == 0u64 {
+                        buf.pieces.push(updated_piece)
+                    } else {
+                        buf.pieces[0] = updated_piece
+                    }
+                    let added_bytes = cur.size - old_len
+                    buf.total_bytes = cur.size
+                    buf.total_lines = total_nl + 1u64
+                    buf.rev += 1u64
+                    stamp = cur
+                    return .Ok(.Appended {
+                        added_bytes
+                        added_lines: added_nl
+                    })
+                }
+                .Truncated => {}
+                .IoFailed => {
+                    return .Err("Failed to read appended bytes from disk")
+                }
+            }
+        }
+        return reload_buffer_into(mut buf, path, mut stamp, cur, threshold_bytes)
+    }
+
+    // Case B — In-memory file: append directly into `OriginalStore.InMemory` while below threshold.
+    if cur.size > old_len && cur.size <= threshold_bytes && is_clean_original(buf, old_len) {
+        let added_bytes = cur.size - old_len
+        let appended_buf = std.bytes.Bytes.with_capacity(added_bytes)
+        let new_cps: Vec<u64> = []
+        match read_mem_tail(path, old_len, cur.size, existing_nl, mut appended_buf, mut new_cps) {
+            .Complete(added_nl) => {
+                let appended_vec = std.bytes.Bytes.into_vec(move appended_buf)
+                let merged: Vec<u8> = if old_len == 0u64 {
+                    move appended_vec
+                } else {
+                    let next: Vec<u8> = Vec.with_capacity(cur.size)
+                    match buf.original {
+                        .InMemory { bytes } => next.append_copy(bytes)
+                        .PagedFile { .. } => {}
+                    }
+                    next.append_copy(appended_vec)
+                    move next
+                }
+                if old_len == 0u64 {
+                    let view = merged.view_of()
+                    buf.has_bom = view.len() >= 3u64 && view[0] == 0xEFu8 && view[1] == 0xBBu8 && view[2] == 0xBFu8
+                    buf.eol = bloodpad.buffer.detect_eol(view)
+                }
+                buf.original = .InMemory { bytes: move merged }
+                buf.orig_checkpoints.append_copy(new_cps)
+                let total_nl = existing_nl + added_nl
+                let updated_piece = bloodpad.buffer.Piece {
+                    source: .Original
+                    start: 0u64
+                    len: cur.size
+                    newlines: total_nl
+                }
+                if buf.pieces.len() == 0u64 {
+                    buf.pieces.push(updated_piece)
+                } else {
+                    buf.pieces[0] = updated_piece
+                }
+                buf.total_bytes = cur.size
+                buf.total_lines = total_nl + 1u64
+                buf.rev += 1u64
+                stamp = cur
+                return .Ok(.Appended {
+                    added_bytes
+                    added_lines: added_nl
+                })
+            }
+            .Truncated => {}
+            .IoFailed => {
+                return .Err("Failed to read appended bytes from disk")
+            }
+        }
+    }
+
+    reload_buffer_into(mut buf, path, mut stamp, cur, threshold_bytes)
+}

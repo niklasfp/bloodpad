@@ -1,0 +1,575 @@
+/// Bounded HTTPS-only release manifest & GitHub Releases fetcher plus high-level update checker.
+///
+/// Transport security note: Blood's `pkg/tls` is pre-alpha and unaudited. BloodPad delegates HTTPS
+/// transport to the OS-bundled `curl` / `curl.exe` (audited SecureTransport/OpenSSL/SChannel),
+/// pinned with `--proto =https --proto-redir =https`, strict response size caps, and timeouts.
+/// In offline loopback tests only, `FetchConfig.allow_insecure_loopback = true` permits `http://127.0.0.1:<port>/...`.
+namespace bloodpad.updates
+
+/// Configuration for fetching and verifying BloodPad release updates.
+pub struct FetchConfig {
+    pub channel: UpdateChannel = UpdateChannel.Stable
+    pub current_version: str = bloodpad.model.APP_VERSION
+    pub target: str = ""
+    pub public_keys_csv: str = bloodpad.model.EMBEDDED_UPDATE_PUBLIC_KEYS
+    /// Optional explicit anti-rollback state path (`updates.json`). Empty resolves default user state dir.
+    pub state_path: str = ""
+    /// Base URL for release downloads & tag pages (`https://github.com/niklasfp/bloodpad/releases`).
+    pub release_base_url: str = GITHUB_RELEASE_BASE
+    /// GitHub Releases API URL for prerelease discovery.
+    pub api_releases_url: str = GITHUB_API_RELEASES_URL
+    /// Permitted ONLY in offline loopback unit/integration tests (`127.0.0.1` / `localhost`).
+    pub allow_insecure_loopback: bool = false
+    /// Per-request timeout in seconds.
+    pub timeout_secs: u64 = 20u64
+}
+
+/// Verified details of an available newer release.
+@derive(Eq, Show)
+pub struct AvailableUpdate {
+    pub tag: str
+    pub version: str
+    pub channel: UpdateChannel
+    pub sequence: u64
+    pub notes_url: str
+    pub verified_key_id: str
+    pub asset: Option<ManifestAsset>
+}
+
+/// Outcome of a signed update check.
+@derive(Eq)
+pub enum CheckOutcome {
+    UpToDate {
+        current_version: str
+        latest_version: str
+        channel: UpdateChannel
+        sequence: u64
+        verified_key_id: str
+    }
+    UpdateAvailable {
+        update: AvailableUpdate
+    }
+    NoStableRelease {
+        channel: UpdateChannel
+        detail: str
+    }
+    Error {
+        message: str
+    }
+}
+
+/// Minimal GitHub Releases API entry fields needed for prerelease discovery.
+@derive(std.Json, Eq)
+priv struct GhReleaseAsset {
+    name: str = ""
+    browser_download_url: str = ""
+}
+
+@derive(std.Json, Eq)
+priv struct GhReleaseEntry {
+    tag_name: str = ""
+    draft: bool = false
+    prerelease: bool = false
+    assets: Vec<GhReleaseAsset> = []
+}
+
+/// Result of a bounded HTTP GET.
+priv struct HttpGetResult {
+    status_code: u64
+    body: str
+}
+
+priv fn validate_fetch_url(url: str, allow_insecure_loopback: bool) -> Result<(), str> {
+    if url.starts_with("https://") { return Result.Ok(()) }
+    if allow_insecure_loopback && (url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")) {
+        return Result.Ok(())
+    }
+    Result.Err("Refusing non-HTTPS URL '$url'")
+}
+
+priv fn curl_program() -> str {
+    if std.os.windows() { "curl.exe" } else { "curl" }
+}
+
+/// Runs a `curl` command with short 100 ms poll intervals so app shutdown (`cancel`) aborts the
+/// child process immediately instead of blocking quit for up to 25–130 s, and reports timeouts
+/// distinctly from spawn failures.
+priv fn run_curl_cancellable(
+    cmd: std.sys.Command,
+    timeout_secs: u64,
+    url: str,
+    cancel: std.sync.Atomic<bool>,
+) -> Result<str, str> needs { std.sys.Process, std.sys.Clock } {
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Capture
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: true
+        detached: false
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, spawn_opts)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut {
+                return Result.Err("HTTP request timed out for $url")
+            }
+            return Result.Err("Could not invoke ${curl_program()} for $url")
+        }
+    }
+
+    let out_buf = std.bytes.Bytes.with_capacity(256u64)
+    let err_buf = std.bytes.Bytes.with_capacity(512u64)
+    let start_ns = std.sys.Clock.now()
+    let budget_ns = (if timeout_secs > 0u64 { timeout_secs + 5u64 } else { 25u64 }) * 1_000_000_000u64
+    let exit_opt: Option<std.sys.Exit> = .None
+    let aborted = false
+
+    loop {
+        if cancel.load(.Acquire) {
+            aborted = true
+            break
+        }
+        let _ = try { child.read_stdout_some(mut out_buf)? } catch { std.sys.IoError { .. } => 0u64 }
+        let _ = try { child.read_stderr_some(mut err_buf)? } catch { std.sys.IoError { .. } => 0u64 }
+        let waited = try {
+            child.wait_within(100_000_000u64)?
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if waited is .Some(ex) {
+            exit_opt = .Some(ex)
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns > start_ns && (now_ns - start_ns) >= budget_ns {
+            aborted = true
+            std.sys.IoChild.abort(move child)
+            return Result.Err("HTTP request timed out after ${timeout_secs}s for $url")
+        }
+    }
+
+    if aborted {
+        std.sys.IoChild.abort(move child)
+        return Result.Err("Update request cancelled")
+    }
+
+    // Drain any remaining stdout/stderr and consume the linear child handle.
+    let closed_opt: Option<std.sys.Output> = try {
+        .Some(std.sys.IoChild.close(move child)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if move closed_opt is .Some(co) {
+        if !co.stdout.is_empty() { out_buf.push_str(co.stdout) }
+        if !co.stderr.is_empty() { err_buf.push_str(co.stderr) }
+    }
+
+    let ok_exit = match exit_opt {
+        .Some(.Code { code }) => code == 0u8
+        _ => false
+    }
+    if !ok_exit {
+        let err_t = bloodpad.buffer.bytes_to_utf8_lossy(err_buf.view_of()).trim()
+        return Result.Err("HTTP request failed for $url: $err_t")
+    }
+    Result.Ok(bloodpad.buffer.bytes_to_utf8_lossy(out_buf.view_of()))
+}
+
+/// Performs a bounded HTTPS-only GET request (or loopback HTTP in explicit test mode) via OS `curl`,
+/// using `-q` (ignore `~/.curlrc`), `--globoff`, a private `0700` scratch directory, and exact
+/// post-download byte bounds before reading into RAM.
+priv fn http_get_bounded(
+    url: str,
+    max_bytes: u64,
+    timeout_secs: u64,
+    accept_header: str,
+    allow_insecure_loopback: bool,
+    tmp_dir: str,
+    cancel: std.sync.Atomic<bool>,
+) -> Result<HttpGetResult, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    validate_fetch_url(url, allow_insecure_loopback)?
+    let nonce = std.sys.Clock.now()
+    let priv_dir = std.path.join(tmp_dir, "bloodpad-upd-${nonce}")
+    try {
+        std.sys.Fs.create_dir_mode(priv_dir, 448u32)?
+    } catch {
+        std.sys.IoError { .. } => return Result.Err("Could not create private temp dir '$priv_dir'")
+    }
+    defer {
+        let _ = try { std.sys.Fs.remove_tree(priv_dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let tmp_file = std.path.join(priv_dir, "response.tmp")
+
+    let proto = if allow_insecure_loopback && url.starts_with("http://") { "=http" } else { "=https" }
+    let t_s = if timeout_secs > 0u64 { "${timeout_secs}" } else { "20" }
+    let max_s = "${max_bytes}"
+    // `-q` must be the very first argument so user `~/.curlrc` cannot alter TLS/protocol settings.
+    let args: Vec<str> = [
+        "-q",
+        "--globoff",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--max-redirs", "5",
+        "--proto", proto.clone(),
+        "--proto-redir", proto,
+        "--connect-timeout", "10",
+        "--max-time", t_s,
+        "--max-filesize", max_s,
+        "-H", "User-Agent: BloodPad/${bloodpad.model.APP_VERSION}",
+    ]
+    if !accept_header.is_empty() {
+        args.push("-H")
+        args.push("Accept: ${accept_header}")
+    }
+    args.push("-o")
+    args.push(tmp_file.clone())
+    args.push("-w")
+    args.push("%{http_code}")
+    args.push("--")
+    args.push(url.clone())
+
+    let cmd = std.sys.Command {
+        program: curl_program()
+        args: move args
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: (timeout_secs + 5u64) * 1_000_000_000u64
+    }
+    let stdout_s = run_curl_cancellable(cmd, timeout_secs, url, cancel)?
+
+    let code_s = stdout_s.trim()
+    let status_code = try {
+        std.num.parse_u64(code_s)?
+    } catch {
+        std.Malformed { .. } => return Result.Err("Unexpected HTTP status '$code_s' from $url")
+        std.Overflow { .. } => return Result.Err("Invalid HTTP status '$code_s' from $url")
+    }
+
+    // Enforce bounded read even if server omitted Content-Length (so curl --max-filesize couldn't pre-reject).
+    let exists = try { std.sys.Fs.exists(tmp_file)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return Result.Ok(HttpGetResult { status_code, body: "" })
+    }
+    let st = try {
+        std.sys.Fs.stat(tmp_file)?
+    } catch {
+        std.sys.IoError { .. } => return Result.Err("Could not stat fetched payload for $url")
+    }
+    if st.len > max_bytes {
+        return Result.Err("Response from $url exceeds limit of ${max_bytes} bytes (got ${st.len})")
+    }
+    let body = try {
+        std.sys.Fs.read_text(tmp_file)?
+    } catch {
+        std.sys.IoError { .. } => return Result.Err("Could not read fetched payload from $url")
+        std.Malformed { .. } => return Result.Err("Response from $url is not valid UTF-8")
+    }
+    Result.Ok(HttpGetResult { status_code, body })
+}
+
+/// Downloads a release artifact over HTTPS (or loopback HTTP in test mode) to `dest_path`,
+/// verifying exact byte size and streaming SHA-256 against `expected_size` and `expected_sha256`.
+/// Deletes `dest_path` on any failure or cancellation (fail-closed).
+pub fn download_verified_asset(
+    url: str,
+    dest_path: str,
+    expected_size: u64,
+    expected_sha256: str,
+    timeout_secs: u64,
+    allow_insecure_loopback: bool,
+    cancel: std.sync.Atomic<bool>,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    validate_fetch_url(url, allow_insecure_loopback)?
+    if expected_size == 0u64 || expected_size > MAX_ARCHIVE_BYTES {
+        return Result.Err("Refusing asset download with invalid expected size ${expected_size}")
+    }
+    if !is_valid_sha256_hex(expected_sha256) {
+        return Result.Err("Refusing asset download with invalid expected SHA-256")
+    }
+
+    let parent_opt: Option<str> = try { .Some(std.path.parent(dest_path)?) } catch { NotFound => .None }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() {
+            let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+
+    let proto = if allow_insecure_loopback && url.starts_with("http://") { "=http" } else { "=https" }
+    let t_s = if timeout_secs > 0u64 { "${timeout_secs}" } else { "300" }
+    let cmd = std.sys.Command {
+        program: curl_program()
+        args: [
+            "-q",
+            "--globoff",
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--max-redirs", "5",
+            "--proto", proto.clone(),
+            "--proto-redir", proto,
+            "--connect-timeout", "10",
+            "--max-time", t_s,
+            "--max-filesize", "${expected_size}",
+            "-H", "User-Agent: BloodPad/${bloodpad.model.APP_VERSION}",
+            "-o", dest_path.clone(),
+            "--",
+            url.clone(),
+        ]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: (timeout_secs + 10u64) * 1_000_000_000u64
+    }
+    let dl_res = run_curl_cancellable(cmd, timeout_secs, url, cancel)
+    if dl_res is .Err(e) {
+        let _ = try { std.sys.Fs.remove(dest_path)?; true } catch { std.sys.IoError { .. } => false }
+        return Result.Err(e)
+    }
+
+    let hash_res = sha256_file_streaming(dest_path, expected_size)
+    match move hash_res {
+        .Err(e) => {
+            let _ = try { std.sys.Fs.remove(dest_path)?; true } catch { std.sys.IoError { .. } => false }
+            Result.Err(e)
+        }
+        .Ok((actual_size, actual_sha)) => {
+            if actual_size != expected_size {
+                let _ = try { std.sys.Fs.remove(dest_path)?; true } catch { std.sys.IoError { .. } => false }
+                return Result.Err("Downloaded asset size mismatch: got ${actual_size} bytes, expected ${expected_size}")
+            }
+            if actual_sha != expected_sha256 {
+                let _ = try { std.sys.Fs.remove(dest_path)?; true } catch { std.sys.IoError { .. } => false }
+                return Result.Err("Downloaded asset SHA-256 mismatch: got ${actual_sha}, expected ${expected_sha256}")
+            }
+            Result.Ok(())
+        }
+    }
+}
+
+/// Discovers the newest matching release manifest URL from GitHub Releases API JSON for the
+/// `prerelease` channel (accepting `alpha`/`beta`/`rc` prereleases AND newer stable releases,
+/// while skipping drafts and releases whose `latest.json` link is missing or not pinned).
+pub fn select_prerelease_manifest_url(
+    releases_json: str,
+    allowed_release_base: str,
+) -> Result<Option<(str, str)>, str> {
+    let entries = try {
+        std.json.decode<Vec<GhReleaseEntry>>(releases_json)?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("Malformed GitHub Releases API response")
+    }
+
+    let best_ver: Option<SemVer> = .None
+    let best_tag = ""
+    let best_url = ""
+
+    for i in 0u64..entries.len() {
+        let rel = entries[i]
+        if rel.draft { continue }
+        if !rel.tag_name.starts_with("v") { continue }
+        let sv_res = parse_semver(rel.tag_name)
+        let .Ok(sv) = move sv_res else { continue }
+        // Find a pinned `latest.json` asset on this release; skip releases with unusable links.
+        let expected_url = "${allowed_release_base}/download/${rel.tag_name}/latest.json"
+        let found_url = ""
+        for ai in 0u64..rel.assets.len() {
+            let a = rel.assets[ai]
+            if a.name == "latest.json" && a.browser_download_url == expected_url {
+                found_url = a.browser_download_url.clone()
+                break
+            }
+        }
+        if found_url.is_empty() { continue }
+
+        let take = match best_ver {
+            .None => true
+            .Some(prev) => compare_semver(sv, prev) is .Greater
+        }
+        if take {
+            best_ver = .Some(move sv)
+            best_tag = rel.tag_name.clone()
+            best_url = move found_url
+        }
+    }
+
+    if best_url.is_empty() {
+        return Result.Ok(.None)
+    }
+    Result.Ok(.Some((best_tag, best_url)))
+}
+
+/// Runs a complete, cryptographically verified, anti-rollback-protected update check using
+/// pre-resolved `state_path`, `tmp_dir`, and cooperative `cancel` flag (needs only shareable
+/// services for background `fork` workers).
+pub fn check_for_updates_with_paths(
+    cfg: FetchConfig,
+    resolved_state_path: str,
+    tmp_dir: str,
+    cancel: std.sync.Atomic<bool>,
+) -> CheckOutcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let keys = match parse_public_keys(cfg.public_keys_csv) {
+        .Ok(k) => k
+        .Err(e) => return .Error { message: e }
+    }
+
+    let target = if cfg.target.is_empty() { current_target_triple() } else { cfg.target.clone() }
+    if resolved_state_path.is_empty() {
+        return .Error { message: "Could not resolve per-user state directory for updates.json" }
+    }
+
+    // 1. Resolve manifest URL per channel
+    let manifest_url = match cfg.channel {
+        .Stable => "${cfg.release_base_url}/latest/download/latest.json"
+        .Prerelease => {
+            let resp = match http_get_bounded(
+                cfg.api_releases_url,
+                MAX_API_BYTES,
+                cfg.timeout_secs,
+                "application/vnd.github+json",
+                cfg.allow_insecure_loopback,
+                tmp_dir,
+                cancel,
+            ) {
+                .Ok(r) => r
+                .Err(e) => return .Error { message: e }
+            }
+            if resp.status_code == 404u64 {
+                return .NoStableRelease {
+                    channel: .Prerelease
+                    detail: "No signed releases found on GitHub yet."
+                }
+            }
+            if resp.status_code < 200u64 || resp.status_code >= 300u64 {
+                return .Error { message: "GitHub Releases API returned HTTP ${resp.status_code}" }
+            }
+            match select_prerelease_manifest_url(resp.body, cfg.release_base_url) {
+                .Err(e) => return .Error { message: e }
+                .Ok(.None) => {
+                    return .NoStableRelease {
+                        channel: .Prerelease
+                        detail: "No signed prerelease or stable release with latest.json found."
+                    }
+                }
+                .Ok(.Some((_, u))) => u
+            }
+        }
+    }
+
+    // 2. Fetch `latest.json` over bounded HTTPS
+    let man_http = match http_get_bounded(
+        manifest_url,
+        MAX_MANIFEST_BYTES,
+        cfg.timeout_secs,
+        "application/json",
+        cfg.allow_insecure_loopback,
+        tmp_dir,
+        cancel,
+    ) {
+        .Ok(r) => r
+        .Err(e) => return .Error { message: e }
+    }
+    if man_http.status_code == 404u64 {
+        return .NoStableRelease {
+            channel: cfg.channel
+            detail: if cfg.channel is .Stable {
+                "No published stable release with a signed latest.json manifest was found yet. Switch to Prerelease to check preview builds."
+            } else {
+                "Signed release manifest (latest.json) not found."
+            }
+        }
+    }
+    if man_http.status_code < 200u64 || man_http.status_code >= 300u64 {
+        return .Error { message: "Manifest fetch returned HTTP ${man_http.status_code}" }
+    }
+
+    // 3. Parse & fail-closed Ed25519 verify manifest
+    let manifest = match decode_manifest_json(man_http.body) {
+        .Ok(m) => m
+        .Err(e) => return .Error { message: e }
+    }
+
+    let verified_key_id = match verify_manifest(
+        manifest,
+        keys.view_of(),
+        VerifyOptions {
+            expected_channel: .Some(cfg.channel)
+            allowed_release_base: cfg.release_base_url.clone()
+            allow_insecure_loopback: cfg.allow_insecure_loopback
+        },
+    ) {
+        .Ok(kid) => kid
+        .Err(e) => return .Error { message: e }
+    }
+
+    // 4. Enforce monotonic anti-rollback state (`updates.json`)
+    let arb_res = check_and_record_anti_rollback(
+        resolved_state_path,
+        cfg.channel,
+        target,
+        manifest.sequence,
+        manifest.version,
+    )
+    if arb_res is .Err(e) {
+        return .Error { message: e }
+    }
+
+    // 5. Compare SemVer against running version
+    let is_newer = match is_newer_version(cfg.current_version, manifest.version) {
+        .Ok(v) => v
+        .Err(e) => return .Error { message: e }
+    }
+
+    if !is_newer {
+        return .UpToDate {
+            current_version: cfg.current_version.clone()
+            latest_version: manifest.version.clone()
+            channel: cfg.channel
+            sequence: manifest.sequence
+            verified_key_id
+        }
+    }
+
+    let pref_kind = if target == "x86_64-unknown-linux-gnu" {
+        "linux-unpacked-tar-zst"
+    } else if target == "aarch64-apple-darwin" {
+        "macos-app-zip"
+    } else {
+        "windows-zip"
+    }
+    let asset = find_manifest_asset(manifest, target, pref_kind)
+    let man_ch = UpdateChannel.from_str_lossy(manifest.channel)
+
+    .UpdateAvailable {
+        update: AvailableUpdate {
+            tag: manifest.tag.clone()
+            version: manifest.version.clone()
+            channel: man_ch
+            sequence: manifest.sequence
+            notes_url: manifest.notes_url.clone()
+            verified_key_id
+            asset
+        }
+    }
+}
+
+/// Runs a complete, cryptographically verified, anti-rollback-protected update check,
+/// resolving `updates.json` and temp directory from the host environment.
+pub fn check_for_updates(cfg: FetchConfig) -> CheckOutcome
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
+{
+    let state_path = if !cfg.state_path.is_empty() {
+        cfg.state_path.clone()
+    } else {
+        anti_rollback_path() ?? ""
+    }
+    let tmp_dir = bloodpad.config.temp_dir_path()
+    let no_cancel = std.sync.Atomic.new(false)
+    check_for_updates_with_paths(cfg, state_path, tmp_dir, no_cancel)
+}

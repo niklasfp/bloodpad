@@ -1,0 +1,688 @@
+namespace bloodpad.e2e_ui_tests
+
+// =============================================================================
+// Headless `pkg/ui` End-to-End UI Tests for BloodPad
+// Uses `ui.Scene`, `ui.FakeShell`, `ui.OutlineText`, `scene.rect_of`,
+// `scene.input_with`, and `ui.Tape`.
+// =============================================================================
+
+priv fn e2e_gutter_w(total_lines: u64, font_pt: f32) -> f32 {
+    let digits: u64 = if total_lines >= 10_000_000u64 {
+        8u64
+    } else if total_lines >= 1_000_000u64 {
+        7u64
+    } else if total_lines >= 100_000u64 {
+        6u64
+    } else if total_lines >= 10_000u64 {
+        5u64
+    } else if total_lines >= 1_000u64 {
+        4u64
+    } else {
+        3u64
+    }
+    22.0 + (digits.to_f32() * (font_pt * 0.61)) + 26.0
+}
+
+priv fn e2e_row_h(font_pt: f32, pct: u64) -> f32 {
+    let h = font_pt * ((pct.to_f32()) / 100.0)
+    if h < 17.0 { 17.0 } else { h }
+}
+
+priv fn e2e_char_w(s: bloodpad.model.EditorState) -> f32 {
+    let r = if s.code_char_w_ratio >= 0.45 && s.code_char_w_ratio <= 0.85 { s.code_char_w_ratio } else { 0.61 }
+    s.font_pt * r
+}
+
+priv fn step_scene(
+    mut scene: ui.Scene<bloodpad.model.Msg>,
+    state: bloodpad.model.EditorState,
+    mut sh: ui.FakeShell,
+) {
+    scene.invalidate()
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+}
+
+priv fn click_pt(
+    mut scene: ui.Scene<bloodpad.model.Msg>,
+    mut state: bloodpad.model.EditorState,
+    x: f32,
+    y: f32,
+) {
+    scene.input_with(mut state, .Move { x, y }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    scene.input_with(mut state, .Down { x, y }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    scene.input_with(mut state, .Up { x, y }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+}
+
+priv fn click_widget(
+    mut scene: ui.Scene<bloodpad.model.Msg>,
+    mut state: bloodpad.model.EditorState,
+    id: ui.Id,
+) {
+    let rect_opt = scene.rect_of(id)
+    assert rect_opt.is_some()
+    let .Some(r) = rect_opt else { return }
+    click_pt(mut scene, mut state, r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+// =============================================================================
+// 1. Code Folding: Gutter Chevron Click, Inline Fold Pill Unfold, Keyboard Skip
+// =============================================================================
+
+test "E2E UI: code folding gutter chevron click, inline fold pill unfold click, and keyboard skip" {
+    let state = bloodpad.state.initial_state()
+    let scene = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1380.0, 860.0)
+    let sh = ui.FakeShell {}
+
+    assert state.tabs[0].buf.line_text(5u64) == "pub enum BufferMode {"
+    assert bloodpad.folding.fold_range_at_start(state.tabs[0].fold_ranges.view_of(), 5u64).is_some()
+
+    step_scene(mut scene, state, mut sh)
+    let code_id = ui.key("root").child("shell").child("editor_body").child("code_col").child("code_surface")
+    let cs_opt = scene.rect_of(code_id)
+    assert cs_opt.is_some()
+    let .Some(cs) = cs_opt else { return }
+
+    let gutter_w = e2e_gutter_w(state.tabs[0].buf.total_lines, state.font_pt)
+    let row_h = e2e_row_h(state.font_pt, state.settings.line_height_pct)
+    let char_w = e2e_char_w(state)
+
+    // Click inside the gutter fold chevron column (`fc`) on 0-based line 5 -> collapses lines 6..8
+    let fc_x = cs.x + gutter_w - 11.0
+    let row5_y = cs.y + 5.5 * row_h
+    click_pt(mut scene, mut state, fc_x, row5_y)
+    assert bloodpad.folding.is_folded_start(state.tabs[0].folded_starts.view_of(), 5u64)
+    assert bloodpad.folding.is_line_hidden(6u64, state.tabs[0].fold_hidden.view_of())
+    assert bloodpad.folding.is_line_hidden(8u64, state.tabs[0].fold_hidden.view_of())
+
+    // Re-step scene and click the inline fold pill (`fpill`) rendered past the end of line 5 text -> unfolds
+    step_scene(mut scene, state, mut sh)
+    let code_left = gutter_w + 11.0
+    let line5_len = state.tabs[0].buf.line_text(5u64).len()
+    let fpill_x = cs.x + code_left + (line5_len.to_f32() * char_w) + 36.0
+    click_pt(mut scene, mut state, fpill_x, row5_y)
+    assert !bloodpad.folding.is_folded_start(state.tabs[0].folded_starts.view_of(), 5u64)
+    assert state.tabs[0].fold_hidden.is_empty()
+
+    // Re-fold line 5 via gutter chevron click, place caret on line 5, and drive Down/Up keyboard skip
+    step_scene(mut scene, state, mut sh)
+    click_pt(mut scene, mut state, fc_x, row5_y)
+    assert bloodpad.folding.is_folded_start(state.tabs[0].folded_starts.view_of(), 5u64)
+
+    bloodpad.state.reduce(mut state, .ClickPosition { line: 5u64, col: 0u64, extend: false })
+    bloodpad.state.reduce(mut state, .EndMouseSelect)
+    step_scene(mut scene, state, mut sh)
+    scene.input_with(mut state, .Focus { id: code_id }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    step_scene(mut scene, state, mut sh)
+
+    // Down from folded line 5 skips hidden interior lines 6..8 directly to line 9 (and next Down reaches line 10)
+    scene.input_with(mut state, .Key { key: .Down, mods: ui.Mods {} }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    let (ln_after_dn, _) = state.tabs[0].buf.offset_to_line_col(state.tabs[0].cursor)
+    assert ln_after_dn == 9u64
+
+    scene.input_with(mut state, .Key { key: .Down, mods: ui.Mods {} }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    let (ln_after_dn2, _) = state.tabs[0].buf.offset_to_line_col(state.tabs[0].cursor)
+    assert ln_after_dn2 == 10u64
+    assert state.tabs[0].buf.line_text(10u64).starts_with("pub struct EditSummary")
+
+    // Up twice jumps cleanly back over collapsed block to line 5
+    scene.input_with(mut state, .Key { key: .Up, mods: ui.Mods {} }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    scene.input_with(mut state, .Key { key: .Up, mods: ui.Mods {} }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    let (ln_back, _) = state.tabs[0].buf.offset_to_line_col(state.tabs[0].cursor)
+    assert ln_back == 5u64
+}
+
+// =============================================================================
+// 2. Find in Files Scope Toggle, Folder & Glob Typing, Drawer Collapse & Jump
+// =============================================================================
+
+test "E2E UI: Find in Files scope toggle, folder & glob typing, Enter search trigger, drawer collapse & keyboard jump" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_e2e_fif") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try {
+                tmp.close()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+
+        let root_dir = tmp.path()
+        let f_blood = std.path.join(root_dir, "engine.blood")
+        let f_txt = std.path.join(root_dir, "ignored.txt")
+        let blood_bytes = std.bytes.of_str("fn run() {\n    let a = needle_e2e\n    return needle_e2e\n}\n")
+        let txt_bytes = std.bytes.of_str("needle_e2e in plain text must be skipped by glob\n")
+        std.sys.Fs.write_atomic(f_blood, blood_bytes.view_of())?
+        std.sys.Fs.write_atomic(f_txt, txt_bytes.view_of())?
+
+        let state = bloodpad.state.initial_state()
+        let scene = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1380.0, 860.0)
+        let sh = ui.FakeShell {}
+
+        let shell_id = ui.key("root").child("shell")
+        let find_card_id = shell_id.child("find_dock").child("find_card")
+        let find_row1_id = find_card_id.child("find_row1")
+        let find_input_id = find_row1_id.child("find_input")
+        let f_sc_files_id = find_row1_id.child("f_sc_files")
+        let find_files_row_id = find_card_id.child("find_row_files")
+        let search_dir_id = find_files_row_id.child("search_dir_input")
+        let search_glob_id = find_files_row_id.child("search_glob_input")
+
+        // Open Find bar and type query into `find_input`
+        bloodpad.state.reduce(mut state, .OpenFind { with_replace: false })
+        step_scene(mut scene, state, mut sh)
+        scene.input_with(mut state, .Focus { id: find_input_id }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        step_scene(mut scene, state, mut sh)
+        scene.input_with(mut state, .Commit { text: "needle_e2e", composed: false }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        assert state.find_query == "needle_e2e"
+
+        // Click `f_sc_files` pill -> switches scope to `.InFiles` and reveals Folder & Glob inputs
+        step_scene(mut scene, state, mut sh)
+        click_widget(mut scene, mut state, f_sc_files_id)
+        assert state.find_scope is .InFiles
+
+        step_scene(mut scene, state, mut sh)
+        assert scene.rect_of(search_dir_id).is_some()
+        assert scene.rect_of(search_glob_id).is_some()
+
+        // Focus `search_dir_input`, commit temp directory path; focus `search_glob_input`, commit "*.blood", press Enter
+        scene.input_with(mut state, .Focus { id: search_dir_id }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        step_scene(mut scene, state, mut sh)
+        scene.input_with(mut state, .Commit { text: root_dir.clone(), composed: false }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        assert state.search_dir == root_dir
+
+        scene.input_with(mut state, .Focus { id: search_glob_id }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        step_scene(mut scene, state, mut sh)
+        scene.input_with(mut state, .Commit { text: "*.blood", composed: false }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        assert state.search_glob == "*.blood"
+
+        step_scene(mut scene, state, mut sh)
+        scene.input_with(mut state, .Key { key: .Enter, mods: ui.Mods {} }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        assert state.pending_io is .RunFindInFiles { .. }
+
+        // Execute the queued `search_in_files` and apply results to open the Search Results Drawer
+        let pending = std.mem.replace(mut state.pending_io, .None)
+        match move pending {
+            .RunFindInFiles { dir, glob, query, opts } => {
+                assert dir == root_dir
+                assert glob == "*.blood"
+                assert query == "needle_e2e"
+                let out = bloodpad.search.search_in_files(dir, glob, query, opts, state.settings.max_search_hits)
+                assert out.error.is_empty()
+                assert out.groups.len() == 1u64
+                assert out.total_hits == 2u64
+                bloodpad.state.reduce(mut state, .ApplyMultiSearchResults { out: move out, query })
+            }
+            _ => assert false
+        }
+
+        step_scene(mut scene, state, mut sh)
+        let drawer_id = shell_id.child("search_drawer")
+        let sr_list_id = drawer_id.child("sr_scroll").child("sr_list")
+        let sr_grp0_id = sr_list_id.child("sr_grp_0")
+        let sr_hit00_id = sr_list_id.child("sr_hit_0_0")
+        let sr_hit01_id = sr_list_id.child("sr_hit_0_1")
+        let sr_next_id = drawer_id.child("sr_hdr").child("sr_hdr_r").child("sr_next")
+
+        assert scene.rect_of(drawer_id).is_some()
+        assert scene.rect_of(sr_grp0_id).is_some()
+        assert scene.rect_of(sr_hit00_id).is_some()
+        assert scene.rect_of(sr_hit01_id).is_some()
+
+        // Click `sr_grp_0` -> collapses group (hits hide); click again -> expands group
+        click_widget(mut scene, mut state, sr_grp0_id)
+        assert state.search_drawer_groups[0].collapsed
+        step_scene(mut scene, state, mut sh)
+        assert scene.rect_of(sr_hit00_id).is_none()
+
+        click_widget(mut scene, mut state, sr_grp0_id)
+        assert !state.search_drawer_groups[0].collapsed
+        step_scene(mut scene, state, mut sh)
+        assert scene.rect_of(sr_hit00_id).is_some()
+
+        // Advance drawer selection via header next button (`.SearchDrawerMoveSelection`) and activate selected hit
+        click_widget(mut scene, mut state, sr_next_id)
+        assert state.search_drawer_selected == 1u64
+        bloodpad.state.reduce(mut state, .SearchDrawerActivateSelected)
+        match state.pending_io {
+            .OpenAndJump { path, line, .. } => {
+                assert path == f_blood
+                assert line == 2u64
+            }
+            _ => assert false
+        }
+
+        // Also verify direct hit-row click (`sr_hit_0_0`) queues `.OpenAndJump` to line 1
+        state.pending_io = .None
+        step_scene(mut scene, state, mut sh)
+        click_widget(mut scene, mut state, sr_hit00_id)
+        match state.pending_io {
+            .OpenAndJump { path, line, .. } => {
+                assert path == f_blood
+                assert line == 1u64
+            }
+            _ => assert false
+        }
+        state.pending_io = .None
+
+        // First Escape closes Find bar; second Escape closes Search Results Drawer
+        scene.input_with(mut state, .Focus { id: find_input_id }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        step_scene(mut scene, state, mut sh)
+        scene.input_with(mut state, .Key { key: .Escape, mods: ui.Mods {} }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        assert !state.find_open
+        assert state.search_drawer_open
+
+        step_scene(mut scene, state, mut sh)
+        scene.input_with(mut state, .Key { key: .Escape, mods: ui.Mods {} }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        assert !state.search_drawer_open
+    }
+}
+
+// =============================================================================
+// 3. External File Change Reload/Keep Banner & Live Tail (`tail -f`) Toggle
+// =============================================================================
+
+test "E2E UI: external file change Reload/Keep banner and Live Tail (tail -f) status bar toggle" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_e2e_ext_tail") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try {
+                tmp.close()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+
+        let log_path = std.path.join(tmp.path(), "watched.log")
+        let init_bytes = std.bytes.of_str("INFO boot complete\nINFO listening on :8080\n")
+        std.sys.Fs.write_atomic(log_path, init_bytes.view_of())?
+
+        let buf = bloodpad.buffer.TextBuffer.open_file(log_path)?
+        let state = bloodpad.state.state_with_tab("watched.log", log_path, move buf)
+        state.tabs[0].external_changed = true
+        state.tabs[0].buf.dirty = true
+
+        let scene = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1380.0, 860.0)
+        let sh = ui.FakeShell {}
+        step_scene(mut scene, state, mut sh)
+
+        let shell_id = ui.key("root").child("shell")
+        let banner_id = shell_id.child("ext_change_banner")
+        let reload_id = banner_id.child("ext_b_r").child("ext_b_reload")
+        let keep_id = banner_id.child("ext_b_r").child("ext_b_keep")
+        let sb_tail_id = shell_id.child("status_bar").child("sb_right").child("sb_tail")
+
+        assert scene.rect_of(banner_id).is_some()
+        assert scene.rect_of(reload_id).is_some()
+        assert scene.rect_of(keep_id).is_some()
+
+        // Click `Keep` -> dismisses banner without discarding unsaved buffer edits
+        click_widget(mut scene, mut state, keep_id)
+        assert !state.tabs[0].external_changed
+        step_scene(mut scene, state, mut sh)
+        assert scene.rect_of(banner_id).is_none()
+
+        // Re-trigger external change banner and click `Reload from Disk` -> queues `.ReloadActiveTab`
+        state.tabs[0].external_changed = true
+        step_scene(mut scene, state, mut sh)
+        assert scene.rect_of(reload_id).is_some()
+        click_widget(mut scene, mut state, reload_id)
+        assert state.pending_io is .ReloadActiveTab
+
+        // Clear pending IO and toggle Live Tail (`sb_tail`) ON then OFF via status bar pill
+        state.pending_io = .None
+        state.tabs[0].external_changed = false
+        step_scene(mut scene, state, mut sh)
+        assert scene.rect_of(sb_tail_id).is_some()
+
+        click_widget(mut scene, mut state, sb_tail_id)
+        assert state.tabs[0].tail_mode
+        assert state.tabs[0].tail_pinned
+
+        // Re-step because `sb_tail` widens with "TAIL" text when active, then click again to disable
+        step_scene(mut scene, state, mut sh)
+        click_widget(mut scene, mut state, sb_tail_id)
+        assert !state.tabs[0].tail_mode
+    }
+}
+
+// =============================================================================
+// 4. In-Window Menu Bar Dropdown Click-Through (Edit, View Folding, File)
+// =============================================================================
+
+test "E2E UI: in-window menu bar dropdown click-through for Edit case/line ops, View folding, and File discard session" {
+    let state = bloodpad.state.initial_state()
+    state.force_in_window_menu = true
+    bloodpad.state.reduce(mut state, .SetViewportSize { w: 1380.0, h: 960.0 })
+
+    let scene = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1380.0, 960.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut scene, state, mut sh)
+
+    let mb_left_id = ui.key("root").child("shell").child("menu_bar").child("mb_left")
+    let m_file_id = mb_left_id.child("m_file")
+    let m_edit_id = mb_left_id.child("m_edit")
+    let m_view_id = mb_left_id.child("m_view")
+    let overlay_id = ui.key("root").child("menu_overlay")
+    let card_id = overlay_id.child("menu_card")
+
+    assert scene.rect_of(m_file_id).is_some()
+    assert scene.rect_of(m_edit_id).is_some()
+    assert scene.rect_of(m_view_id).is_some()
+
+    // Select "namespace" on line 0, open Edit menu, verify `me_upper` & `me_dedup` exist, click `me_upper`
+    state.tabs[0].anchor = 0u64
+    state.tabs[0].cursor = 9u64
+    click_widget(mut scene, mut state, m_edit_id)
+    assert state.open_menu is .Edit
+
+    step_scene(mut scene, state, mut sh)
+    let me_upper_id = card_id.child("me_upper")
+    let me_dedup_id = card_id.child("me_dedup")
+    assert scene.rect_of(overlay_id).is_some()
+    assert scene.rect_of(me_upper_id).is_some()
+    assert scene.rect_of(me_dedup_id).is_some()
+
+    click_widget(mut scene, mut state, me_upper_id)
+    assert state.tabs[0].buf.line_text(0u64) == "NAMESPACE bloodpad.demo"
+    assert state.open_menu is .None
+
+    // Open View menu -> click `Fold All` (`mv_fall`), reopen View -> click `Unfold All` (`mv_ufall`)
+    step_scene(mut scene, state, mut sh)
+    click_widget(mut scene, mut state, m_view_id)
+    assert state.open_menu is .View
+
+    step_scene(mut scene, state, mut sh)
+    let mv_fall_id = card_id.child("mv_fall")
+    let mv_ufall_id = card_id.child("mv_ufall")
+    assert scene.rect_of(mv_fall_id).is_some()
+    assert scene.rect_of(mv_ufall_id).is_some()
+    click_widget(mut scene, mut state, mv_fall_id)
+    assert state.tabs[0].folded_starts.len() > 0u64
+    assert state.open_menu is .None
+
+    step_scene(mut scene, state, mut sh)
+    click_widget(mut scene, mut state, m_view_id)
+    assert state.open_menu is .View
+    step_scene(mut scene, state, mut sh)
+    click_widget(mut scene, mut state, mv_ufall_id)
+    assert state.tabs[0].folded_starts.is_empty()
+    assert state.open_menu is .None
+
+    // Exercise Edit -> Remove Duplicate Lines (`me_dedup`) on a fresh tab with duplicate lines
+    bloodpad.state.reduce(mut state, .OpenFileLoaded {
+        title: "dups.txt"
+        path: ""
+        buf: bloodpad.buffer.TextBuffer.from_str("dup\ndup\nkeep")
+    })
+    step_scene(mut scene, state, mut sh)
+    click_widget(mut scene, mut state, m_edit_id)
+    assert state.open_menu is .Edit
+    step_scene(mut scene, state, mut sh)
+    click_widget(mut scene, mut state, me_dedup_id)
+    assert state.open_menu is .None
+    let active_t = state.active_tab
+    assert state.tabs[active_t].buf.total_lines == 2u64
+    assert state.tabs[active_t].buf.line_text(0u64) == "dup"
+    assert state.tabs[active_t].buf.line_text(1u64) == "keep"
+
+    // Open File menu -> click `Discard Session & Start Fresh` (`mf_discard_sess`)
+    step_scene(mut scene, state, mut sh)
+    click_widget(mut scene, mut state, m_file_id)
+    assert state.open_menu is .File
+    step_scene(mut scene, state, mut sh)
+    let mf_discard_id = card_id.child("mf_discard_sess")
+    assert scene.rect_of(mf_discard_id).is_some()
+    click_widget(mut scene, mut state, mf_discard_id)
+    assert state.pending_io is .DiscardSession
+    assert state.open_menu is .None
+}
+
+// =============================================================================
+// 5. Word Wrap Continuation Rows Click-to-Cursor Hit Testing, Selection & Tape
+// =============================================================================
+
+test "E2E UI: Word Wrap continuation rows click-to-cursor hit testing and selection" {
+    let long_b = std.bytes.Bytes.with_capacity(200u64)
+    for wi in 1u64..=20u64 {
+        if wi > 1u64 { long_b.push_byte(' ') }
+        if wi < 10u64 {
+            long_b.push_str("word000${wi}")
+        } else {
+            long_b.push_str("word00${wi}")
+        }
+    }
+    long_b.push_byte('!')
+    let long_line = bloodpad.buffer.bytes_to_utf8_lossy(long_b.view_of())
+    assert long_line.len() == 180u64
+
+    let state = bloodpad.state.state_with_tab("wrap_e2e.txt", "", bloodpad.buffer.TextBuffer.from_str(long_line))
+    bloodpad.state.reduce(mut state, .ToggleWordWrap)
+    bloodpad.state.reduce(mut state, .SetViewportSize { w: 860.0, h: 600.0 })
+    bloodpad.state.reduce(mut state, .SetViewportCols { cols: 72u64 })
+    bloodpad.state.reduce(mut state, .SetViewportRows { rows: 22u64 })
+    assert state.word_wrap
+
+    let scene = ui.Scene.open<bloodpad.model.Msg>(8192u64, 860.0, 600.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut scene, state, mut sh)
+
+    let code_id = ui.key("root").child("shell").child("editor_body").child("code_col").child("code_surface")
+    let cs_opt = scene.rect_of(code_id)
+    assert cs_opt.is_some()
+    let .Some(cs) = cs_opt else { return }
+
+    let gutter_w = e2e_gutter_w(state.tabs[0].buf.total_lines, state.font_pt)
+    let row_h = e2e_row_h(state.font_pt, state.settings.line_height_pct)
+    let char_w = e2e_char_w(state)
+    let code_left = gutter_w + 11.0
+
+    // Click row 0 (first wrapped segment) -> cursor lands on line 0 with col < 80
+    let row0_x = cs.x + code_left + 12.0 * char_w
+    let row0_y = cs.y + 0.5 * row_h
+    click_pt(mut scene, mut state, row0_x, row0_y)
+    let (ln0, col0) = state.tabs[0].buf.offset_to_line_col(state.tabs[0].cursor)
+    assert ln0 == 0u64
+    assert col0 < 80u64
+
+    // Click row 1 (wrapped continuation segment) -> cursor stays on line 0 with col > 40
+    let row1_x = cs.x + code_left + 10.0 * char_w
+    let row1_y = cs.y + 1.5 * row_h
+    click_pt(mut scene, mut state, row1_x, row1_y)
+    let (ln1, col1) = state.tabs[0].buf.offset_to_line_col(state.tabs[0].cursor)
+    assert ln1 == 0u64
+    assert col1 > 40u64
+
+    // Drag selection across wrap boundary from row 0 into wrapped continuation row 1
+    let drag_end_x = cs.x + code_left + 14.0 * char_w
+    scene.input_with(mut state, .Down { x: row0_x, y: row0_y }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert state.mouse_selecting
+    scene.input_with(mut state, .Move { x: drag_end_x, y: row1_y }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    scene.input_with(mut state, .Up { x: drag_end_x, y: row1_y }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert !state.mouse_selecting
+    assert bloodpad.state.has_selection(state.tabs[0])
+    let (sel_lo, sel_hi) = bloodpad.state.selection_range(state.tabs[0])
+    assert sel_lo < 20u64
+    assert sel_hi > 40u64
+
+    // Deterministic `ui.Tape` multi-step click + type + undo sequence on wrapped continuation row
+    let bytes_before_tape = state.tabs[0].buf.total_bytes
+    let cmd_m = if std.os.macos() { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }
+    let tape = ui.Tape {
+        steps: [
+            .Move { x: row1_x, y: row1_y }
+            .Down { x: row1_x, y: row1_y }
+            .Up { x: row1_x, y: row1_y }
+            .Focus { id: code_id }
+            .Commit { text: "WRAP", composed: false }
+            .Key { key: .Char { ch: 'z' }, mods: cmd_m }
+            .Tick { now_ns: 650_000_000u64 }
+        ]
+    }
+    let run = tape.run_with(mut scene, mut state, mut sh, ui.OutlineText {}, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert run.kinds.len() == 7u64
+    assert !run.kinds_text().is_empty()
+    assert !(run.kinds[4] is .Idle)
+    assert !(run.kinds[5] is .Idle)
+    assert state.tabs[0].buf.total_bytes == bytes_before_tape
+}
+
+// =============================================================================
+// 6. Tier 3 Sidebars, Incremental Search Bar & Lua Macro Recording E2E
+// =============================================================================
+
+test "E2E UI: Tier 3 Workspace sidebar, Symbol Outline click-to-jump, Incremental Search bar, and Lua Macro modal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_e2e_t3_")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let root = tmp.path()
+        let f1 = std.path.join(root, "hello.blood")
+        std.sys.write_text(f1, "pub fn alpha() {}\npub fn beta() {}\n")?
+
+        let state = bloodpad.state.initial_state()
+        bloodpad.state.reduce(mut state, .SetViewportSize { w: 1380.0, h: 860.0 })
+        let ws = bloodpad.folder_tree.open_workspace(root, false)
+        bloodpad.state.reduce(mut state, .ApplyWorkspaceState { ws: move ws })
+        bloodpad.state.reduce(mut state, .ToggleOutlineSidebar)
+        bloodpad.state.reduce(mut state, .ToggleMacroRecording)
+        bloodpad.state.reduce(mut state, .OpenIncrementalSearch)
+        bloodpad.state.reduce(mut state, .SetIncSearchQuery { text: "piece" })
+
+        let scene = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1380.0, 860.0)
+        let sh = ui.FakeShell {}
+        step_scene(mut scene, state, mut sh)
+
+        let shell_id = ui.key("root").child("shell")
+        let body_id = shell_id.child("editor_body")
+        let ws_id = body_id.child("workspace_sidebar")
+        let out_id = body_id.child("outline_sidebar")
+        let inc_id = shell_id.child("inc_search_bar")
+        let rec_id = shell_id.child("status_bar").child("sb_left").child("sb_macro_rec")
+
+        assert scene.rect_of(ws_id).is_some()
+        assert scene.rect_of(out_id).is_some()
+        assert scene.rect_of(inc_id).is_some()
+        assert scene.rect_of(rec_id).is_some()
+
+        // Click rendered Outline symbol row #1 -> jumps caret to that symbol's line!
+        let out_r1 = out_id.child("out_scroll").child("out_rows").child("out_r_1")
+        assert scene.rect_of(out_r1).is_some()
+        let expected_line = state.outline_symbols[1].line
+        click_widget(mut scene, mut state, out_r1)
+        let (cln, _) = state.tabs[0].buf.offset_to_line_col(state.tabs[0].cursor)
+        assert cln == expected_line
+
+        // Click rendered Workspace row #0 (`hello.blood`) -> queues OpenSpecificPath
+        step_scene(mut scene, state, mut sh)
+        let ws_r0 = ws_id.child("ws_scroll").child("ws_rows").child("ws_r_0")
+        assert scene.rect_of(ws_r0).is_some()
+        click_widget(mut scene, mut state, ws_r0)
+        assert state.pending_io == .OpenSpecificPath { path: f1 }
+
+        // Click status bar `● REC` pill -> stops recording & emits Lua script
+        step_scene(mut scene, state, mut sh)
+        click_widget(mut scene, mut state, rec_id)
+        assert !state.macro_recording
+
+        // Close Incremental Search bar via rendered `×` button
+        step_scene(mut scene, state, mut sh)
+        let inc_cls = inc_id.child("inc_close")
+        assert scene.rect_of(inc_cls).is_some()
+        click_widget(mut scene, mut state, inc_cls)
+        assert !state.inc_search_open
+    }
+}
+
+priv fn drag_widget(
+    mut scene: ui.Scene<bloodpad.model.Msg>,
+    mut state: bloodpad.model.EditorState,
+    id: ui.Id,
+    dx: f32,
+    dy: f32,
+) {
+    let rect_opt = scene.rect_of(id)
+    assert rect_opt.is_some()
+    let .Some(r) = rect_opt else { return }
+    let x0 = r.x + r.w * 0.5
+    let y0 = r.y + r.h * 0.5
+    scene.input_with(mut state, .Move { x: x0, y: y0 }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    scene.input_with(mut state, .Down { x: x0, y: y0 }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    scene.input_with(mut state, .Move { x: x0 + dx, y: y0 + dy }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    scene.input_with(mut state, .Up { x: x0 + dx, y: y0 + dy }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+}
+
+test "E2E UI: draggable splitters for Search Drawer, Workspace, Outline, and Split View + drawer prev/next jump" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_splitters_")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let root = tmp.path()
+        let f1 = std.path.join(root, "demo.blood")
+        std.sys.write_text(f1, "pub fn alpha() {}\npub fn beta() {}\n")?
+
+        let state = bloodpad.state.initial_state()
+        bloodpad.state.reduce(mut state, .SetViewportSize { w: 1380.0, h: 860.0 })
+        let ws = bloodpad.folder_tree.open_workspace(root, false)
+        bloodpad.state.reduce(mut state, .ApplyWorkspaceState { ws: move ws })
+        bloodpad.state.reduce(mut state, .ToggleOutlineSidebar)
+        bloodpad.state.reduce(mut state, .ToggleSplitView)
+        bloodpad.state.reduce(mut state, .OpenFind { with_replace: false })
+        bloodpad.state.reduce(mut state, .SetFindScope { scope: .OpenTabs })
+        bloodpad.state.reduce(mut state, .SetFindQuery { text: "pub" })
+        bloodpad.state.reduce(mut state, .RunMultiSearch)
+
+        let scene = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1380.0, 860.0)
+        let sh = ui.FakeShell {}
+        step_scene(mut scene, state, mut sh)
+
+        let shell_id = ui.key("root").child("shell")
+        let body_id = shell_id.child("editor_body")
+
+        // 1. Search Results Drawer horizontal splitter (`sr_splitter`): dragging up increases height
+        let h0 = state.search_drawer_h
+        drag_widget(mut scene, mut state, shell_id.child("sr_splitter"), 0.0, -50.0)
+        assert state.search_drawer_h > h0 + 40.0
+        assert state.drag_splitter == 0u8
+
+        // 2. Workspace sidebar vertical splitter (`ws_splitter`): dragging right increases width
+        step_scene(mut scene, state, mut sh)
+        let w0 = state.workspace_w
+        drag_widget(mut scene, mut state, body_id.child("ws_splitter"), 60.0, 0.0)
+        assert state.workspace_w > w0 + 50.0
+
+        // 3. Symbol Outline sidebar vertical splitter (`out_splitter`): dragging left increases width
+        step_scene(mut scene, state, mut sh)
+        let o0 = state.outline_w
+        drag_widget(mut scene, mut state, body_id.child("out_splitter"), -55.0, 0.0)
+        assert state.outline_w > o0 + 45.0
+
+        // 4. Side-by-side Split View vertical splitter (`split_splitter`): dragging right shifts ratio
+        step_scene(mut scene, state, mut sh)
+        let r0 = state.split_ratio
+        drag_widget(mut scene, mut state, body_id.child("split_splitter"), 80.0, 0.0)
+        assert state.split_ratio > r0 + 0.05
+
+        // 5. Clicking Search Drawer `sr_next` / `sr_prev` advances selection AND immediately jumps caret!
+        step_scene(mut scene, state, mut sh)
+        let sr_next = shell_id.child("search_drawer").child("sr_hdr").child("sr_hdr_r").child("sr_next")
+        let sr_prev = shell_id.child("search_drawer").child("sr_hdr").child("sr_hdr_r").child("sr_prev")
+        let c0 = state.tabs[state.active_tab].cursor
+        click_widget(mut scene, mut state, sr_next)
+        assert state.search_drawer_selected == 1u64
+        let c1 = state.tabs[state.active_tab].cursor
+        assert c1 != c0 || state.active_tab != 0u64
+        step_scene(mut scene, state, mut sh)
+        click_widget(mut scene, mut state, sr_prev)
+        assert state.search_drawer_selected == 0u64
+    }
+}

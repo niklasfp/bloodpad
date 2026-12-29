@@ -1,0 +1,591 @@
+/// Tests for batch line/case ops, multi-tab/files search, code folding (`pkg/verify`), watch/tail, split/multicursor, and encoding.
+namespace bloodpad.editor_tests
+
+priv fn buf_to_str(b: bloodpad.buffer.TextBuffer) -> str {
+    let raw = b.read_range_cached(0u64, b.total_bytes)
+    bloodpad.buffer.bytes_to_utf8_lossy(raw.view_of())
+}
+
+test "extended case, line, and bookmark batch transforms are UTF-8 safe and fully undoable" {
+    // 1. Pure UTF-8-safe case transforms (ASCII letters change, non-ASCII UTF-8 bytes stay intact)
+    assert bloodpad.ops.transform_case_str("hello café world", .Upper) == "HELLO CAFé WORLD"
+    assert bloodpad.ops.transform_case_str("HELLO CAFÉ World", .Lower) == "hello cafÉ world"
+    assert bloodpad.ops.transform_case_str("hello_world don't STOP", .Title) == "Hello_World Don't Stop"
+    assert bloodpad.ops.transform_case_str("AbC-123-éX", .Invert) == "aBc-123-éx"
+
+    // 2. Editor reducer case transform on selection + undo/redo
+    let st = bloodpad.state.state_with_tab("case.txt", "", bloodpad.buffer.TextBuffer.from_str("hello café world\n"))
+    st.tabs[0].anchor = 0u64
+    st.tabs[0].cursor = 5u64
+    bloodpad.state.reduce(mut st, .TransformCase { op: .Upper })
+    assert buf_to_str(st.tabs[0].buf) == "HELLO café world\n"
+    bloodpad.state.reduce(mut st, .Undo)
+    assert buf_to_str(st.tabs[0].buf) == "hello café world\n"
+    bloodpad.state.reduce(mut st, .Redo)
+    assert buf_to_str(st.tabs[0].buf) == "HELLO café world\n"
+
+    // 3. Word-under-cursor fallback when no selection
+    st.tabs[0].anchor = 13u64
+    st.tabs[0].cursor = 13u64
+    bloodpad.state.reduce(mut st, .TransformCase { op: .Title })
+    assert buf_to_str(st.tabs[0].buf) == "HELLO café World\n"
+
+    // 4. All line transforms + undo restoration
+    let dup_src = "beta\nalpha\nbeta\nbeta\ngamma\nalpha"
+    let st2 = bloodpad.state.state_with_tab("lines.txt", "", bloodpad.buffer.TextBuffer.from_str(dup_src))
+    bloodpad.state.reduce(mut st2, .TransformLines { op: .RemoveDuplicates })
+    assert buf_to_str(st2.tabs[0].buf) == "beta\nalpha\ngamma"
+    bloodpad.state.reduce(mut st2, .Undo)
+    assert buf_to_str(st2.tabs[0].buf) == dup_src
+
+    bloodpad.state.reduce(mut st2, .TransformLines { op: .RemoveConsecutiveDuplicates })
+    assert buf_to_str(st2.tabs[0].buf) == "beta\nalpha\nbeta\ngamma\nalpha"
+    bloodpad.state.reduce(mut st2, .Undo)
+    assert buf_to_str(st2.tabs[0].buf) == dup_src
+
+    let empty_src = "one\n\n   \t  \ntwo\n\nthree"
+    let st3 = bloodpad.state.state_with_tab("empty.txt", "", bloodpad.buffer.TextBuffer.from_str(empty_src))
+    bloodpad.state.reduce(mut st3, .TransformLines { op: .RemoveEmptyLines })
+    assert buf_to_str(st3.tabs[0].buf) == "one\n   \t  \ntwo\nthree"
+    bloodpad.state.reduce(mut st3, .Undo)
+    assert buf_to_str(st3.tabs[0].buf) == empty_src
+    bloodpad.state.reduce(mut st3, .TransformLines { op: .RemoveWhitespaceOnlyLines })
+    assert buf_to_str(st3.tabs[0].buf) == "one\ntwo\nthree"
+    bloodpad.state.reduce(mut st3, .Undo)
+    assert buf_to_str(st3.tabs[0].buf) == empty_src
+
+    let num_src = "10 items\n2 items\n-5 delta\nfoo\n100 max"
+    let st4 = bloodpad.state.state_with_tab("num.txt", "", bloodpad.buffer.TextBuffer.from_str(num_src))
+    bloodpad.state.reduce(mut st4, .TransformLines { op: .SortNumericAsc })
+    assert buf_to_str(st4.tabs[0].buf) == "-5 delta\n2 items\n10 items\n100 max\nfoo"
+    bloodpad.state.reduce(mut st4, .Undo)
+    bloodpad.state.reduce(mut st4, .TransformLines { op: .SortNumericDesc })
+    assert buf_to_str(st4.tabs[0].buf) == "foo\n100 max\n10 items\n2 items\n-5 delta"
+    bloodpad.state.reduce(mut st4, .Undo)
+    bloodpad.state.reduce(mut st4, .TransformLines { op: .SortDesc })
+    assert buf_to_str(st4.tabs[0].buf) == "foo\n2 items\n100 max\n10 items\n-5 delta"
+    bloodpad.state.reduce(mut st4, .Undo)
+    bloodpad.state.reduce(mut st4, .TransformLines { op: .ReverseLines })
+    assert buf_to_str(st4.tabs[0].buf) == "100 max\nfoo\n-5 delta\n2 items\n10 items"
+    bloodpad.state.reduce(mut st4, .Undo)
+    bloodpad.state.reduce(mut st4, .TransformLines { op: .JoinLines })
+    assert buf_to_str(st4.tabs[0].buf) == "10 items 2 items -5 delta foo 100 max"
+    bloodpad.state.reduce(mut st4, .Undo)
+    assert buf_to_str(st4.tabs[0].buf) == num_src
+
+    // 5. Bookmark batch operations (copy, cut, remove bookmarked, remove unmarked, invert) + undo
+    let bm_src = "ERR 1\nOK 2\nERR 3\nOK 4"
+    let st5 = bloodpad.state.state_with_tab("log.txt", "", bloodpad.buffer.TextBuffer.from_str(bm_src))
+    st5.tabs[0].bookmarks = [0u64, 2u64]
+    bloodpad.state.reduce(mut st5, .CopyBookmarkedLines)
+    assert st5.pending_io == .ClipboardCopy { text: "ERR 1\nERR 3" }
+
+    bloodpad.state.reduce(mut st5, .CutBookmarkedLines)
+    assert st5.pending_io == .ClipboardCut { text: "ERR 1\nERR 3" }
+    assert buf_to_str(st5.tabs[0].buf) == "OK 2\nOK 4"
+    assert st5.tabs[0].bookmarks.is_empty()
+    bloodpad.state.reduce(mut st5, .Undo)
+    assert buf_to_str(st5.tabs[0].buf) == bm_src
+
+    st5.tabs[0].bookmarks = [0u64, 2u64]
+    bloodpad.state.reduce(mut st5, .RemoveUnmarkedLines)
+    assert buf_to_str(st5.tabs[0].buf) == "ERR 1\nERR 3"
+    assert st5.tabs[0].bookmarks.len() == 2u64
+    bloodpad.state.reduce(mut st5, .Undo)
+    assert buf_to_str(st5.tabs[0].buf) == bm_src
+
+    st5.tabs[0].bookmarks = [0u64, 2u64]
+    bloodpad.state.reduce(mut st5, .InvertBookmarks)
+    assert st5.tabs[0].bookmarks.len() == 2u64
+    assert st5.tabs[0].bookmarks[0] == 1u64 && st5.tabs[0].bookmarks[1] == 3u64
+    bloodpad.state.reduce(mut st5, .RemoveBookmarkedLines)
+    assert buf_to_str(st5.tabs[0].buf) == "ERR 1\nERR 3"
+    bloodpad.state.reduce(mut st5, .Undo)
+    assert buf_to_str(st5.tabs[0].buf) == bm_src
+}
+
+test "multi-tab search, Find in Files with glob and .git exclusion, bookmark-all-matches, and live UI drawer click-to-jump" {
+    provide { std.sys.Host } {
+        // 1. Glob matching unit checks
+        assert bloodpad.search.glob_matches("", "anything.rs")
+        assert bloodpad.search.glob_matches("*.blood;*.ts", "main.blood")
+        assert bloodpad.search.glob_matches("*.blood;*.ts", "APP.TS")
+        assert !bloodpad.search.glob_matches("*.blood;*.ts", "README.md")
+        assert bloodpad.search.glob_matches("foo_?.txt", "foo_1.txt")
+        assert !bloodpad.search.glob_matches("foo_?.txt", "foo_12.txt")
+
+        // 2. Recursive directory search with glob filtering, .git exclusion & binary file sniff
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_fif") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let root = tmp.path()
+        let sub_src = std.path.join(root, "src")
+        let sub_git = std.path.join(root, ".git")
+        let _ = std.sys.Fs.make_dir_all(sub_src)?
+        let _ = std.sys.Fs.make_dir_all(sub_git)?
+        let f_blood = std.path.join(sub_src, "engine.blood")
+        let f_md = std.path.join(root, "notes.md")
+        let f_git = std.path.join(sub_git, "config.blood")
+        let f_bin = std.path.join(sub_src, "blob.blood")
+
+        std.sys.Fs.write_atomic(f_blood, std.bytes.of_str("fn alpha() {\n    let needle = 42\n    return needle\n}\n").view_of())?
+        std.sys.Fs.write_atomic(f_md, std.bytes.of_str("needle in markdown\n").view_of())?
+        std.sys.Fs.write_atomic(f_git, std.bytes.of_str("needle inside .git must be skipped\n").view_of())?
+        let bin_bytes: Vec<u8> = ['n', 'e', 'e', 'd', 'l', 'e', 0u8, 1u8, 2u8]
+        std.sys.Fs.write_atomic(f_bin, bin_bytes.view_of())?
+
+        let res = bloodpad.search.search_in_files(root, "*.blood", "needle", bloodpad.buffer.SearchOptions {}, 500u64)
+        assert res.error.is_empty()
+        assert res.groups.len() == 1u64
+        assert res.total_hits == 2u64
+        assert res.groups[0].path == f_blood
+        assert res.groups[0].hits[0].line == 1u64
+        assert res.groups[0].hits[1].line == 2u64
+
+        // 3. Multi-tab search + Bookmark All Matching Lines + live ui.Scene click-to-jump
+        let st = bloodpad.state.initial_state()
+        assert st.tabs.len() >= 2u64
+        bloodpad.state.reduce(mut st, .OpenFind { with_replace: false })
+        bloodpad.state.reduce(mut st, .SetFindQuery { text: "fn" })
+        bloodpad.state.reduce(mut st, .BookmarkAllMatches)
+        assert st.tabs[0].bookmarks.len() > 0u64
+
+        bloodpad.state.reduce(mut st, .OpenFindInTabs)
+        bloodpad.state.reduce(mut st, .SetFindQuery { text: "return" })
+        assert st.search_drawer_open
+        assert st.search_drawer_groups.len() >= 2u64
+        assert st.search_drawer_total >= 2u64
+
+        // Switch to tab 0, then click a hit in group 1 inside live ui.Scene to jump straight to tab 1!
+        bloodpad.state.reduce(mut st, .SelectTab { idx: 0u64 })
+        assert st.active_tab == 0u64
+
+        let sh = ui.FakeShell {}
+        let sc = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1380.0, 860.0)
+        bloodpad.state.reduce(mut st, .SetViewportSize { w: 1380.0, h: 860.0 })
+        let _ = sc.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+        let target_id = ui.key("root").child("shell").child("search_drawer").child("sr_scroll").child("sr_list").child("sr_hit_1_0")
+        let hit_rect_opt = sc.rect_of(target_id)
+        assert hit_rect_opt.is_some()
+        if hit_rect_opt is .Some(hr) {
+            let cx = hr.x + hr.w * 0.5
+            let cy = hr.y + hr.h * 0.5
+            sc.input_with(mut st, .Move { x: cx, y: cy }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+            sc.input_with(mut st, .Down { x: cx, y: cy }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+            sc.input_with(mut st, .Up { x: cx, y: cy }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        }
+        assert st.active_tab == 1u64
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct FoldMaskState {
+    pub mask: u8
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FoldMaskAct {
+    Toggle0
+    Toggle1
+    Toggle2
+    FoldAll
+    UnfoldAll
+}
+
+@derive(Copy)
+pub struct FoldMaskModel {
+    pub total_lines: u64
+}
+
+impl verify.Named<FoldMaskAct> for FoldMaskModel {
+    fn action_name(_m: FoldMaskModel, a: FoldMaskAct) -> str {
+        match a {
+            .Toggle0 => "toggle_0"
+            .Toggle1 => "toggle_1"
+            .Toggle2 => "toggle_2"
+            .FoldAll => "fold_all"
+            .UnfoldAll => "unfold_all"
+        }
+    }
+}
+
+impl verify.Model<FoldMaskState, FoldMaskAct> for FoldMaskModel {
+    fn init(_m: FoldMaskModel, mut out: Vec<FoldMaskState>) {
+        out.push(FoldMaskState { mask: 0u8 })
+    }
+
+    fn actions(_m: FoldMaskModel, _s: FoldMaskState, mut out: Vec<FoldMaskAct>) {
+        out.push(.Toggle0)
+        out.push(.Toggle1)
+        out.push(.Toggle2)
+        out.push(.FoldAll)
+        out.push(.UnfoldAll)
+    }
+
+    fn step(_m: FoldMaskModel, s: FoldMaskState, a: FoldMaskAct) -> Option<FoldMaskState> {
+        let next_mask: u8 = match a {
+            .Toggle0 => s.mask ^ 1u8
+            .Toggle1 => s.mask ^ 2u8
+            .Toggle2 => s.mask ^ 4u8
+            .FoldAll => 7u8
+            .UnfoldAll => 0u8
+        }
+        .Some(FoldMaskState { mask: next_mask })
+    }
+
+    fn check(m: FoldMaskModel, s: FoldMaskState, mut broken: Vec<verify.FailureId>) {
+        let ranges: [bloodpad.folding.FoldRange; 3] = [
+            bloodpad.folding.FoldRange { start_line: 0u64, end_line: 8u64, depth: 1u64 },
+            bloodpad.folding.FoldRange { start_line: 1u64, end_line: 4u64, depth: 2u64 },
+            bloodpad.folding.FoldRange { start_line: 5u64, end_line: 7u64, depth: 2u64 },
+        ]
+        let starts: Vec<u64> = []
+        if (s.mask & 1u8) != 0u8 { starts.push(ranges[0].start_line) }
+        if (s.mask & 2u8) != 0u8 { starts.push(ranges[1].start_line) }
+        if (s.mask & 4u8) != 0u8 { starts.push(ranges[2].start_line) }
+        let hidden = bloodpad.folding.build_hidden_spans(ranges[0u64..3u64], starts.view_of())
+        let vis_n = bloodpad.folding.visible_line_count(m.total_lines, hidden.view_of())
+        for v in 0u64..vis_n {
+            let lg = bloodpad.folding.visible_to_logical(v, m.total_lines, hidden.view_of())
+            if bloodpad.folding.is_line_hidden(lg, hidden.view_of()) {
+                broken.push(verify.FailureId.invariant("fold", .Custom("visible_maps_to_hidden")))
+                return
+            }
+            if bloodpad.folding.logical_to_visible(lg, hidden.view_of()) != v {
+                broken.push(verify.FailureId.invariant("fold", .Custom("vis_log_vis_mismatch")))
+                return
+            }
+        }
+        for lg in 0u64..m.total_lines {
+            if !bloodpad.folding.is_line_hidden(lg, hidden.view_of()) {
+                let v = bloodpad.folding.logical_to_visible(lg, hidden.view_of())
+                if bloodpad.folding.visible_to_logical(v, m.total_lines, hidden.view_of()) != lg {
+                    broken.push(verify.FailureId.invariant("fold", .Custom("log_vis_log_mismatch")))
+                    return
+                }
+            }
+        }
+    }
+}
+
+test "code folding preserves logical<->visible bijection, skips collapsed interiors on navigation, auto-unfolds on edit, and passes pkg/verify invariant" {
+    // 1. Brace/bracket folding + indentation folding (Python)
+    let code = "fn outer() {\n    let a = [\n        1,\n        2,\n    ]\n    if a.len() > 0 {\n        foo()\n    }\n}\nlet tail = 99\n"
+    let buf = bloodpad.buffer.TextBuffer.from_str(code)
+    let ranges = bloodpad.folding.compute_fold_ranges(buf, "source.blood", 1000u64)
+    assert ranges.len() == 3u64
+    assert ranges[0].start_line == 0u64 && ranges[0].end_line == 8u64 && ranges[0].depth == 1u64
+    assert ranges[1].start_line == 1u64 && ranges[1].end_line == 4u64 && ranges[1].depth == 2u64
+    assert ranges[2].start_line == 5u64 && ranges[2].end_line == 7u64 && ranges[2].depth == 2u64
+
+    let py = "def calc(x):\n    if x > 0:\n        return x\n    return 0\n\nprint(calc(5))\n"
+    let py_buf = bloodpad.buffer.TextBuffer.from_str(py)
+    let py_ranges = bloodpad.folding.compute_fold_ranges(py_buf, "source.python", 1000u64)
+    assert py_ranges.len() >= 2u64
+    assert py_ranges[0].start_line == 0u64 && py_ranges[0].end_line == 3u64
+
+    // 2. Formal pkg/verify exhaustive invariant check over ALL 2^3 = 8 fold subsets of `ranges`:
+    //    `logical <-> visible` bijection holds for every unhidden line & every visible row!
+    let fold_sp = verify.spec<FoldMaskModel, FoldMaskState, FoldMaskAct>(FoldMaskModel { total_lines: buf.total_lines })
+    let fold_space = fold_sp.explore(verify.ExploreOptions { name: "bloodpad_fold_bijection", deadlock: true })
+    assert fold_space.states_len() == 8u64
+
+    // 3. Editor reducer: FoldLevel(2), caret skips collapsed interiors, and edit auto-unfolds!
+    let st = bloodpad.state.state_with_tab("fold.blood", "", bloodpad.buffer.TextBuffer.from_str(code))
+    bloodpad.state.reduce(mut st, .FoldLevel { level: 2u64 })
+    assert st.tabs[0].folded_starts.len() == 2u64
+    assert bloodpad.folding.is_folded_start(st.tabs[0].folded_starts.view_of(), 1u64)
+    assert bloodpad.folding.is_folded_start(st.tabs[0].folded_starts.view_of(), 5u64)
+    assert !bloodpad.folding.is_folded_start(st.tabs[0].folded_starts.view_of(), 0u64)
+
+    // Place caret on folded header Ln 1, press MoveDown -> skips collapsed lines 2..4 straight to Ln 5!
+    bloodpad.state.reduce(mut st, .ClickPosition { line: 1u64, col: 0u64, extend: false })
+    bloodpad.state.reduce(mut st, .MoveDown { extend: false })
+    let (ln_after_dn, _) = st.tabs[0].buf.offset_to_line_col(st.tabs[0].cursor)
+    assert ln_after_dn == 5u64
+    // MoveDown again skips lines 6..7 straight to Ln 8!
+    bloodpad.state.reduce(mut st, .MoveDown { extend: false })
+    let (ln_after_dn2, _) = st.tabs[0].buf.offset_to_line_col(st.tabs[0].cursor)
+    assert ln_after_dn2 == 8u64
+    // MoveUp jumps cleanly back to Ln 5!
+    bloodpad.state.reduce(mut st, .MoveUp { extend: false })
+    let (ln_after_up, _) = st.tabs[0].buf.offset_to_line_col(st.tabs[0].cursor)
+    assert ln_after_up == 5u64
+
+    // Go to hidden interior Ln 3 (1-based "4") -> auto-unfolds the Ln 1 block!
+    bloodpad.state.reduce(mut st, .OpenGoToLine)
+    bloodpad.state.reduce(mut st, .SetGoToInput { text: "4" })
+    bloodpad.state.reduce(mut st, .SubmitGoToLine)
+    assert !bloodpad.folding.is_folded_start(st.tabs[0].folded_starts.view_of(), 1u64)
+
+    // Fold All -> edit inside folded block via cursor offset -> auto-unfolds!
+    bloodpad.state.reduce(mut st, .FoldAll)
+    assert st.tabs[0].folded_starts.len() == 3u64
+    st.tabs[0].cursor = st.tabs[0].buf.line_start_offset(6u64)
+    st.tabs[0].anchor = st.tabs[0].cursor
+    bloodpad.state.reduce(mut st, .InsertText { text: "// note\n" })
+    assert !bloodpad.folding.is_line_hidden(6u64, st.tabs[0].fold_hidden.view_of())
+
+    bloodpad.state.reduce(mut st, .UnfoldAll)
+    assert st.tabs[0].folded_starts.is_empty()
+    assert st.tabs[0].fold_hidden.is_empty()
+}
+
+test "external file change detection and Live Tail (tail -f) incrementally append in both in-memory and paged modes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_tail") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        // 1. In-memory file: clean auto-reload vs dirty banner + Live Tail append + auto-scroll
+        let log_path = std.path.join(tmp.path(), "app.log")
+        let init_txt = "line 1\nline 2\nline 3\n"
+        std.sys.Fs.write_atomic(log_path, std.bytes.of_str(init_txt).view_of())?
+        let buf = bloodpad.buffer.TextBuffer.open_file(log_path)?
+        let st = bloodpad.state.state_with_tab("app.log", log_path, move buf)
+        st.viewport_rows = 4u64
+        st.tabs[0].disk_stamp = bloodpad.watch.stat_file(log_path)
+
+        // External clean modification -> auto-reloads seamlessly
+        let v2 = "line 1\nline 2\nline 3\nline 4 external\n"
+        std.sys.Fs.write_atomic(log_path, std.bytes.of_str(v2).view_of())?
+        assert bloodpad.state.poll_tab_external_and_tail(mut st, 0u64, false)
+        assert buf_to_str(st.tabs[0].buf) == v2
+        assert !st.tabs[0].external_changed
+
+        // Dirty tab external modification -> sets non-blocking `external_changed` banner without clobbering edits
+        bloodpad.state.reduce(mut st, .InsertText { text: "LOCAL " })
+        assert st.tabs[0].buf.dirty
+        let v3 = "line 1\nline 2\nline 3\nline 4 external\nline 5 on disk\n"
+        std.sys.Fs.write_atomic(log_path, std.bytes.of_str(v3).view_of())?
+        assert bloodpad.state.poll_tab_external_and_tail(mut st, 0u64, false)
+        assert st.tabs[0].external_changed
+        assert buf_to_str(st.tabs[0].buf).starts_with("LOCAL ")
+        bloodpad.state.reduce(mut st, .KeepExternalChange)
+        assert !st.tabs[0].external_changed
+
+        // Reload clean, enable Live Tail (`tail -f`), append lines -> incremental append + auto-scroll to end!
+        let clean_buf = bloodpad.buffer.TextBuffer.open_file(log_path)?
+        bloodpad.state.reduce(mut st, .ReloadLoaded { buf: move clean_buf })
+        st.tabs[0].disk_stamp = bloodpad.watch.stat_file(log_path)
+        bloodpad.state.reduce(mut st, .ToggleTailMode)
+        assert st.tabs[0].tail_mode
+        assert st.tabs[0].tail_pinned
+
+        let appended = "${v3}line 6 tail\nline 7 tail\nline 8 tail\nline 9 tail\n"
+        std.sys.Fs.write_atomic(log_path, std.bytes.of_str(appended).view_of())?
+        assert bloodpad.state.poll_tab_external_and_tail(mut st, 0u64, true)
+        assert buf_to_str(st.tabs[0].buf) == appended
+        assert st.tabs[0].cursor == st.tabs[0].buf.total_bytes
+        assert st.tabs[0].scroll_line > 0u64
+
+        // Scrolling up pauses auto-pin; scrolling back to bottom resumes it
+        bloodpad.state.reduce(mut st, .ScrollToLine { line: 0u64 })
+        assert !st.tabs[0].tail_pinned
+        let appended2 = "${appended}line 10 while scrolled up\n"
+        std.sys.Fs.write_atomic(log_path, std.bytes.of_str(appended2).view_of())?
+        assert bloodpad.state.poll_tab_external_and_tail(mut st, 0u64, true)
+        assert st.tabs[0].scroll_line == 0u64 // stayed pinned at user's scroll position!
+
+        // 2. Paged 64K large-file Live Tail incremental append (extends sparse checkpoints without re-indexing whole file!)
+        let big_path = std.path.join(tmp.path(), "paged_tail.log")
+        let init_big = std.bytes.Bytes.with_capacity(90_000u64)
+        for li in 0u64..1500u64 {
+            init_big.push_str("2026-12-28T09:00:00Z INFO [worker] event=${li} payload=0123456789abcdef\n")
+        }
+        std.sys.Fs.write_atomic(big_path, init_big.view_of())?
+        let paged_buf = bloodpad.buffer.TextBuffer.open_file_with_threshold(big_path, 32_768u64)?
+        assert paged_buf.is_paged()
+        let prev_lines = paged_buf.total_lines
+        let prev_cps = paged_buf.orig_checkpoints.len()
+        let stamp = bloodpad.watch.stat_file(big_path)
+
+        // Append 600 more lines (> 1 CHECKPOINT_STRIDE of 512) and poll incrementally!
+        for li in 1500u64..2100u64 {
+            init_big.push_str("2026-12-28T09:01:00Z INFO [tail] event=${li} payload=fedcba9876543210\n")
+        }
+        std.sys.Fs.write_atomic(big_path, init_big.view_of())?
+        let upd = bloodpad.watch.poll_tail_buffer(mut paged_buf, big_path, mut stamp, 32_768u64)
+        match upd {
+            .Ok(.Appended { added_bytes, added_lines }) => {
+                assert added_bytes > 30_000u64
+                assert added_lines == 600u64
+            }
+            _ => assert false
+        }
+        assert paged_buf.is_paged()
+        assert paged_buf.total_lines == prev_lines + 600u64
+        assert paged_buf.orig_checkpoints.len() > prev_cps
+        // Prefetch & verify newest tail line reads exact appended content!
+        paged_buf.prefetch_viewport(paged_buf.total_lines - 3u64, 5u64)
+        assert paged_buf.line_text(paged_buf.total_lines - 2u64).contains("event=2099")
+    }
+}
+
+test "Tier 2A: Split View sync scroll, Multi-Cursor (Cmd+D / Alt+Click / Column Select), and Smart Word Highlighting" {
+    // 1. Multi-Cursor Cmd+D (SelectNextOccurrence) + synchronized typing/backspace/copy
+    let src = "let foo = 1\nlet bar = foo + 2\nreturn foo\n"
+    let st = bloodpad.state.state_with_tab("mc.blood", "", bloodpad.buffer.TextBuffer.from_str(src))
+    bloodpad.state.reduce(mut st, .ClickPosition { line: 0u64, col: 5u64, extend: false })
+    bloodpad.state.reduce(mut st, .SelectNextOccurrence) // selects first "foo"
+    assert bloodpad.state.selected_text(st.tabs[0]) == "foo"
+    assert st.tabs[0].extra_carets.is_empty()
+
+    bloodpad.state.reduce(mut st, .SelectNextOccurrence) // adds second "foo"
+    bloodpad.state.reduce(mut st, .SelectNextOccurrence) // adds third "foo"
+    assert st.tabs[0].extra_carets.len() == 2u64
+
+    // Synchronized typing replaces all 3 occurrences simultaneously!
+    bloodpad.state.reduce(mut st, .InsertText { text: "baz" })
+    assert buf_to_str(st.tabs[0].buf) == "let baz = 1\nlet bar = baz + 2\nreturn baz\n"
+    // Synchronized backspace edits all 3 carets
+    bloodpad.state.reduce(mut st, .Backspace)
+    assert buf_to_str(st.tabs[0].buf) == "let ba = 1\nlet bar = ba + 2\nreturn ba\n"
+    bloodpad.state.reduce(mut st, .ClearExtraCarets)
+    assert st.tabs[0].extra_carets.is_empty()
+
+    // 2. Column / Rectangular selection (Alt+Click + Alt+Drag) + synchronized multi-copy
+    let col_src = "aa_11\nbb_22\ncc_33\n"
+    let st2 = bloodpad.state.state_with_tab("col.txt", "", bloodpad.buffer.TextBuffer.from_str(col_src))
+    bloodpad.state.reduce(mut st2, .AddCaretAt { line: 0u64, col: 3u64 })
+    bloodpad.state.reduce(mut st2, .UpdateColumnSelect { line: 2u64, col: 5u64 })
+    assert st2.tabs[0].extra_carets.len() == 2u64
+    bloodpad.state.reduce(mut st2, .RequestCopy)
+    assert st2.pending_io == .ClipboardCopy { text: "11\n22\n33" }
+    bloodpad.state.reduce(mut st2, .InsertText { text: "99" })
+    assert buf_to_str(st2.tabs[0].buf) == "aa_99\nbb_99\ncc_99\n"
+
+    // 3. Split View (side-by-side 2-pane + clone + sync vertical scroll) & live ui.Scene render
+    let st3 = bloodpad.state.initial_state()
+    assert !st3.split_open
+    bloodpad.state.reduce(mut st3, .ToggleSplitView)
+    assert st3.split_open
+    assert st3.split_tab == 1u64
+    assert !st3.split_hl_lines.is_empty()
+
+    // Independent scroll without sync
+    bloodpad.state.reduce(mut st3, .ScrollToLine { line: 10u64 })
+    assert st3.tabs[0].scroll_line == 10u64
+    assert st3.split_scroll_line == 0u64
+
+    // Enable Sync V -> scrolling left pane syncs right pane!
+    bloodpad.state.reduce(mut st3, .ToggleSplitSyncV)
+    assert st3.split_scroll_line == 10u64
+    bloodpad.state.reduce(mut st3, .ScrollToLine { line: 15u64 })
+    assert st3.split_scroll_line == 15u64
+
+    // Live ui.Scene renders split_pane cleanly
+    let sh = ui.FakeShell {}
+    let sc = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1380.0, 860.0)
+    bloodpad.state.reduce(mut st3, .SetViewportSize { w: 1380.0, h: 860.0 })
+    let _ = sc.step_with(st3, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    assert sc.rect_of(ui.key("root").child("shell").child("editor_body").child("split_pane")).is_some()
+    bloodpad.state.reduce(mut st3, .CloseSplitView)
+    assert !st3.split_open
+}
+
+test "Tier 2B: Encoding detection/conversion, Extended Search (\\n/\\t/\\xNN), Document Summary, Read-Only lock, Rename & Trash" {
+    provide { std.sys.Host } {
+        // 1. Encoding detection & lossless roundtrip (UTF-8 BOM, UTF-16 LE, UTF-16 BE, Windows-1252, ISO-8859-1)
+        let sample = "Hello € café — BloodPad\nLine 2"
+        let utf8_raw = std.bytes.of_str(sample)
+        assert bloodpad.encoding.detect_encoding(utf8_raw.view_of()) is .Utf8
+
+        let bom_bytes = bloodpad.encoding.encode_from_utf8(utf8_raw.view_of(), .Utf8Bom)
+        assert bloodpad.encoding.detect_encoding(bom_bytes.view_of()) is .Utf8Bom
+        let bom_dec = bloodpad.encoding.decode_to_utf8(bom_bytes.view_of(), .Utf8Bom)
+        assert bloodpad.buffer.bytes_to_utf8_lossy(bom_dec.view_of()) == sample
+
+        let u16le = bloodpad.encoding.encode_from_utf8(utf8_raw.view_of(), .Utf16Le)
+        assert bloodpad.encoding.detect_encoding(u16le.view_of()) is .Utf16Le
+        let u16le_buf = bloodpad.buffer.TextBuffer.from_bytes(move u16le)
+        assert u16le_buf.encoding is .Utf16Le
+        assert buf_to_str(u16le_buf) == sample
+
+        let u16be = bloodpad.encoding.encode_from_utf8(utf8_raw.view_of(), .Utf16Be)
+        assert bloodpad.encoding.detect_encoding(u16be.view_of()) is .Utf16Be
+        let u16be_buf = bloodpad.buffer.TextBuffer.from_bytes(move u16be)
+        assert u16be_buf.encoding is .Utf16Be
+        assert buf_to_str(u16be_buf) == sample
+
+        let cp1252 = bloodpad.encoding.encode_from_utf8(utf8_raw.view_of(), .Windows1252)
+        assert bloodpad.encoding.detect_encoding(cp1252.view_of()) is .Windows1252
+        let cp1252_buf = bloodpad.buffer.TextBuffer.from_bytes(move cp1252)
+        assert cp1252_buf.encoding is .Windows1252
+        assert buf_to_str(cp1252_buf) == sample
+
+        // Save UTF-16 LE file atomically and reload -> preserves encoding!
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_enc") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let u16_path = std.path.join(tmp.path(), "wide.txt")
+        u16le_buf.save_atomic(u16_path)?
+        let reopened = bloodpad.buffer.TextBuffer.open_file(u16_path)?
+        assert reopened.encoding is .Utf16Le
+        assert buf_to_str(reopened) == sample
+
+        // 2. Extended Search Mode (\n, \t, \x41) find & replace
+        assert bloodpad.encoding.unescape_extended("a\\nb\\tc\\x41\\\\") == "a\nb\tcA\\"
+        let ext_src = "alpha\nbeta\tgamma\nalpha\nbeta"
+        let st = bloodpad.state.state_with_tab("ext.txt", "", bloodpad.buffer.TextBuffer.from_str(ext_src))
+        bloodpad.state.reduce(mut st, .OpenFind { with_replace: true })
+        bloodpad.state.reduce(mut st, .ToggleFindExtended)
+        assert st.find_opts.use_extended
+        bloodpad.state.reduce(mut st, .SetFindQuery { text: "alpha\\nbeta" })
+        assert st.tabs[0].find_hits.len() == 2u64
+        bloodpad.state.reduce(mut st, .SetReplaceText { text: "X\\tY" })
+        bloodpad.state.reduce(mut st, .ReplaceAll)
+        assert buf_to_str(st.tabs[0].buf) == "X\tY\tgamma\nX\tY"
+
+        // 3. Document Summary + Read-Only lock + Rename modal + live UI render
+        let sm = bloodpad.multicursor.compute_doc_summary(st.tabs[0].buf, 0u64, 3u64)
+        assert sm.lines == 2u64
+        assert sm.words >= 4u64
+        assert sm.sel_bytes == 3u64
+
+        bloodpad.state.reduce(mut st, .ToggleReadOnly)
+        assert st.tabs[0].read_only
+        let before_ro = buf_to_str(st.tabs[0].buf)
+        bloodpad.state.reduce(mut st, .InsertText { text: "BLOCKED" })
+        assert buf_to_str(st.tabs[0].buf) == before_ro
+        bloodpad.state.reduce(mut st, .ToggleReadOnly)
+        assert !st.tabs[0].read_only
+
+        bloodpad.state.reduce(mut st, .OpenRenameFile { idx: 0u64 })
+        assert st.modal is .RenameFile
+        bloodpad.state.reduce(mut st, .SetRenameInput { text: "renamed.blood" })
+        bloodpad.state.reduce(mut st, .ConfirmModal)
+        assert st.modal is .None
+        assert st.tabs[0].title == "renamed.blood"
+
+        bloodpad.state.reduce(mut st, .OpenDocumentSummary)
+        let sh = ui.FakeShell {}
+        let sc = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1280.0, 800.0)
+        bloodpad.state.reduce(mut st, .SetViewportSize { w: 1280.0, h: 800.0 })
+        let _ = sc.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+        assert sc.rect_of(ui.key("root").child("modal_backdrop").child("summary_card")).is_some()
+
+        bloodpad.state.reduce(mut st, .OpenEncodingPicker)
+        sc.invalidate()
+        let _ = sc.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+        assert sc.rect_of(ui.key("root").child("modal_backdrop").child("enc_card")).is_some()
+    }
+}

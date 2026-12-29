@@ -1,0 +1,1732 @@
+/// Live desktop event loop (`run_desktop`), `on_msg`, and deferred `PendingIo` execution.
+namespace bloodpad.gui
+
+/// Background update worker job executed off the UI thread by the single-owner update actor.
+priv enum UpdateBgJob {
+    Check {
+        gen: u64
+        channel: bloodpad.updates.UpdateChannel
+        state_path: str
+        tmp_dir: str
+    }
+    StageLinux {
+        gen: u64
+        update: bloodpad.updates.AvailableUpdate
+        install_root: str
+        bin_link: str
+        xdg_data_dir: str
+    }
+}
+
+/// Completed background update event delivered back to the UI thread via `std.sync.Channel`.
+priv enum UpdateBgEvent {
+    CheckDone {
+        gen: u64
+        channel: bloodpad.updates.UpdateChannel
+        outcome: bloodpad.updates.CheckOutcome
+    }
+    StageDone {
+        gen: u64
+        res: Result<bloodpad.updates.StagedUpdate, str>
+    }
+}
+
+/// Runs the single-owner background update actor loop off the UI thread inside `scope { fork { ... } }`.
+/// Honors cooperative `cancel` so app shutdown aborts any active `curl` request within ~100 ms.
+priv fn run_update_worker_loop(
+    job_ch: std.sync.Channel<UpdateBgJob>,
+    evt_ch: std.sync.Channel<UpdateBgEvent>,
+    cancel: std.sync.Atomic<bool>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    loop {
+        if cancel.load(.Acquire) { break }
+        let job = try {
+            job_ch.recv()?
+        } catch {
+            std.sync.ChannelClosed => break
+        }
+        if cancel.load(.Acquire) { break }
+        let ev: UpdateBgEvent = match move job {
+            .Check { gen, channel, state_path, tmp_dir } => {
+                let cfg = bloodpad.updates.FetchConfig { channel }
+                let outcome = bloodpad.updates.check_for_updates_with_paths(cfg, state_path, tmp_dir, cancel)
+                UpdateBgEvent.CheckDone { gen, channel, outcome }
+            }
+            .StageLinux { gen, update, install_root, bin_link, xdg_data_dir } => {
+                let res = bloodpad.updates.stage_linux_update_cancellable(
+                    update,
+                    install_root,
+                    bin_link,
+                    xdg_data_dir,
+                    false,
+                    cancel,
+                )
+                UpdateBgEvent.StageDone { gen, res }
+            }
+        }
+        let _ = evt_ch.send(move ev)
+    }
+}
+
+/// Coalesces any superseded queued jobs in `job_ch` before enqueuing the latest job so the queue
+/// never backs up with stale requests, returning `false` if the worker channel is closed/unavailable.
+priv fn enqueue_coalesced_update_job(
+    job_ch: std.sync.Channel<UpdateBgJob>,
+    move job: UpdateBgJob,
+) -> bool {
+    loop {
+        match job_ch.try_recv() {
+            .Ok(_) => continue
+            .Err(_) => break
+        }
+    }
+    job_ch.try_send(move job) is .Ok(())
+}
+
+/// Pure reducer hook passed to `ui.Scene.input_with` / `ui.Tape`.
+pub fn on_msg(
+    mut s: bloodpad.model.EditorState,
+    move msg: bloodpad.model.Msg,
+    move cmds: ui.Cmds<bloodpad.model.Msg>,
+) -> ui.Cmds<bloodpad.model.Msg> {
+    bloodpad.state.reduce(mut s, move msg)
+    move cmds
+}
+
+/// Executes any deferred `PendingIo` action (native Open/Save/Grammar dialogs, Linguist fetch,
+/// background update checks/staging, verified release link opening, and atomic Linux restart).
+priv fn process_pending_io(
+    mut s: bloodpad.model.EditorState,
+    mut sh: ui.Window,
+    mut scene: ui.Scene<bloodpad.model.Msg>,
+    job_ch: std.sync.Channel<UpdateBgJob>,
+)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost, ui.desktop.Host }
+{
+    let pending = std.mem.replace(mut s.pending_io, .None)
+    match move pending {
+        .None => {}
+        .OpenFileDialog => {
+            let threshold = s.settings.paged_threshold_mb * 1_048_576u64
+            let picked: Result<Option<Vec<str>>, str> = try {
+                Result.Ok(ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                    title: .Some("Open File in BloodPad")
+                    allows_multiple: true
+                })?)
+            } catch {
+                e => Result.Err("Open dialog unavailable: $e")
+            }
+            match move picked {
+                .Err(msg) => bloodpad.state.reduce(mut s, .SetToast { text: msg })
+                .Ok(.Some(paths)) => {
+                    for i in 0u64..paths.len() {
+                        let p = paths[i].clone()
+                        let res: Result<bloodpad.buffer.TextBuffer, str> = try {
+                            let buf = bloodpad.buffer.TextBuffer.open_file_with_threshold(p, threshold)?
+                            Result.Ok(move buf)
+                        } catch {
+                            std.sys.IoError { .. } => Result.Err("Failed to open $p")
+                        }
+                        match move res {
+                            .Ok(buf) => {
+                                bloodpad.state.reduce(mut s, .OpenFileLoaded {
+                                    title: bloodpad.state.basename_of(p)
+                                    path: p
+                                    buf: move buf
+                                })
+                            }
+                            .Err(err) => bloodpad.state.reduce(mut s, .SetToast { text: err })
+                        }
+                    }
+                }
+                .Ok(.None) => {}
+            }
+        }
+        .OpenSpecificPath { path } => {
+            let threshold = s.settings.paged_threshold_mb * 1_048_576u64
+            let res: Result<bloodpad.buffer.TextBuffer, str> = try {
+                let buf = bloodpad.buffer.TextBuffer.open_file_with_threshold(path, threshold)?
+                Result.Ok(move buf)
+            } catch {
+                std.sys.IoError { .. } => Result.Err("Failed to open $path")
+            }
+            match move res {
+                .Ok(buf) => {
+                    bloodpad.state.reduce(mut s, .OpenFileLoaded {
+                        title: bloodpad.state.basename_of(path)
+                        path
+                        buf: move buf
+                    })
+                }
+                .Err(err) => bloodpad.state.reduce(mut s, .SetToast { text: err })
+            }
+        }
+        .SaveActiveTab => {
+            if s.active_tab >= s.tabs.len() { return }
+            let existing_path = s.tabs[s.active_tab].path.clone()
+            if existing_path.is_empty() {
+                s.pending_io = .SaveActiveTabAs
+                process_pending_io(mut s, mut sh, mut scene, job_ch)
+                return
+            }
+            if s.settings.trim_trailing_on_save && !s.tabs[s.active_tab].buf.is_paged() {
+                bloodpad.state.reduce(mut s, .TrimTrailingWhitespace)
+            }
+            if s.settings.ensure_final_newline && !s.tabs[s.active_tab].buf.is_paged() && s.tabs[s.active_tab].buf.total_bytes > 0u64 {
+                let end_off = s.tabs[s.active_tab].buf.total_bytes
+                let tail = s.tabs[s.active_tab].buf.read_range_cached(end_off - 1u64, 1u64)
+                if tail.len() == 1u64 && tail[0] != '\n' && tail[0] != '\r' {
+                    let eol_s = s.tabs[s.active_tab].buf.eol.bytes()
+                    let c = s.tabs[s.active_tab].cursor
+                    s.tabs[s.active_tab].buf.insert_str(end_off, eol_s, c, c)
+                }
+            }
+            let ok = try {
+                s.tabs[s.active_tab].buf.save_atomic(existing_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if ok {
+                s.tabs[s.active_tab].disk_stamp = bloodpad.watch.stat_file(existing_path)
+                s.tabs[s.active_tab].external_changed = false
+                bloodpad.state.reduce(mut s, .FileSaved {
+                    path: existing_path.clone()
+                    title: bloodpad.state.basename_of(existing_path)
+                })
+            } else {
+                bloodpad.state.reduce(mut s, .SetToast { text: "Save failed: $existing_path" })
+            }
+        }
+        .SaveAllTabs => {
+            let saved_n: u64 = 0u64
+            for ti in 0u64..s.tabs.len() {
+                let tp = s.tabs[ti].path.clone()
+                if !tp.is_empty() && s.tabs[ti].buf.dirty {
+                    let ok = try {
+                        s.tabs[ti].buf.save_atomic(tp)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if ok {
+                        s.tabs[ti].buf.dirty = false
+                        s.tabs[ti].disk_stamp = bloodpad.watch.stat_file(tp)
+                        s.tabs[ti].external_changed = false
+                        saved_n += 1u64
+                    }
+                }
+            }
+            bloodpad.state.reduce(mut s, .SetToast { text: "Saved $saved_n modified file(s)" })
+        }
+        .ReloadActiveTab => {
+            if s.active_tab >= s.tabs.len() { return }
+            let tp = s.tabs[s.active_tab].path.clone()
+            if tp.is_empty() {
+                bloodpad.state.reduce(mut s, .SetToast { text: "Tab is not backed by a file on disk" })
+                return
+            }
+            let threshold = s.settings.paged_threshold_mb * 1_048_576u64
+            let res: Result<bloodpad.buffer.TextBuffer, str> = try {
+                let buf = bloodpad.buffer.TextBuffer.open_file_with_threshold(tp, threshold)?
+                Result.Ok(move buf)
+            } catch {
+                std.sys.IoError { .. } => Result.Err("Reload failed: $tp")
+            }
+            match move res {
+                .Ok(buf) => {
+                    bloodpad.state.reduce(mut s, .ReloadLoaded { buf: move buf })
+                    s.tabs[s.active_tab].disk_stamp = bloodpad.watch.stat_file(tp)
+                }
+                .Err(err) => bloodpad.state.reduce(mut s, .SetToast { text: err })
+            }
+        }
+        .ReloadTabAt { idx } => {
+            if idx >= s.tabs.len() { return }
+            s.active_tab = idx
+            let tp = s.tabs[idx].path.clone()
+            if tp.is_empty() {
+                bloodpad.state.reduce(mut s, .SetToast { text: "Tab is not backed by a file on disk" })
+                return
+            }
+            let threshold = s.settings.paged_threshold_mb * 1_048_576u64
+            let res: Result<bloodpad.buffer.TextBuffer, str> = try {
+                let buf = bloodpad.buffer.TextBuffer.open_file_with_threshold(tp, threshold)?
+                Result.Ok(move buf)
+            } catch {
+                std.sys.IoError { .. } => Result.Err("Reload failed: $tp")
+            }
+            match move res {
+                .Ok(buf) => {
+                    bloodpad.state.reduce(mut s, .ReloadLoaded { buf: move buf })
+                    s.tabs[s.active_tab].disk_stamp = bloodpad.watch.stat_file(tp)
+                }
+                .Err(err) => bloodpad.state.reduce(mut s, .SetToast { text: err })
+            }
+        }
+        .RevealActiveFile => {
+            if s.active_tab >= s.tabs.len() { return }
+            let tp = s.tabs[s.active_tab].path.clone()
+            if tp.is_empty() {
+                bloodpad.state.reduce(mut s, .SetToast { text: "Save the file first to reveal in Finder" })
+                return
+            }
+            let reveal_res: Result<bool, str> = try {
+                ui.desktop.reveal_file(tp)?
+                Result.Ok(true)
+            } catch {
+                e => Result.Err("Reveal failed: $e")
+            }
+            if reveal_res is .Err(err) {
+                bloodpad.state.reduce(mut s, .SetToast { text: err })
+            }
+        }
+        .RevealPath { path } => {
+            if path.is_empty() { return }
+            let reveal_res: Result<bool, str> = try {
+                ui.desktop.reveal_file(path)?
+                Result.Ok(true)
+            } catch {
+                e => Result.Err("Reveal failed: $e")
+            }
+            if reveal_res is .Err(err) {
+                bloodpad.state.reduce(mut s, .SetToast { text: err })
+            }
+        }
+        .SaveActiveTabAs => {
+            if s.active_tab >= s.tabs.len() { return }
+            let default_name = s.tabs[s.active_tab].title.clone()
+            let picked: Result<Option<str>, str> = try {
+                Result.Ok(ui.desktop.save_file(ui.desktop.SaveFileOptions {
+                    title: .Some("Save File As")
+                    default_name: .Some(default_name)
+                })?)
+            } catch {
+                e => Result.Err("Save dialog unavailable: $e")
+            }
+            match move picked {
+                .Err(msg) => bloodpad.state.reduce(mut s, .SetToast { text: msg })
+                .Ok(.Some(save_path)) => {
+                    let ok = try {
+                        s.tabs[s.active_tab].buf.save_atomic(save_path)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if ok {
+                        s.tabs[s.active_tab].disk_stamp = bloodpad.watch.stat_file(save_path)
+                        s.tabs[s.active_tab].external_changed = false
+                        bloodpad.state.reduce(mut s, .FileSaved {
+                            path: save_path.clone()
+                            title: bloodpad.state.basename_of(save_path)
+                        })
+                    } else {
+                        bloodpad.state.reduce(mut s, .SetToast { text: "Save failed: $save_path" })
+                    }
+                }
+                .Ok(.None) => {}
+            }
+        }
+        .LoadGrammarDialog => {
+            let picked: Result<Option<Vec<str>>, str> = try {
+                Result.Ok(ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                    title: .Some("Load Syntax Grammar")
+                    allows_multiple: false
+                    allowed_extensions: ["json", "tmLanguage", "plist"]
+                })?)
+            } catch {
+                e => Result.Err("Grammar picker unavailable: $e")
+            }
+            match move picked {
+                .Err(msg) => bloodpad.state.reduce(mut s, .SetToast { text: msg })
+                .Ok(.Some(paths)) => {
+                    if paths.len() > 0u64 {
+                        let gp = paths[0].clone()
+                        let raw_opt: Option<str> = try {
+                            .Some(std.sys.Fs.read_text(gp)?)
+                        } catch {
+                            std.sys.IoError { .. } => .None
+                            std.Malformed { .. } => .None
+                        }
+                        match move raw_opt {
+                            .None => bloodpad.state.reduce(mut s, .SetToast { text: "Could not read grammar file" })
+                            .Some(raw) => {
+                                match bloodpad.config.parse_any_tmlanguage(raw) {
+                                    .Ok((g, _)) => {
+                                        g.is_builtin = false
+                                        g.source_path = gp.clone()
+                                        let installed_note = match bloodpad.config.install_grammar_file(gp) {
+                                            .Ok(_) => " (saved to grammars folder)"
+                                            .Err(_) => ""
+                                        }
+                                        let g_name = g.name.clone()
+                                        let g_rules = g.compiled_rules
+                                        bloodpad.state.reduce(mut s, .GrammarLoaded { grammar: move g })
+                                        if !installed_note.is_empty() {
+                                            bloodpad.state.reduce(mut s, .SetToast { text: "Loaded $g_name ($g_rules rules)$installed_note" })
+                                        }
+                                    }
+                                    .Err(e) => bloodpad.state.reduce(mut s, .SetToast { text: "Grammar error: $e" })
+                                }
+                            }
+                        }
+                    }
+                }
+                .Ok(.None) => {}
+            }
+        }
+        .ReloadGrammarsFolder => {
+            let n = bloodpad.config.load_pluggable_grammars(mut s)
+            if n > 0u64 {
+                bloodpad.state.reduce(mut s, .SetToast { text: "Loaded $n pluggable syntax grammar(s) from config folder" })
+            } else {
+                bloodpad.state.reduce(mut s, .SetToast { text: "No extra syntax grammar files found in grammars folder" })
+            }
+        }
+        .SyncLinguistCatalog => {
+            match bloodpad.linguist.sync_linguist_catalog() {
+                .Ok((merged, ling_n, sub_n)) => {
+                    s.catalog = move merged
+                    bloodpad.state.reduce(mut s, .SetToast { text: "Synced GitHub Linguist: $ling_n languages across $sub_n submodules" })
+                }
+                .Err(e) => bloodpad.state.reduce(mut s, .SetToast { text: "Linguist sync failed: $e" })
+            }
+        }
+        .InstallCatalogGrammar { idx } => {
+            if idx < s.catalog.len() {
+                let entry = bloodpad.linguist.CatalogEntry {
+                    name: s.catalog[idx].name.clone()
+                    scope_name: s.catalog[idx].scope_name.clone()
+                    extensions: s.catalog[idx].extensions.clone()
+                    source_label: s.catalog[idx].source_label.clone()
+                    grammar_url: s.catalog[idx].grammar_url.clone()
+                    repo_url: s.catalog[idx].repo_url.clone()
+                }
+                match bloodpad.linguist.install_catalog_entry(entry) {
+                    .Ok((g, _)) => {
+                        let gn = g.name.clone()
+                        let gr = g.compiled_rules
+                        bloodpad.state.reduce(mut s, .GrammarLoaded { grammar: move g })
+                        bloodpad.state.reduce(mut s, .SetToast { text: "Installed & activated $gn ($gr rules)" })
+                    }
+                    .Err(e) => bloodpad.state.reduce(mut s, .SetToast { text: e })
+                }
+            }
+        }
+        .RemoveGrammar { scope_name } => {
+            match bloodpad.config.remove_installed_grammar(mut s, scope_name) {
+                .Ok(msg) => bloodpad.state.reduce(mut s, .SetToast { text: msg })
+                .Err(err) => bloodpad.state.reduce(mut s, .SetToast { text: err })
+            }
+        }
+        .GenerateLargeDemo => {
+            let demo_path = std.path.join(bloodpad.config.temp_dir_path(), "bloodpad-50mb-demo.log")
+            let t0 = std.perf.now_ns()
+            let gen_ok = try {
+                let _ = bloodpad.samples.generate_large_log_file(demo_path, 50u64)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if gen_ok {
+                let opened: Result<bloodpad.buffer.TextBuffer, str> = try {
+                    let buf = bloodpad.buffer.TextBuffer.open_file(demo_path)?
+                    Result.Ok(move buf)
+                } catch {
+                    std.sys.IoError { .. } => Result.Err("Failed opening 50MB demo")
+                }
+                let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+                match move opened {
+                    .Ok(buf) => {
+                        bloodpad.state.reduce(mut s, .OpenFileLoaded {
+                            title: "bloodpad-50mb-demo.log"
+                            path: demo_path
+                            buf: move buf
+                        })
+                        bloodpad.state.sync_host_buffers(mut s)
+                        bloodpad.state.reduce(mut s, .SetToast { text: "Generated & opened 50 MiB file in ${elapsed_ms} ms (PAGED 64K)" })
+                    }
+                    .Err(e) => bloodpad.state.reduce(mut s, .SetToast { text: e })
+                }
+            }
+        }
+        .ClipboardCopy { text } | .ClipboardCut { text } => {
+            let _ = sh.clipboard_write(text)
+        }
+        .ClipboardPaste => {
+            match sh.clipboard_read() {
+                .Some(txt) => bloodpad.state.reduce(mut s, .PasteReceived { text: move txt })
+                .None => {}
+            }
+        }
+        .DiscardSession => {
+            bloodpad.config.clear_session()
+        }
+        .PickSearchFolder => {
+            let picked: Result<Option<Vec<str>>, str> = try {
+                Result.Ok(ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                    title: .Some("Select Folder for Find in Files")
+                    can_choose_files: false
+                    can_choose_directories: true
+                    allows_multiple: false
+                })?)
+            } catch {
+                e => Result.Err("Folder picker unavailable: $e")
+            }
+            match move picked {
+                .Err(msg) => bloodpad.state.reduce(mut s, .SetToast { text: msg })
+                .Ok(.Some(paths)) => {
+                    if paths.len() > 0u64 {
+                        bloodpad.state.reduce(mut s, .SetSearchDir { text: paths[0].clone() })
+                    }
+                }
+                .Ok(.None) => {}
+            }
+        }
+        .RunFindInFiles { dir, glob, query, opts } => {
+            let out = bloodpad.search.search_in_files(dir, glob, query, opts, s.settings.max_search_hits)
+            bloodpad.state.reduce(mut s, .ApplyMultiSearchResults { out: move out, query })
+        }
+        .OpenAndJump { path, line, col, match_len } => {
+            let threshold = s.settings.paged_threshold_mb * 1_048_576u64
+            let res: Result<bloodpad.buffer.TextBuffer, str> = try {
+                let buf = bloodpad.buffer.TextBuffer.open_file_with_threshold(path, threshold)?
+                Result.Ok(move buf)
+            } catch {
+                std.sys.IoError { .. } => Result.Err("Failed to open $path")
+            }
+            match move res {
+                .Ok(buf) => bloodpad.state.reduce(mut s, .OpenFileLoadedAndJump {
+                    title: bloodpad.state.basename_of(path)
+                    path
+                    buf: move buf
+                    line
+                    col
+                    match_len
+                })
+                .Err(err) => bloodpad.state.reduce(mut s, .SetToast { text: err })
+            }
+        }
+        .ReloadWithEncoding { enc } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let tp = s.tabs[s.active_tab].path.clone()
+            if tp.is_empty() { return }
+            let res: Result<bloodpad.buffer.TextBuffer, str> = try {
+                let buf = bloodpad.buffer.TextBuffer.open_file_with_encoding(tp, enc)?
+                Result.Ok(move buf)
+            } catch {
+                std.sys.IoError { .. } => Result.Err("Reload with ${enc.label()} failed")
+            }
+            match move res {
+                .Ok(buf) => {
+                    bloodpad.state.reduce(mut s, .ReloadLoaded { buf: move buf })
+                    s.tabs[s.active_tab].disk_stamp = bloodpad.watch.stat_file(tp)
+                    bloodpad.state.reduce(mut s, .SetToast { text: "Reloaded as ${enc.label()}" })
+                }
+                .Err(err) => bloodpad.state.reduce(mut s, .SetToast { text: err })
+            }
+        }
+        .RenameTabFile { idx, new_name } => {
+            if idx >= s.tabs.len() { return }
+            let old_path = s.tabs[idx].path.clone()
+            if old_path.is_empty() { return }
+            let parent_opt: Option<str> = try { .Some(std.path.parent(old_path)?) } catch { NotFound => .None }
+            let new_path = match parent_opt {
+                .Some(dir) => if dir.is_empty() { new_name.clone() } else { std.path.join(dir, new_name) }
+                .None => new_name.clone()
+            }
+            let ok = try {
+                std.sys.Fs.rename(old_path, new_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if ok {
+                s.tabs[idx].disk_stamp = bloodpad.watch.stat_file(new_path)
+                bloodpad.state.reduce(mut s, .FileRenamed { idx, path: new_path, title: new_name })
+            } else {
+                bloodpad.state.reduce(mut s, .SetToast { text: "Rename failed: $new_name" })
+            }
+        }
+        .TrashTabFile { idx } => {
+            if idx >= s.tabs.len() { return }
+            let target = s.tabs[idx].path.clone()
+            let base = s.tabs[idx].title.clone()
+            if target.is_empty() { return }
+            let moved = if std.os.macos() {
+                match std.sys.Env.var("HOME") {
+                    .Some(home) => {
+                        let trash_dir = std.path.join(home, ".Trash")
+                        let dest = std.path.join(trash_dir, base)
+                        try {
+                            std.sys.Fs.rename(target, dest)?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                    }
+                    .None => false
+                }
+            } else {
+                false
+            }
+            let removed = if moved {
+                true
+            } else {
+                try {
+                    std.sys.Fs.remove(target)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+            }
+            if removed {
+                bloodpad.state.reduce(mut s, .CloseTab { idx })
+                bloodpad.state.reduce(mut s, .SetToast { text: if moved { "Moved $base to Trash" } else { "Deleted $base" } })
+            } else {
+                bloodpad.state.reduce(mut s, .SetToast { text: "Could not move $base to Trash" })
+            }
+        }
+        .PickWorkspaceFolder => {
+            let picked: Result<Option<Vec<str>>, str> = try {
+                Result.Ok(ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                    title: .Some("Open Folder as Workspace")
+                    can_choose_files: false
+                    can_choose_directories: true
+                })?)
+            } catch {
+                e => Result.Err("Folder picker unavailable: $e")
+            }
+            match move picked {
+                .Err(err) => bloodpad.state.reduce(mut s, .SetToast { text: err })
+                .Ok(.Some(paths)) => {
+                    if paths.len() > 0u64 {
+                        let ws = bloodpad.folder_tree.open_workspace(paths[0].clone(), s.workspace.show_hidden)
+                        bloodpad.state.reduce(mut s, .ApplyWorkspaceState { ws: move ws })
+                    }
+                }
+                .Ok(.None) => {}
+            }
+        }
+        .OpenWorkspaceRoot { path } => {
+            let ws = bloodpad.folder_tree.open_workspace(path, s.workspace.show_hidden)
+            bloodpad.state.reduce(mut s, .ApplyWorkspaceState { ws: move ws })
+        }
+        .ToggleWorkspaceDir { path } => {
+            let _ = bloodpad.folder_tree.toggle_dir(mut s.workspace, path)
+            bloodpad.state.rebuild_workspace_rows(mut s)
+        }
+        .RefreshWorkspace => {
+            bloodpad.folder_tree.refresh_workspace(mut s.workspace)
+            bloodpad.state.rebuild_workspace_rows(mut s)
+            bloodpad.state.reduce(mut s, .SetToast { text: "Refreshed workspace tree" })
+        }
+        .SaveNamedMacro { name, script } => {
+            let res: Result<str, str> = try {
+                Result.Ok(bloodpad.macro_lua.save_lua_macro(name, script)?)
+            } catch {
+                std.sys.IoError { .. } => Result.Err("Failed to save macro $name")
+            }
+            match move res {
+                .Ok(_) => {
+                    let list = bloodpad.macro_lua.list_saved_macros()
+                    bloodpad.state.reduce(mut s, .ApplySavedMacros { macros: move list })
+                    bloodpad.state.reduce(mut s, .SetToast { text: "Saved Lua macro '$name.lua'" })
+                }
+                .Err(err) => bloodpad.state.reduce(mut s, .SetToast { text: err })
+            }
+        }
+        .LoadAndRunSavedMacro { name, path } => {
+            let res: Result<str, str> = try {
+                Result.Ok(bloodpad.macro_lua.load_lua_macro(path)?)
+            } catch {
+                std.sys.IoError { .. } => Result.Err("Failed to read macro $name")
+                std.Malformed { .. } => Result.Err("Macro $name is not valid UTF-8")
+            }
+            match move res {
+                .Ok(script) => bloodpad.state.reduce(mut s, .RunLoadedLuaMacro { name, script: move script })
+                .Err(err) => bloodpad.state.reduce(mut s, .SetToast { text: err })
+            }
+        }
+        .RefreshSavedMacros => {
+            let list = bloodpad.macro_lua.list_saved_macros()
+            bloodpad.state.reduce(mut s, .ApplySavedMacros { macros: move list })
+        }
+        .CheckForUpdates { gen, channel } => {
+            let state_path = bloodpad.updates.anti_rollback_path() ?? ""
+            let tmp_dir = bloodpad.config.temp_dir_path()
+            if !enqueue_coalesced_update_job(job_ch, .Check { gen, channel, state_path, tmp_dir }) {
+                bloodpad.state.reduce(mut s, .ApplyUpdateCheckResult {
+                    gen
+                    channel
+                    outcome: .Error { message: "Background update worker is unavailable" }
+                })
+            }
+        }
+        .StageLinuxUpdate { gen, update, install_root, bin_link, xdg_data_dir } => {
+            if !enqueue_coalesced_update_job(job_ch, .StageLinux {
+                gen
+                update: move update
+                install_root
+                bin_link
+                xdg_data_dir
+            }) {
+                bloodpad.state.reduce(mut s, .ApplyUpdateStageResult {
+                    gen
+                    res: Result.Err("Background update worker is unavailable")
+                })
+            }
+        }
+        .CleanupStagedDir { path } => {
+            if !path.is_empty() {
+                let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+            }
+        }
+        .OpenReleaseUrl { url } => {
+            let open_res: Result<bool, str> = try {
+                ui.desktop.open_url(url)?
+                Result.Ok(true)
+            } catch {
+                e => Result.Err("Could not open browser for release URL: $e")
+            }
+            if open_res is .Err(err) {
+                bloodpad.state.reduce(mut s, .SetToast { text: err })
+            }
+        }
+        .ApplyStagedUpdateAndRestart { staged, save_dirty_first } => {
+            let has_untitled_dirty = false
+            let failed_save_path = ""
+            if save_dirty_first {
+                for ti in 0u64..s.tabs.len() {
+                    if !s.tabs[ti].buf.dirty { continue }
+                    let tp = s.tabs[ti].path.clone()
+                    if tp.is_empty() {
+                        has_untitled_dirty = true
+                        continue
+                    }
+                    let ok = try {
+                        s.tabs[ti].buf.save_atomic(tp)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if !ok {
+                        failed_save_path = tp
+                        break
+                    }
+                    s.tabs[ti].buf.dirty = false
+                    s.tabs[ti].disk_stamp = bloodpad.watch.stat_file(tp)
+                    s.tabs[ti].external_changed = false
+                }
+            }
+            let sess_saved = if s.settings.remember_session {
+                bloodpad.config.save_session(s)
+            } else {
+                false
+            }
+            match bloodpad.updates.evaluate_restart_save_plan(bloodpad.updates.RestartSavePlan {
+                save_dirty_first
+                has_untitled_dirty
+                remember_session: s.settings.remember_session
+                file_save_failed_path: failed_save_path
+                session_saved_ok: sess_saved
+            }) {
+                .Abort { reason } => {
+                    bloodpad.state.reduce(mut s, .SetToast { text: reason })
+                    return
+                }
+                .Proceed => {}
+            }
+            match bloodpad.updates.apply_staged_linux_update(staged) {
+                .Ok(launch_bin) => {
+                    let cmd = std.sys.Command {
+                        program: launch_bin.clone()
+                        args: []
+                        cwd: ""
+                        stdout: .Null
+                        stderr: .Null
+                        timeout_ns: 0u64
+                    }
+                    // Explicit detached null-stdio spawn so closing parent pipes never kills
+                    // the relaunched GUI process with SIGPIPE on its first stderr log line.
+                    let detach_opts = std.sys.SpawnOptions {
+                        stdin: .Null
+                        stdout: .Null
+                        stderr: .Null
+                        own_group: true
+                        reset_sigpipe: false
+                        detached: true
+                    }
+                    let launched = try {
+                        let child = std.sys.spawn_io(cmd, detach_opts)?
+                        let det = std.sys.IoChild.detach(move child)
+                        match move det {
+                            .Ok(_) => true
+                            .Err(err) => {
+                                let std.sys.IoDetachError { child: leaked, .. } = move err
+                                std.sys.IoChild.abort(move leaked)
+                                false
+                            }
+                        }
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if launched {
+                        scene.quit = true
+                    } else {
+                        s.update_status = .Idle
+                        bloodpad.state.reduce(mut s, .SetToast { text: "Update installed at $launch_bin — please relaunch BloodPad" })
+                    }
+                }
+                .Err(err) => {
+                    // Clear StagedReady because the staged directory may have been moved/cleaned.
+                    s.update_status = .Error { message: "Update swap failed: $err" }
+                    bloodpad.state.reduce(mut s, .SetToast { text: "Update swap failed: $err" })
+                }
+            }
+        }
+    }
+}
+
+/// Syncs measured scroll positions and viewport/content heights for Settings & Font Selector panels
+/// so their platform-native scrollbars always reflect exact live thumb proportions.
+priv fn sync_panel_scroll_metrics(scene: ui.Scene<bloodpad.model.Msg>, mut state: bloodpad.model.EditorState) {
+    if !(state.modal is .Settings) { return }
+    let card_id = ui.key("root").child("modal_backdrop").child("settings_card")
+    let st_scroll_id = card_id.child("st_body").child("st_pane_wrap").child("st_scroll")
+    let st_pane_id = st_scroll_id.child("st_pane")
+    state.settings_scroll_y = scene.scroll_of(st_scroll_id)
+    if scene.rect_of(st_scroll_id) is .Some(vr) {
+        if vr.h > 20.0 { state.settings_scroll_h = vr.h }
+    }
+    if scene.rect_of(st_pane_id) is .Some(cr) {
+        if cr.h > 20.0 { state.settings_content_h = cr.h }
+    }
+    if state.settings_cat is .Typography && state.font_combo_open {
+        let fl_scroll_id = st_pane_id.child("st_fam").child("font_combo_drop").child("font_list_box").child("font_list_scroll")
+        let fl_rows_id = fl_scroll_id.child("font_list_rows")
+        state.font_scroll_y = scene.scroll_of(fl_scroll_id)
+        if scene.rect_of(fl_scroll_id) is .Some(vr) {
+            if vr.h > 20.0 { state.font_scroll_h = vr.h }
+        }
+        if scene.rect_of(fl_rows_id) is .Some(cr) {
+            if cr.h > 20.0 { state.font_content_h = cr.h }
+        }
+    }
+}
+
+/// Applies one message to live desktop state, running host IO, persistence, theme/glass sync,
+/// native macOS menu bar checkmarks, and modal focus transitions.
+priv fn apply_live_msg(
+    mut state: bloodpad.model.EditorState,
+    mut sh: ui.Window,
+    mut scene: ui.Scene<bloodpad.model.Msg>,
+    move msg: bloodpad.model.Msg,
+    code_id: ui.Id,
+    modal_id: ui.Id,
+    goto_input_id: ui.Id,
+    palette_input_id: ui.Id,
+    find_input_id: ui.Id,
+    mut pending_focus: Option<ui.Id>,
+    job_ch: std.sync.Channel<UpdateBgJob>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost, ui.desktop.Host, MacMenuSys } {
+    let sink = ui.dispatch_prepare(mut scene)
+    let prev_theme = state.theme
+    let prev_modal = state.modal
+    let prev_find_open = state.find_open
+    let prev_inc_open = state.inc_search_open
+    let prev_out_open = state.outline_open
+    let prev_cat = state.settings_cat
+    let prev_font = state.font_family.clone()
+    let prev_fw = state.settings.font_weight
+    let prev_lig = state.settings.font_ligatures
+    let prev_fpt = state.font_pt
+    let is_scroll_settings = msg is .ScrollSettingsPanelTo { .. }
+    let is_scroll_fonts = msg is .ScrollFontListTo { .. }
+    let is_font_filter = (msg is .SetFontMonoOnly { .. }) || (msg is .SetFontSearch { .. })
+    let is_pal_nav = (msg is .PaletteMoveSelection { .. }) || (msg is .SetPaletteQuery { .. }) || (msg is .OpenCommandPalette)
+    bloodpad.state.reduce(mut state, move msg)
+    if is_pal_nav && (state.modal is .CommandPalette) {
+        let pal_scroll_id = modal_id.child("palette_card").child("pal_scroll")
+        let row_pitch: f32 = 34.0
+        let target_top = state.palette_selected.to_f32() * row_pitch
+        let cur = scene.scroll_of(pal_scroll_id)
+        let vis_h: f32 = if state.viewport_h > 520.0 { 340.0 } else { 220.0 }
+        let want: f32 = if target_top < cur {
+            target_top
+        } else if target_top + row_pitch > cur + vis_h {
+            target_top + row_pitch - vis_h
+        } else {
+            cur
+        }
+        if want != cur {
+            let _ = scene.eph.scroll_by(pal_scroll_id, want - cur, 4000.0, scene.now_ns)
+        }
+    }
+    if is_scroll_settings {
+        let st_scroll_id = modal_id.child("settings_card").child("st_body").child("st_pane_wrap").child("st_scroll")
+        let cur = scene.scroll_of(st_scroll_id)
+        let most = if state.settings_content_h > state.settings_scroll_h { state.settings_content_h - state.settings_scroll_h } else { 0.0 }
+        let _ = scene.eph.scroll_by(st_scroll_id, state.settings_scroll_y - cur, most, scene.now_ns)
+    } else if is_scroll_fonts {
+        let fl_scroll_id = modal_id.child("settings_card").child("st_body").child("st_pane_wrap").child("st_scroll").child("st_pane").child("st_fam").child("font_combo_drop").child("font_list_box").child("font_list_scroll")
+        let cur = scene.scroll_of(fl_scroll_id)
+        let most = if state.font_content_h > state.font_scroll_h { state.font_content_h - state.font_scroll_h } else { 0.0 }
+        let _ = scene.eph.scroll_by(fl_scroll_id, state.font_scroll_y - cur, most, scene.now_ns)
+    }
+    if !(state.settings_cat == prev_cat) {
+        let st_scroll_id = modal_id.child("settings_card").child("st_body").child("st_pane_wrap").child("st_scroll")
+        let cur = scene.scroll_of(st_scroll_id)
+        let _ = scene.eph.scroll_by(st_scroll_id, 0.0 - cur, 2000.0, scene.now_ns)
+        state.settings_scroll_y = 0.0
+    }
+    if is_font_filter {
+        let fl_scroll_id = modal_id.child("settings_card").child("st_body").child("st_pane_wrap").child("st_scroll").child("st_pane").child("st_fam").child("font_combo_drop").child("font_list_box").child("font_list_scroll")
+        let cur = scene.scroll_of(fl_scroll_id)
+        let _ = scene.eph.scroll_by(fl_scroll_id, 0.0 - cur, 4000.0, scene.now_ns)
+        state.font_scroll_y = 0.0
+    }
+    let prev_grammars_n = state.grammars.len()
+    let prev_recents = state.recent_files.clone()
+    if !(state.pending_io is .None) {
+        // Show an immediate visual busy indicator frame before blocking network / large-file IO runs.
+        let busy_msg = match state.pending_io {
+            .SyncLinguistCatalog => "Fetching grammar catalog from GitHub Linguist…"
+            .InstallCatalogGrammar { idx } => if idx < state.catalog.len() {
+                "Downloading & installing ${state.catalog[idx].name} grammar…"
+            } else {
+                "Downloading grammar…"
+            }
+            .GenerateLargeDemo => "Generating 50 MiB paged demo log…"
+            _ => ""
+        }
+        if !busy_msg.is_empty() {
+            state.busy_status = busy_msg.clone()
+            state.status_toast = move busy_msg
+            scene.invalidate()
+            let bfk = scene.step_host_with(state, mut sh) { st, mut v => draw(st, mut v) }
+            let _ = sh.present(mut scene, bfk, true)
+        }
+        process_pending_io(mut state, mut sh, mut scene, job_ch)
+        state.busy_status = ""
+    }
+    if state.grammars.len() != prev_grammars_n {
+        sync_macos_language_menu(state)
+    }
+    let recents_changed = if state.recent_files.len() != prev_recents.len() {
+        true
+    } else {
+        for ri in 0u64..state.recent_files.len() {
+            if state.recent_files[ri] != prev_recents[ri] {
+                break true
+            }
+        } else {
+            false
+        }
+    }
+    if recents_changed {
+        sync_macos_recent_menu(state)
+        if !(state.modal is .Settings) {
+            let _ = bloodpad.config.save_from_state(state)
+        }
+    }
+    if state.settings_dirty && !(state.modal is .Settings) {
+        let _ = bloodpad.config.save_from_state(state)
+        state.settings_dirty = false
+    }
+    bloodpad.state.sync_host_buffers(mut state)
+    if state.font_family != prev_font || state.settings.font_weight != prev_fw || state.settings.font_ligatures != prev_lig || state.font_pt != prev_fpt {
+        sync_host_font(mut sh, mut state)
+    }
+    if !(state.theme == prev_theme) {
+        let now_p = bloodpad.theme.resolve_palette(state.theme)
+        let _ = sh.set_theme(if now_p.is_light { .Light } else { .Dark })
+    }
+    if !(state.modal == prev_modal) {
+        if state.modal is .Settings && state.system_fonts.is_empty() {
+            load_system_fonts(mut state)
+        }
+        match state.modal {
+            .GoToLine => {
+                sink.focus(goto_input_id)
+                pending_focus = .Some(goto_input_id)
+            }
+            .CommandPalette => {
+                sink.focus(palette_input_id)
+                pending_focus = .Some(palette_input_id)
+            }
+            .RenameFile => {
+                let rn_id = modal_id.child("rename_card").child("rename_input")
+                sink.focus(rn_id)
+                pending_focus = .Some(rn_id)
+            }
+            .RunMacroMultiple => {
+                let mr_id = modal_id.child("macro_run_card").child("mr_row_cnt").child("macro_repeat_input")
+                sink.focus(mr_id)
+                pending_focus = .Some(mr_id)
+            }
+            .SaveMacro => {
+                let ms_id = modal_id.child("macro_save_card").child("macro_save_input")
+                sink.focus(ms_id)
+                pending_focus = .Some(ms_id)
+            }
+            .Settings | .LanguagePicker | .ScopeInspector | .About | .EncodingPicker | .DocumentSummary | .UpdateRestartConfirm => {
+                sink.focus(modal_id)
+                pending_focus = .Some(modal_id)
+            }
+            .None => {
+                let target = if state.find_open && !prev_find_open { find_input_id } else { code_id }
+                sink.focus(target)
+                pending_focus = .Some(target)
+            }
+        }
+    } else if state.modal is .None && state.find_open != prev_find_open {
+        let target = if state.find_open { find_input_id } else { code_id }
+        sink.focus(target)
+        pending_focus = .Some(target)
+    } else if state.modal is .None && state.inc_search_open != prev_inc_open {
+        let inc_id = ui.key("root").child("shell").child("inc_search_bar").child("inc_l").child("inc_search_input")
+        let target = if state.inc_search_open { inc_id } else { code_id }
+        sink.focus(target)
+        pending_focus = .Some(target)
+    } else if state.modal is .None && state.outline_open && !prev_out_open {
+        let out_id = ui.key("root").child("shell").child("editor_body").child("outline_sidebar").child("out_filt_wrap").child("outline_filter")
+        sink.focus(out_id)
+        pending_focus = .Some(out_id)
+    }
+    sync_macos_menu_checks(state)
+    ui.dispatch_commit(mut scene, move sink)
+    scene.invalidate()
+}
+
+/// Resolves the OS mouse pointer cursor for the editor window:
+/// - `ui.PointerCursor.Text` (I-beam) when hovering the editable code region of `code_surface`
+///   with no modal or dropdown menu covering it.
+/// - `ui.PointerCursor.Default` (arrow) over the line-number gutter, chrome, scrollbars, menus, and modals.
+pub fn resolve_editor_cursor(
+    state: bloodpad.model.EditorState,
+    code_rect: ui.Rect,
+    ptr_x: f32,
+    ptr_y: f32,
+) -> ui.PointerCursor {
+    if !(state.modal is .None) || !(state.open_menu is .None) || !(state.ctx_menu is .None) {
+        return .Default
+    }
+    let active_total_lines = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].buf.total_lines } else { 1u64 }
+    let gut_w: f32 = if state.settings.show_line_numbers { gutter_width_pt(active_total_lines, state.font_pt) + 1.0 } else { 0.0 }
+    let text_left = code_rect.x + gut_w
+    if ptr_x >= text_left && ptr_x < code_rect.x + code_rect.w && ptr_y >= code_rect.y && ptr_y < code_rect.y + code_rect.h {
+        .Text
+    } else {
+        .Default
+    }
+}
+
+priv fn rect_contains_pt(r: ui.Rect, x: f32, y: f32) -> bool {
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+/// Resolves the live OS pointer cursor across splitters (`.ResizeNS` / `.ResizeEW`) and editable code (`.Text`).
+priv fn resolve_window_cursor(
+    state: bloodpad.model.EditorState,
+    scene: ui.Scene<bloodpad.model.Msg>,
+    code_id: ui.Id,
+    ptr_x: f32,
+    ptr_y: f32,
+) -> ui.PointerCursor {
+    if state.drag_splitter == 1u8 { return .ResizeNS }
+    if state.drag_splitter >= 2u8 { return .ResizeEW }
+    if !(state.modal is .None) || !(state.open_menu is .None) || !(state.ctx_menu is .None) {
+        return .Default
+    }
+    let shell_id = ui.key("root").child("shell")
+    if state.search_drawer_open {
+        if scene.rect_of(shell_id.child("sr_splitter")) is .Some(r) {
+            if rect_contains_pt(r, ptr_x, ptr_y) { return .ResizeNS }
+        }
+    }
+    let body_id = shell_id.child("editor_body")
+    if state.workspace.open && !state.workspace.root_path.is_empty() {
+        if scene.rect_of(body_id.child("ws_splitter")) is .Some(r) {
+            if rect_contains_pt(r, ptr_x, ptr_y) { return .ResizeEW }
+        }
+    }
+    if state.outline_open {
+        if scene.rect_of(body_id.child("out_splitter")) is .Some(r) {
+            if rect_contains_pt(r, ptr_x, ptr_y) { return .ResizeEW }
+        }
+    }
+    if state.split_open {
+        if scene.rect_of(body_id.child("split_splitter")) is .Some(r) {
+            if rect_contains_pt(r, ptr_x, ptr_y) { return .ResizeEW }
+        }
+    }
+    match scene.rect_of(code_id) {
+        .Some(cr) => resolve_editor_cursor(state, cr, ptr_x, ptr_y)
+        .None => .Default
+    }
+}
+
+/// Runs the native interactive desktop GPU application.
+pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, MacMenuSys, bloodpad.perf_report.SysTelemetry }
+{
+    let boot_ns = std.perf.now_ns()
+    let state = if open_paths.len() > 0u64 {
+        let p0 = open_paths[0].clone()
+        let b0 = try {
+            bloodpad.buffer.TextBuffer.open_file(p0)?
+        } catch {
+            std.sys.IoError { .. } => bloodpad.buffer.TextBuffer.empty()
+        }
+        let st = bloodpad.state.state_with_tab(bloodpad.state.basename_of(p0), p0, move b0)
+        for i in 1u64..open_paths.len() {
+            let pi = open_paths[i].clone()
+            let res: Result<bloodpad.buffer.TextBuffer, u8> = try {
+                let bi = bloodpad.buffer.TextBuffer.open_file(pi)?
+                Result.Ok(move bi)
+            } catch {
+                std.sys.IoError { .. } => Result.Err(0u8)
+            }
+            match move res {
+                .Ok(bi) => bloodpad.state.reduce(mut st, .OpenFileLoaded {
+                    title: bloodpad.state.basename_of(pi)
+                    path: pi
+                    buf: move bi
+                })
+                .Err(_) => {}
+            }
+        }
+        move st
+    } else {
+        bloodpad.state.initial_state()
+    }
+
+    if !grammar_path.is_empty() {
+        let raw_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(grammar_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        if raw_opt is .Some(raw) {
+            match bloodpad.textmate.parse_tmlanguage_json(raw) {
+                .Ok(g) => bloodpad.state.reduce(mut state, .GrammarLoaded { grammar: move g })
+                .Err(e) => bloodpad.state.reduce(mut state, .SetToast { text: "Grammar load error: $e" })
+            }
+        }
+    }
+
+    bloodpad.config.load_into_state(mut state)
+    state.update_capability = bloodpad.updates.detect_install_capability()
+    state.catalog = bloodpad.linguist.load_catalog()
+    state.macro_saved = bloodpad.macro_lua.list_saved_macros()
+    let _ = bloodpad.config.load_pluggable_grammars(mut state)
+    if open_paths.len() == 0u64 && state.settings.remember_session {
+        if bloodpad.config.restore_session(mut state) {
+            state.status_toast = "Restored session (${state.tabs.len()} tab(s))"
+        }
+    }
+    if !theme_override.is_empty() {
+        bloodpad.state.reduce(mut state, .SetTheme { id: bloodpad.theme.ThemeId.from_name(theme_override) })
+    }
+    bloodpad.state.sync_host_buffers(mut state)
+
+    let init_theme: ui.tokens.Theme = if bloodpad.theme.resolve_palette(state.theme).is_light { .Light } else { .Dark }
+    let mode = ui.SurfaceMode.Standard {
+        unified_toolbar: std.os.macos()
+        tabbed: true
+        min_w_pt: 840.0
+        min_h_pt: 520.0
+    }
+    let sh = ui.Window.open(1380.0, 860.0, "BloodPad", init_theme, mode)
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    if std.os.macos() {
+        let _ = MacMenuSys.install(sh.host_handle())
+        sync_macos_language_menu(state)
+        sync_macos_recent_menu(state)
+        sync_macos_menu_checks(state)
+    }
+    sync_host_font(mut sh, mut state)
+
+    let scene = ui.Scene.new<bloodpad.model.Msg>(1380.0, 860.0)
+    let code_id = ui.key("root").child("shell").child("editor_body").child("code_col").child("code_surface")
+    let modal_id = ui.key("root").child("modal_backdrop")
+    let goto_input_id = modal_id.child("goto_card").child("goto_input")
+    let palette_input_id = modal_id.child("palette_card").child("pal_hdr").child("palette_input")
+    let find_input_id = ui.key("root").child("shell").child("find_dock").child("find_card").child("find_row1").child("find_input")
+    let pending_focus: Option<ui.Id> = .Some(code_id)
+
+    let dev_win: Option<ui.Window> = .None
+    let dev_scene = ui.Scene.new<bloodpad.model.Msg>(376.0, 680.0)
+    let dev_ev_buf = Vec.filled<ui.engine.HostEvent>(16u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
+    let job_ch = std.sync.Channel.new<UpdateBgJob>(8u64)
+    let evt_ch = std.sync.Channel.new<UpdateBgEvent>(8u64)
+    defer std.sync.Channel.release(move job_ch)
+    defer std.sync.Channel.release(move evt_ch)
+    let live_pool = ui.LiveRelayoutPool.empty()
+    defer live_pool.close()
+    defer {
+        let closing_dw = std.mem.replace(mut dev_win, .None)
+        if move closing_dw is .Some(dw) {
+            dw.close()
+        }
+    }
+
+    // Privacy-first opt-in startup update check (strictly disabled on manual default, CI, headless, or dev builds).
+    if bloodpad.updates.should_run_auto_update_check(bloodpad.updates.AutoCheckPolicy {
+        mode: state.settings.update_check_mode
+        embedded_keys: bloodpad.model.EMBEDDED_UPDATE_PUBLIC_KEYS
+        git_sha: bloodpad.model.BUILD_GIT_SHA
+        is_headless: false
+        is_ci: bloodpad.updates.is_ci_environment()
+    }) {
+        apply_live_msg(mut state, mut sh, mut scene, .RequestUpdateCheck, code_id, modal_id, goto_input_id, palette_input_id, find_input_id, mut pending_focus, job_ch)
+    }
+
+    let ev_buf = Vec.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
+    let drop_buf = Vec.filled<u8>(4096u64, 0u8)
+    let outline_text = ui.OutlineText {}
+    let ptr_x: f32 = -1.0
+    let ptr_y: f32 = -1.0
+    let last_cursor: ui.PointerCursor = .Default
+    let tip_sm = ui.kit.TooltipState.new()
+    let tip_cfg = ui.kit.TooltipConfig { open_delay_ms: 320u32, cooldown_ms: 400u32, max_width: 340.0, side: .Bottom }
+    let anim_start_ns = std.perf.now_ns()
+    let last_anim_ns = anim_start_ns
+    let last_tip_ns = anim_start_ns
+    let fps_win_ns = anim_start_ns
+    let fps_win_frames: u64 = 0u64
+    let last_os_sample_ns: u64 = 0u64
+    let prev_os_wall_ns: u64 = 0u64
+    let prev_os_cpu_us: u64 = 0u64
+    let last_dev_draw_ns: u64 = 0u64
+    let dev_theme_light = bloodpad.theme.resolve_palette(state.theme).is_light
+    let first_present_done = false
+    let last_ext_poll_ns = anim_start_ns
+    let last_tail_poll_ns = anim_start_ns
+    let last_session_save_ns = anim_start_ns
+    let prev_sess_tabs: u64 = state.tabs.len()
+    let prev_sess_active: u64 = state.active_tab
+    let prev_sess_tab_id: u64 = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].id } else { 0u64 }
+    let prev_sess_dirty: bool = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].buf.dirty } else { false }
+    let prev_sess_rev: u64 = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].buf.rev } else { 0u64 }
+    let prev_sess_cur: u64 = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].cursor } else { 0u64 }
+    let prev_sess_scr: u64 = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].scroll_line } else { 0u64 }
+    let prev_sess_bms: u64 = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].bookmarks.len() } else { 0u64 }
+    let prev_sess_gram: u64 = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].grammar_idx } else { 0u64 }
+    let session_discarded = false
+
+    let upd_cancel = std.sync.Atomic.new(false)
+    scope {
+        let upd_task = fork {
+            run_update_worker_loop(job_ch, evt_ch, upd_cancel)
+        }
+        defer {
+            upd_cancel.store(true, .Release)
+            std.sync.Channel.close(job_ch)
+            std.sync.Channel.close(evt_ch)
+            let _ = std.tasks.Task.join_ok(move upd_task)
+        }
+
+    loop {
+        let is_gpu_anim = state.theme.is_gpu_fancy()
+        if is_gpu_anim {
+            let now_anim_ns = std.perf.now_ns()
+            if now_anim_ns - last_anim_ns >= 14_000_000u64 {
+                last_anim_ns = now_anim_ns
+                state.anim_time_s = 4.2 + ((now_anim_ns - anim_start_ns).to_f64() / 1_000_000_000.0).to_f32()
+                scene.invalidate()
+            }
+        }
+        if std.os.macos() {
+            let cm = MacMenuSys.chrome_metrics()
+            if cm != 0u64 {
+                let is_fs = ((cm >> 32u64) & 1u64) != 0u64
+                let inset = ((cm >> 16u64) & 0xFFFFu64).to_f32()
+                let tbh = (cm & 0xFFFFu64).to_f32() / 10.0
+                if is_fs != state.mac_fullscreen || inset != state.mac_left_inset || tbh != state.mac_titlebar_h {
+                    state.mac_fullscreen = is_fs
+                    state.mac_left_inset = inset
+                    state.mac_titlebar_h = tbh
+                    scene.invalidate()
+                }
+            }
+        }
+        let vp = scene.vp()
+        let vh = vp.h
+        let vw = vp.w
+        if vw != state.viewport_w || vh != state.viewport_h {
+            bloodpad.state.reduce(mut state, .SetViewportSize { w: vw, h: vh })
+            scene.invalidate()
+        }
+        let top_bar_h: f32 = if !std.os.macos() || state.mac_fullscreen { 38.0 } else { state.mac_titlebar_h }
+        let find_h: f32 = if state.find_open {
+            if (state.find_scope is .InFiles) || state.replace_open { 86.0 } else { 54.0 }
+        } else {
+            0.0
+        }
+        let drawer_h: f32 = if state.search_drawer_open { state.search_drawer_h + 5.0 } else { 0.0 }
+        let chrome_h: f32 = top_bar_h + find_h + drawer_h + (if show_in_window_menu(state) { 78.0 } else { 52.0 })
+        let usable_h = if vh > chrome_h { vh - chrome_h } else { 200.0 }
+        let rows = (usable_h / line_height_pt(state.font_pt, state.settings.line_height_pct)).to_u64()
+        let active_total_lines = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].buf.total_lines } else { 1u64 }
+        let gut_w: f32 = if state.settings.show_line_numbers { gutter_width_pt(active_total_lines, state.font_pt) + 1.0 } else { 0.0 }
+        let right_rail: f32 = (if state.show_minimap { 65.0 } else { 0.0 }) + (if std.os.macos() { 10.0 } else { 12.0 })
+        let ws_w: f32 = if state.workspace.open && !state.workspace.root_path.is_empty() { state.workspace_w + 5.0 } else { 0.0 }
+        let out_w: f32 = if state.outline_open { state.outline_w + 5.0 } else { 0.0 }
+        let side_w: f32 = gut_w + right_rail + ws_w + out_w + 18.0
+        let usable_w = if vw > side_w + 120.0 { vw - side_w } else { 120.0 }
+        let cols = (usable_w / code_char_w(state)).to_u64()
+        if rows != state.viewport_rows {
+            bloodpad.state.reduce(mut state, .SetViewportRows { rows })
+            bloodpad.state.sync_host_buffers(mut state)
+            scene.invalidate()
+        }
+        if cols != state.viewport_cols {
+            bloodpad.state.reduce(mut state, .SetViewportCols { cols })
+            scene.invalidate()
+        }
+
+        let f_t0 = std.perf.now_ns()
+        let fk = scene.step_host_with(state, mut sh) { st, mut v => draw(st, mut v) }
+        if pending_focus is .Some(fid) {
+            pending_focus = .None
+            scene.input_with(mut state, .Focus { id: fid }, draw, on_msg)
+            let fk_f = scene.step_host_with(state, mut sh) { st, mut v => draw(st, mut v) }
+            fk = fk.join(fk_f)
+        }
+        let f_t1 = std.perf.now_ns()
+        let _ = sh.present(mut scene, fk, is_gpu_anim || !(fk is .Idle))
+        let f_t2 = std.perf.now_ns()
+        if !first_present_done {
+            first_present_done = true
+            state.dev.ttfr_us = (f_t2 - boot_ns) / 1000u64
+        }
+        if !(fk is .Idle) {
+            let k_lbl = match fk {
+                .Rebuild { .. } => "Rebuild"
+                .Relayout => "Relayout"
+                .Paint => "Paint"
+                .Idle => "Idle"
+            }
+            bloodpad.devtools.record_frame(
+                mut state.dev,
+                (f_t1 - f_t0) / 1000u64,
+                sh.last_gpu_us,
+                (f_t2 - f_t0) / 1000u64,
+                k_lbl,
+                sh.last_tris,
+                sh.last_icons,
+                sh.last_strokes,
+            )
+            fps_win_frames += 1u64
+        }
+        if f_t2 > fps_win_ns && (f_t2 - fps_win_ns) >= 500_000_000u64 {
+            let win_ms = (f_t2 - fps_win_ns) / 1_000_000u64
+            if win_ms > 0u64 {
+                state.dev.fps_x10 = (fps_win_frames * 10_000u64) / win_ms
+                state.dev.is_idle = fps_win_frames == 0u64
+            }
+            fps_win_ns = f_t2
+            fps_win_frames = 0u64
+        }
+        if state.modal is .Settings {
+            let old_sy = state.settings_scroll_y
+            let old_fy = state.font_scroll_y
+            let old_sh = state.settings_content_h
+            let old_fh = state.font_content_h
+            sync_panel_scroll_metrics(scene, mut state)
+            if state.settings_scroll_y != old_sy || state.font_scroll_y != old_fy || state.settings_content_h != old_sh || state.font_content_h != old_fh {
+                scene.invalidate()
+            }
+        }
+
+        if scene.quit { break }
+
+        // Dedicated Developer Tools side window lifecycle & step BEFORE polling so BOTH windows
+        // can be parked in `live_pool` for synchronous 120Hz live resize while dragging either window.
+        if state.devtools_open && (dev_win is .None) {
+            let dt_light = bloodpad.theme.resolve_palette(state.theme).is_light
+            let dt_theme: ui.tokens.Theme = if dt_light { .Light } else { .Dark }
+            let dt_mode = ui.SurfaceMode.Standard {
+                unified_toolbar: std.os.macos()
+                tabbed: false
+                min_w_pt: 330.0
+                min_h_pt: 420.0
+            }
+            let nw = ui.Window.open(376.0, 680.0, "BloodPad DevTools", dt_theme, dt_mode)
+            if nw.is_open() {
+                if sh.panel_origin() is .Some((mx, my)) {
+                    let try_right = nw.set_panel_origin(mx + state.viewport_w + 14.0, my)
+                    if !try_right {
+                        let try_left = nw.set_panel_origin(mx - 390.0, my)
+                        if !try_left {
+                            let _ = nw.set_panel_origin(mx + state.viewport_w - 392.0, my + 48.0)
+                        }
+                    }
+                }
+                dev_theme_light = dt_light
+                dev_scene = ui.Scene.new<bloodpad.model.Msg>(376.0, 680.0)
+                state.dev_viewport_w = 376.0
+                let now_dt = std.perf.now_ns()
+                let (pw, pc) = bloodpad.devtools.sample_os_telemetry(mut state.dev, now_dt, prev_os_wall_ns, prev_os_cpu_us)
+                prev_os_wall_ns = pw
+                prev_os_cpu_us = pc
+                last_os_sample_ns = now_dt
+                last_dev_draw_ns = 0u64
+                dev_win = .Some(move nw)
+            } else {
+                state.devtools_open = false
+            }
+        } else if !state.devtools_open && !(dev_win is .None) {
+            let old_w = std.mem.replace(mut dev_win, .None)
+            if move old_w is .Some(dw) {
+                dw.close()
+            }
+            sync_macos_menu_checks(state)
+        }
+
+        let step_dw = std.mem.replace(mut dev_win, .None)
+        if move step_dw is .Some(dw) {
+            let now_dt = std.perf.now_ns()
+            let cur_light = bloodpad.theme.resolve_palette(state.theme).is_light
+            if cur_light != dev_theme_light {
+                dev_theme_light = cur_light
+                let _ = dw.set_theme(if cur_light { .Light } else { .Dark })
+                dev_scene.invalidate()
+            }
+            let dvp = dev_scene.vp()
+            if dvp.w > 100.0 && dvp.w != state.dev_viewport_w {
+                state.dev_viewport_w = dvp.w
+                dev_scene.invalidate()
+            }
+            if last_os_sample_ns == 0u64 || (now_dt > last_os_sample_ns && now_dt - last_os_sample_ns >= 400_000_000u64) {
+                let (pw, pc) = bloodpad.devtools.sample_os_telemetry(mut state.dev, now_dt, prev_os_wall_ns, prev_os_cpu_us)
+                prev_os_wall_ns = pw
+                prev_os_cpu_us = pc
+                last_os_sample_ns = now_dt
+                dev_scene.invalidate()
+            }
+            let dev_cadence_ns: u64 = if is_gpu_anim { 66_000_000u64 } else { 200_000_000u64 }
+            if last_dev_draw_ns == 0u64 || (now_dt > last_dev_draw_ns && now_dt - last_dev_draw_ns >= dev_cadence_ns) {
+                last_dev_draw_ns = now_dt
+                dev_scene.invalidate()
+            }
+
+            let dfk = dev_scene.step_host_with(state, mut dw) { st, mut v => bloodpad.devtools.draw_devtools_window(st, mut v) }
+            let _ = dw.present(mut dev_scene, dfk, !(dfk is .Idle))
+            dev_win = .Some(move dw)
+        }
+
+        let ev_slice = ev_buf.items.slice_mut(0u64, 32u64)
+        let poll_wait_ms: u64 = if is_gpu_anim { 16u64 } else { 40u64 }
+        let poll_dw = std.mem.replace(mut dev_win, .None)
+        let n: u64 = if move poll_dw is .Some(dw) {
+            let main_handle = sh.host_handle()
+            let parked_sh = live_pool.park(mut sh, mut scene, true, 2u64)
+            let parked_dw = live_pool.park(mut dw, mut dev_scene, false, 2u64)
+            let polled: u64 = if parked_sh || parked_dw {
+                ui.WindowHost.poll_live(
+                    main_handle,
+                    poll_wait_ms,
+                    mut ev_slice,
+                    .Some(ui.WindowHost.live_relayout_sym()),
+                    live_pool.box_id(),
+                )
+            } else {
+                ui.WindowHost.poll(main_handle, poll_wait_ms, mut ev_slice)
+            }
+            if parked_dw { live_pool.unpark_last(mut dw, mut dev_scene) }
+            if parked_sh { live_pool.unpark_last(mut sh, mut scene) }
+            dev_win = .Some(move dw)
+            polled
+        } else {
+            sh.poll_window(poll_wait_ms, mut ev_slice, mut scene, outline_text)
+        }
+        let keep_alive = true
+        for i in 0u64..n {
+            let ev = ev_buf[i]
+            if ev.kind == 3u32 || ev.kind == 4u32 || ev.kind == 5u32 {
+                ptr_x = ev.a.to_f32() / 16.0
+                ptr_y = ev.b.to_f32() / 16.0
+            }
+            if ev.kind == 4u32 || ev.kind == 6u32 {
+                tip_sm.on_pointer_down()
+                if state.tooltip_visible {
+                    state.tooltip_visible = false
+                    scene.invalidate()
+                }
+            }
+            // Cross-platform Ctrl+Click opens the context menu cleanly on macOS, Linux, and Windows.
+            if ev.kind == 4u32 && (ev.mods & 8u32) != 0u32 && (state.modal is .None) {
+                if dispatch_context_click(mut state, scene, ptr_x, ptr_y) {
+                    scene.invalidate()
+                    continue
+                }
+            }
+            if ev.kind == 2u32 {
+                scene.invalidate()
+            }
+            let (rd, pump) = ui.engine.RouteDriver.begin_step(mut sh, ev, mut scene)
+            let done_ev = false
+            defer { if !done_ev { rd.abort(mut scene) } }
+            loop {
+                match move pump {
+                    .Done => break
+                    .Draw => {
+                        draw(state, mut scene.draft)
+                        let (next_d, next_p) = ui.engine.RouteDriver.after_step_draw(move rd, mut sh, mut scene)
+                        rd = move next_d
+                        pump = move next_p
+                    }
+                    .On { msg } => {
+                        apply_live_msg(mut state, mut sh, mut scene, move msg, code_id, modal_id, goto_input_id, palette_input_id, find_input_id, mut pending_focus, job_ch)
+                        pump = .Draw
+                    }
+                }
+            }
+            done_ev = true
+            if !rd.alive() {
+                keep_alive = false
+                break
+            }
+        }
+        if !keep_alive || scene.quit { break }
+
+        // Keep OS pointer cursor in sync: ResizeNS/ResizeEW on splitters, I-beam over editable code, default elsewhere.
+        let want_cursor: ui.PointerCursor = resolve_window_cursor(state, scene, code_id, ptr_x, ptr_y)
+        if !(want_cursor == last_cursor) {
+            let _ = sh.set_cursor(want_cursor)
+            last_cursor = want_cursor
+        }
+
+        // Hover tooltip delay / warm-cooldown state machine for shortened tabs & chrome icon buttons.
+        let now_tip_ns = std.perf.now_ns()
+        let dt_ms: u32 = if now_tip_ns > last_tip_ns {
+            let diff = (now_tip_ns - last_tip_ns) / 1_000_000u64
+            if diff > 1000u64 { 1000u32 } else { diff.to_u32() }
+        } else {
+            0u32
+        }
+        last_tip_ns = now_tip_ns
+        match resolve_hover_tooltip(state, scene, ptr_x, ptr_y) {
+            .Some(tgt) => {
+                let changed = state.tooltip_key != tgt.key || state.tooltip_title != tgt.title || state.tooltip_detail != tgt.detail
+                state.tooltip_key = tgt.key
+                state.tooltip_title = tgt.title
+                state.tooltip_detail = tgt.detail
+                state.tooltip_x = tgt.anchor_x
+                state.tooltip_y = tgt.anchor_y
+                state.tooltip_above = tgt.above
+                tip_sm.on_enter(tip_cfg)
+                let _ = tip_sm.tick(dt_ms, tip_cfg)
+                let want_vis = tip_sm.is_visible()
+                if want_vis != state.tooltip_visible || (want_vis && changed) {
+                    state.tooltip_visible = want_vis
+                    scene.invalidate()
+                }
+            }
+            .None => {
+                tip_sm.on_leave(tip_cfg)
+                let _ = tip_sm.tick(dt_ms, tip_cfg)
+                if state.tooltip_visible || !state.tooltip_key.is_empty() {
+                    state.tooltip_key = ""
+                    state.tooltip_visible = false
+                    scene.invalidate()
+                }
+            }
+        }
+
+        // Drain any native macOS system menu bar commands, right-clicks, and Finder file drops immediately.
+        if std.os.macos() {
+            loop {
+                let rc = MacMenuSys.poll_rclick()
+                if rc == 0u64 { break }
+                let rx = (((rc >> 32u64) & 0x7FFFFFFFu64).to_f32()) / 16.0
+                let ry = ((rc & 0xFFFFFFFFu64).to_f32()) / 16.0
+                tip_sm.on_pointer_down()
+                state.tooltip_visible = false
+                if dispatch_context_click(mut state, scene, rx, ry) {
+                    scene.invalidate()
+                }
+            }
+            loop {
+                let cmd = MacMenuSys.poll()
+                if cmd == 0u32 { break }
+                if is_menu_tag_enabled(state, cmd) {
+                    if map_macos_menu_cmd(cmd, state) is .Some(m) {
+                        apply_live_msg(mut state, mut sh, mut scene, move m, code_id, modal_id, goto_input_id, palette_input_id, find_input_id, mut pending_focus, job_ch)
+                    }
+                }
+            }
+            loop {
+                let drop_slice = drop_buf.items.slice_mut(0u64, 4096u64)
+                let dn = MacMenuSys.poll_drop(mut drop_slice)
+                if dn == 0u64 { break }
+                let clamped = if dn > 4096u64 { 4096u64 } else { dn }
+                let drop_path = bloodpad.buffer.bytes_to_utf8_lossy(drop_buf.view_of()[0u64..clamped])
+                let prev_gn = state.grammars.len()
+                let prev_rn = state.recent_files.len()
+                if handle_dropped_file(mut state, drop_path) {
+                    if state.grammars.len() != prev_gn {
+                        sync_macos_language_menu(state)
+                    }
+                    if state.recent_files.len() != prev_rn {
+                        sync_macos_recent_menu(state)
+                        let _ = bloodpad.config.save_from_state(state)
+                    }
+                    sync_macos_menu_checks(state)
+                    scene.invalidate()
+                }
+            }
+        }
+
+        // Drain non-blocking events for the Developer Tools side window (live resize already ran via `live_pool`).
+        let cur_dw = std.mem.replace(mut dev_win, .None)
+        if move cur_dw is .Some(dw) {
+            let dev_slice = dev_ev_buf.items.slice_mut(0u64, 16u64)
+            let dn = dw.poll(0u64, mut dev_slice)
+            let dev_alive = !dev_scene.quit
+            for di in 0u64..dn {
+                let dev_ev = dev_ev_buf[di]
+                if dev_ev.kind == 2u32 { dev_scene.invalidate() }
+                let (drd, dpump) = ui.engine.RouteDriver.begin_step(mut dw, dev_ev, mut dev_scene)
+                let dev_done = false
+                defer { if !dev_done { drd.abort(mut dev_scene) } }
+                loop {
+                    match move dpump {
+                        .Done => break
+                        .Draw => {
+                            bloodpad.devtools.draw_devtools_window(state, mut dev_scene.draft)
+                            let (nd, np) = ui.engine.RouteDriver.after_step_draw(move drd, mut dw, mut dev_scene)
+                            drd = move nd
+                            dpump = move np
+                        }
+                        .On { msg } => {
+                            let is_force = msg is .DevForceRepaint
+                            apply_live_msg(mut state, mut sh, mut scene, move msg, code_id, modal_id, goto_input_id, palette_input_id, find_input_id, mut pending_focus, job_ch)
+                            if is_force { scene.invalidate() }
+                            dev_scene.invalidate()
+                            dpump = .Draw
+                        }
+                    }
+                }
+                dev_done = true
+                if !drd.alive() {
+                    dev_alive = false
+                    break
+                }
+            }
+            if !dev_alive || dev_scene.quit || !state.devtools_open {
+                state.devtools_open = false
+                dw.close()
+                sync_macos_menu_checks(state)
+            } else {
+                dev_win = .Some(move dw)
+            }
+        }
+
+        // Poll single-owner background update actor non-blockingly and repaint cleanly on arrival.
+        loop {
+            match evt_ch.try_recv() {
+                .Ok(.CheckDone { gen, channel, outcome }) => {
+                    apply_live_msg(mut state, mut sh, mut scene, .ApplyUpdateCheckResult { gen, channel, outcome }, code_id, modal_id, goto_input_id, palette_input_id, find_input_id, mut pending_focus, job_ch)
+                    scene.invalidate()
+                }
+                .Ok(.StageDone { gen, res }) => {
+                    apply_live_msg(mut state, mut sh, mut scene, .ApplyUpdateStageResult { gen, res }, code_id, modal_id, goto_input_id, palette_input_id, find_input_id, mut pending_focus, job_ch)
+                    scene.invalidate()
+                }
+                .Err(_) => break
+            }
+        }
+
+        // External file change auto-detection (~1s) & Live Tail (`tail -f`, ~250ms) polling.
+        let now_watch_ns = std.perf.now_ns()
+        if now_watch_ns > last_tail_poll_ns && (now_watch_ns - last_tail_poll_ns) >= 250_000_000u64 {
+            last_tail_poll_ns = now_watch_ns
+            let any_tail_upd = false
+            for ti in 0u64..state.tabs.len() {
+                if state.tabs[ti].tail_mode && !state.tabs[ti].path.is_empty() {
+                    if bloodpad.state.poll_tab_external_and_tail(mut state, ti, true) {
+                        any_tail_upd = true
+                    }
+                }
+            }
+            if any_tail_upd { scene.invalidate() }
+        }
+        if now_watch_ns > last_ext_poll_ns && (now_watch_ns - last_ext_poll_ns) >= 1_000_000_000u64 {
+            last_ext_poll_ns = now_watch_ns
+            let any_ext_upd = false
+            for ti in 0u64..state.tabs.len() {
+                if !state.tabs[ti].tail_mode && !state.tabs[ti].path.is_empty() {
+                    if bloodpad.state.poll_tab_external_and_tail(mut state, ti, false) {
+                        any_ext_upd = true
+                    }
+                }
+            }
+            if any_ext_upd { scene.invalidate() }
+        }
+
+        // Session persistence: save immediately on tab open/close/switch/save, debounced 1.5s on edits/scroll.
+        if state.settings.remember_session && state.active_tab < state.tabs.len() {
+            let cur_tabs = state.tabs.len()
+            let cur_act = state.active_tab
+            let cur_tid = state.tabs[cur_act].id
+            let cur_dirty = state.tabs[cur_act].buf.dirty
+            let cur_rev = state.tabs[cur_act].buf.rev
+            let cur_cur = state.tabs[cur_act].cursor
+            let cur_scr = state.tabs[cur_act].scroll_line
+            let cur_bms = state.tabs[cur_act].bookmarks.len()
+            let cur_gram = state.tabs[cur_act].grammar_idx
+            let now_sess_ns = std.perf.now_ns()
+
+            if state.status_toast == "Session discarded — started fresh" {
+                session_discarded = true
+                prev_sess_tabs = cur_tabs
+                prev_sess_active = cur_act
+                prev_sess_tab_id = cur_tid
+                prev_sess_dirty = cur_dirty
+                prev_sess_rev = cur_rev
+                prev_sess_cur = cur_cur
+                prev_sess_scr = cur_scr
+                prev_sess_bms = cur_bms
+                prev_sess_gram = cur_gram
+                state.session_dirty = false
+            } else {
+                let structural = cur_tabs != prev_sess_tabs || cur_act != prev_sess_active || cur_tid != prev_sess_tab_id || cur_dirty != prev_sess_dirty || cur_gram != prev_sess_gram || cur_bms != prev_sess_bms
+                let edited = cur_rev != prev_sess_rev || cur_cur != prev_sess_cur || cur_scr != prev_sess_scr
+                if structural {
+                    session_discarded = false
+                    let _ = bloodpad.config.save_session(state)
+                    last_session_save_ns = now_sess_ns
+                    state.session_dirty = false
+                } else if edited {
+                    session_discarded = false
+                    state.session_dirty = true
+                }
+                if state.session_dirty && now_sess_ns > last_session_save_ns && (now_sess_ns - last_session_save_ns) >= 1_500_000_000u64 {
+                    let _ = bloodpad.config.save_session(state)
+                    last_session_save_ns = now_sess_ns
+                    state.session_dirty = false
+                }
+                prev_sess_tabs = cur_tabs
+                prev_sess_active = cur_act
+                prev_sess_tab_id = cur_tid
+                prev_sess_dirty = cur_dirty
+                prev_sess_rev = cur_rev
+                prev_sess_cur = cur_cur
+                prev_sess_scr = cur_scr
+                prev_sess_bms = cur_bms
+                prev_sess_gram = cur_gram
+            }
+        }
+    }
+    }
+    if state.settings.remember_session && !session_discarded {
+        let _ = bloodpad.config.save_session(state)
+    }
+    0u8
+}

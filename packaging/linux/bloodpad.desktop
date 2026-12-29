@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=BloodPad
+GenericName=Code Editor
+Comment=Fast, standalone native GPU desktop code editor written in pure Blood
+Exec=bloodpad %F
+Icon=bloodpad
+Terminal=false
+Categories=Development;TextEditor;Utility;
+Keywords=code;editor;text;notepad;programming;blood;
+MimeType=text/plain;text/x-csrc;text/x-chdr;text/x-c++src;text/x-python;text/markdown;application/json;application/xml;
+StartupNotify=true
+StartupWMClass=bloodpad

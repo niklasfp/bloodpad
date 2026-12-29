@@ -1,0 +1,495 @@
+namespace bloodpad
+
+/// Runs a real end-to-end large-file benchmark (`--bench-large <SIZE_MB>`):
+/// generates a multi-megabyte log file, opens it with the lazy paged piece table,
+/// jumps to line 1 / middle / end, edits, runs streaming regex search, tokenizes with TextMate,
+/// streams an atomic save, and prints exact timings.
+priv fn run_large_benchmark(size_mb: u64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let tmp = bloodpad.config.temp_dir_path()
+    let path = std.path.join(tmp, "bloodpad-bench-${size_mb}mb.log")
+    let save_path = std.path.join(tmp, "bloodpad-bench-${size_mb}mb-saved.log")
+
+    let t0 = std.perf.now_ns()
+    let (bytes, lines) = try {
+        bloodpad.samples.generate_large_log_file(path, size_mb)?
+    } catch {
+        std.sys.IoError { .. } => return 1u8
+    }
+    let gen_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+
+    let t1 = std.perf.now_ns()
+    let buf = try {
+        bloodpad.buffer.TextBuffer.open_file(path)?
+    } catch {
+        std.sys.IoError { .. } => return 1u8
+    }
+    let open_ms = (std.perf.now_ns() - t1) / 1_000_000u64
+
+    // Jump to middle line and prefetch viewport
+    let mid_line = buf.total_lines / 2u64
+    let t2 = std.perf.now_ns()
+    buf.prefetch_viewport(mid_line, 48u64)
+    let mid_text = buf.line_text(mid_line)
+    let jump_us = (std.perf.now_ns() - t2) / 1_000u64
+
+    // Tokenize 40 visible lines around mid_line with TextMate Log grammar
+    let grammars = bloodpad.textmate.builtin_grammars()
+    let g_idx = bloodpad.textmate.detect_grammar_index(grammars.view_of(), path)
+    let t3 = std.perf.now_ns()
+    let st = bloodpad.textmate.LineState.initial()
+    let span_count: u64 = 0u64
+    for k in 0u64..40u64 {
+        let txt = buf.line_text(mid_line + k)
+        let (spans, next_st) = bloodpad.textmate.tokenize_line(grammars[g_idx], txt, st)
+        span_count += spans.len()
+        st = move next_st
+    }
+    let hl_us = (std.perf.now_ns() - t3) / 1_000u64
+
+    // Edit in the middle of the multi-megabyte file via piece table (O(1) insert)
+    let mid_off = buf.line_start_offset(mid_line)
+    let t4 = std.perf.now_ns()
+    buf.insert_str(mid_off, "2026-12-27T18:10:00.000Z INFO  [bloodpad] msg=\"edited in-place\"\n", mid_off, mid_off + 64u64)
+    let edit_us = (std.perf.now_ns() - t4) / 1_000u64
+
+    // Streaming regex search across the entire paged file
+    let t5 = std.perf.now_ns()
+    let hits = bloodpad.buffer.search_buffer(
+        mut buf,
+        "ERROR \\[worker-[0-9]+\\]",
+        bloodpad.buffer.SearchOptions { use_regex: true },
+        2000u64,
+    )
+    let search_ms = (std.perf.now_ns() - t5) / 1_000_000u64
+
+    // Streaming atomic save (64 KiB chunks, zero full-file RAM materialization)
+    let t6 = std.perf.now_ns()
+    let saved_ok = try {
+        buf.save_atomic(save_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let save_ms = (std.perf.now_ns() - t6) / 1_000_000u64
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("BloodPad Large-File Benchmark (${size_mb} MiB)\n")
+    out.push_str("  Generated : ${bloodpad.state.format_u64_commas(bytes)} bytes (${bloodpad.state.format_u64_commas(lines)} lines) in ${gen_ms} ms\n")
+    out.push_str("  Open/Idx  : ${open_ms} ms · paged=${buf.is_paged()} · checkpoints=${buf.orig_checkpoints.len()} · cached_pages=${buf.cached_pages()}\n")
+    out.push_str("  Jump Mid  : Ln ${mid_line + 1u64} in ${jump_us} us · preview=\"${ui.tokens.fit(mid_text, 64, .Right)}\"\n")
+    out.push_str("  TextMate  : 40 visible lines (${span_count} spans) in ${hl_us} us\n")
+    out.push_str("  PieceEdit : O(1) insert at byte ${mid_off} in ${edit_us} us · pieces=${buf.pieces.len()}\n")
+    out.push_str("  RegexFind : ${hits.hits.len()} hits (truncated=${hits.truncated}) in ${search_ms} ms\n")
+    out.push_str("  SaveAtom  : ok=${saved_ok} in ${save_ms} ms\n")
+
+    try {
+        std.sys.Stdio.write_out(out.view_of())?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+/// Prints concise CLI usage help for `--help` / `-h`.
+priv fn cli_help_text() -> str {
+    """
+BloodPad — Pure-Blood Native GPU Desktop Code Editor
+
+Usage:
+  bloodpad [FILE ...] [--theme NAME] [--grammar PATH.tmLanguage.json]
+  bloodpad --version | -V
+  bloodpad --help | -h
+
+Signed Updates & Linux User Install:
+  bloodpad update check [--channel stable|prerelease] [--json]
+  bloodpad update sign-manifest --tag vX.Y.Z --assets-dir DIR --out FILE [--ephemeral-dry-run]
+  bloodpad update verify-manifest --manifest FILE [--assets-dir DIR] [--pubkeys CSV]
+  bloodpad update embedded-keys
+  bloodpad --install-linux               Install unpacked user bundle into ~/.local/lib/bloodpad
+  bloodpad --uninstall-linux             Remove Linux user install, symlink & XDG desktop entry
+
+Blood Toolchain & API Sync (PR-Driven, 100% Pure Blood):
+  bloodpad --sync-blood | --sync-check   Read-only toolchain & API drift report (default)
+  bloodpad --sync-apply                  Update toolchain + package.blood + package.lock (non-main branch)
+  bloodpad --sync-verify                 Run check, lint, test, release build & headless GPU --audit
+  bloodpad --sync-pr                     Create chore/sync-blood-v<NEW>, verify, push & open labeled PR
+    --sync-markdown                      Emit GitHub-ready Markdown PR body in check mode
+    --sync-pr-body <PATH>                Write Markdown PR body to <PATH>
+    --sync-target <VER>                  Target a specific Blood version (e.g. 0.0.26)
+    --sync-notify                        Send OS desktop notification when drift/update is found
+    --sync-dry-run                       Preview --sync-pr steps & PR body without making changes
+    --sync-allow-main                    Allow --sync-apply while on main/master
+    --sync-repo <DIR>                    Repository directory (default: .)
+
+Diagnostics, Grammars & Visual Audit:
+  bloodpad --list-scenes
+  bloodpad --snap <PNG> --scene <NAME> [--theme <THEME>] [--size WxH]
+  bloodpad --audit <OUT_DIR>
+  bloodpad --perf-report [OUT.html] [--perf-label NAME] [--perf-baseline] [--perf-no-record]
+  bloodpad --bench-large <SIZE_MB>
+  bloodpad --bench-render
+  bloodpad --list-grammars | --search-langs [QUERY] | --install-lang <QUERY>
+  bloodpad --install-grammar <PATH> | --sync-linguist
+"""
+}
+
+/// Cross-platform native desktop entrypoint for BloodPad (macOS Metal, Linux Vulkan, Windows D3D12).
+/// Usage:
+///   bloodpad [FILE ...] [--theme NAME] [--grammar PATH.tmLanguage.json]
+///   bloodpad --version
+///   bloodpad --sync-blood [--sync-markdown] [--sync-target VER] [--sync-notify]
+///   bloodpad --sync-apply | --sync-verify | --sync-pr [--sync-dry-run]
+///   bloodpad --bench-large SIZE_MB
+///   bloodpad --perf-report OUT.html
+///   bloodpad --list-scenes
+///   bloodpad --snap OUT_PNG --scene NAME [--theme THEME] [--size WxH]
+///   bloodpad --audit OUT_DIR
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        ui.WindowHost,
+        ui.desktop.Host.Live,
+        bloodpad.gui.MacMenuSys,
+        bloodpad.perf_report.SysTelemetry,
+    } {
+        let args = std.os.args()
+        if args.len() >= 2u64 && args[0] == "update" {
+            let sub = args[1]
+            let is_upd_sub = sub == "check" || sub == "sign-manifest" || sub == "verify-manifest" || sub == "embedded-keys" || sub == "--help" || sub == "-h"
+            if is_upd_sub {
+                let sub_args: Vec<str> = []
+                for ui in 1u64..args.len() {
+                    sub_args.push(args[ui].clone())
+                }
+                return bloodpad.updates.run_update_cli(sub_args.view_of())
+            }
+        }
+        let files: Vec<str> = []
+        let want_install_linux = false
+        let want_uninstall_linux = false
+        let linux_prefix_home = ""
+        let grammar_path = ""
+        let install_grammar_path = ""
+        let install_lang_query = ""
+        let search_langs_query = ""
+        let want_search_langs = false
+        let want_sync_linguist = false
+        let perf_report_out = ""
+        let perf_label = ""
+        let perf_baseline = false
+        let perf_record = true
+        let audit_out = ""
+        let snap_out = ""
+        let snap_scene = "obsidian-blood"
+        let snap_theme = ""
+        let snap_w: f32 = 1380.0
+        let snap_h: f32 = 860.0
+        let want_list = false
+        let want_list_grammars = false
+        let want_render_bench = false
+        let bench_mb: u64 = 0u64
+        let want_sync = false
+        let sync_opts = bloodpad.sync.SyncOptions {}
+
+        let i: u64 = 0u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--help" || a == "-h" {
+                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(cli_help_text()).view_of())?; true } catch { std.sys.IoError { .. } => false }
+                return 0u8
+            } else if a == "--version" || a == "-V" {
+                let ver_line = "BloodPad ${bloodpad.model.APP_VERSION} (${bloodpad.model.BUILD_GIT_SHA}, ${bloodpad.model.BUILD_TOOLCHAIN})\n"
+                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(ver_line).view_of())?; true } catch { std.sys.IoError { .. } => false }
+                return 0u8
+            } else if a == "--install-linux" {
+                want_install_linux = true
+                i += 1u64
+            } else if a == "--uninstall-linux" {
+                want_uninstall_linux = true
+                i += 1u64
+            } else if a == "--prefix-home" && i + 1u64 < args.len() {
+                linux_prefix_home = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--sync-blood" || a == "--sync-check" {
+                want_sync = true
+                sync_opts.mode = bloodpad.sync.SyncMode.Check
+                i += 1u64
+            } else if a == "--sync-apply" {
+                want_sync = true
+                sync_opts.mode = bloodpad.sync.SyncMode.Apply
+                i += 1u64
+            } else if a == "--sync-verify" {
+                want_sync = true
+                sync_opts.mode = bloodpad.sync.SyncMode.Verify
+                i += 1u64
+            } else if a == "--sync-pr" {
+                want_sync = true
+                sync_opts.mode = bloodpad.sync.SyncMode.PullRequest
+                i += 1u64
+            } else if a == "--sync-markdown" {
+                want_sync = true
+                sync_opts.markdown = true
+                i += 1u64
+            } else if a == "--sync-pr-body" && i + 1u64 < args.len() {
+                want_sync = true
+                sync_opts.pr_body_out = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--sync-target" && i + 1u64 < args.len() {
+                sync_opts.target_version = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--sync-notify" {
+                sync_opts.notify = true
+                i += 1u64
+            } else if a == "--sync-dry-run" {
+                sync_opts.dry_run = true
+                i += 1u64
+            } else if a == "--sync-allow-main" {
+                sync_opts.allow_main = true
+                i += 1u64
+            } else if a == "--sync-repo" && i + 1u64 < args.len() {
+                sync_opts.repo_dir = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--list-scenes" {
+                want_list = true
+                i += 1u64
+            } else if a == "--list-grammars" {
+                want_list_grammars = true
+                i += 1u64
+            } else if a == "--bench-render" {
+                want_render_bench = true
+                i += 1u64
+            } else if a == "--perf-report" {
+                if i + 1u64 < args.len() && !args[i + 1u64].starts_with("-") {
+                    perf_report_out = args[i + 1u64].clone()
+                    i += 2u64
+                } else {
+                    perf_report_out = "perf-report.html"
+                    i += 1u64
+                }
+            } else if a == "--perf-label" && i + 1u64 < args.len() {
+                perf_label = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--perf-baseline" {
+                perf_baseline = true
+                i += 1u64
+            } else if a == "--perf-no-record" {
+                perf_record = false
+                i += 1u64
+            } else if a == "--install-grammar" && i + 1u64 < args.len() {
+                install_grammar_path = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--install-lang" && i + 1u64 < args.len() {
+                install_lang_query = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--search-langs" {
+                want_search_langs = true
+                if i + 1u64 < args.len() && !args[i + 1u64].starts_with("-") {
+                    search_langs_query = args[i + 1u64].clone()
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+            } else if a == "--sync-linguist" {
+                want_sync_linguist = true
+                i += 1u64
+            } else if a == "--audit" && i + 1u64 < args.len() {
+                audit_out = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--snap" && i + 1u64 < args.len() {
+                snap_out = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--scene" && i + 1u64 < args.len() {
+                snap_scene = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--theme" && i + 1u64 < args.len() {
+                snap_theme = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--grammar" && i + 1u64 < args.len() {
+                grammar_path = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--bench-large" && i + 1u64 < args.len() {
+                bench_mb = try {
+                    std.num.parse_u64(args[i + 1u64])?
+                } catch {
+                    std.Malformed { .. } => 50u64
+                    std.Overflow { .. } => 50u64
+                }
+                if bench_mb == 0u64 { bench_mb = 50u64 }
+                i += 2u64
+            } else if a == "--size" && i + 1u64 < args.len() {
+                let sz = args[i + 1u64]
+                for k in 0u64..sz.len() {
+                    if sz.byte(k) == 'x' || sz.byte(k) == 'X' {
+                        let wv: view str = sz[0u64..k]
+                        let hv: view str = sz[(k + 1u64)..sz.len()]
+                        let wp = try { std.num.parse_u64(wv.to_owned())? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+                        let hp = try { std.num.parse_u64(hv.to_owned())? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+                        if wp >= 320u64 { snap_w = wp.to_f32() }
+                        if hp >= 240u64 { snap_h = hp.to_f32() }
+                        break
+                    }
+                }
+                i += 2u64
+            } else if !a.starts_with("-") {
+                files.push(a.clone())
+                i += 1u64
+            } else {
+                i += 1u64
+            }
+        }
+
+        if want_install_linux {
+            return bloodpad.updates.run_install_linux_cli(linux_prefix_home)
+        }
+        if want_uninstall_linux {
+            return bloodpad.updates.run_uninstall_linux_cli(linux_prefix_home)
+        }
+
+        if want_sync {
+            return bloodpad.sync.run_sync_cli(sync_opts)
+        }
+
+        if want_list {
+            try {
+                std.sys.Stdio.write_out(std.bytes.of_str(bloodpad.gui.list_scenes()).view_of())?
+                return 0u8
+            } catch {
+                std.sys.IoError { .. } => return 1u8
+            }
+        }
+
+        if want_list_grammars {
+            let st = bloodpad.state.initial_state()
+            let _ = bloodpad.config.load_pluggable_grammars(mut st)
+            let out = std.bytes.Bytes.with_capacity(1024u64)
+            let dir_s = bloodpad.config.grammars_dir_path() ?? "(unavailable)"
+            out.push_str("BloodPad Syntax Grammars (${st.grammars.len()} total)\nPluggable folder: ${dir_s}\n")
+            for gi in 0u64..st.grammars.len() {
+                let g = st.grammars[gi]
+                let exts = std.text.join(g.file_types, ", ")
+                out.push_str("  - ${g.name} (${g.scope_name}) · [${exts}] · ${g.compiled_rules} rules\n")
+            }
+            try {
+                std.sys.Stdio.write_out(out.view_of())?
+                return 0u8
+            } catch {
+                std.sys.IoError { .. } => return 1u8
+            }
+        }
+
+        if want_sync_linguist {
+            match bloodpad.linguist.sync_linguist_catalog() {
+                .Ok((merged, ling_n, sub_n)) => {
+                    let msg = "Synced GitHub Linguist catalog: ${ling_n} languages across ${sub_n} submodules (${merged.len()} total in catalog)\n"
+                    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())?; true } catch { std.sys.IoError { .. } => false }
+                    return 0u8
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("sync-linguist error: $err")
+                    return 1u8
+                }
+            }
+        }
+
+        if want_search_langs {
+            let cat = bloodpad.linguist.load_catalog()
+            let hits = bloodpad.linguist.search_catalog(cat.view_of(), search_langs_query)
+            let out = std.bytes.Bytes.with_capacity(2048u64)
+            out.push_str("BloodPad Grammar Catalog (${hits.len()} match(es) out of ${cat.len()} languages)\n")
+            let cap = if hits.len() > 60u64 { 60u64 } else { hits.len() }
+            for hi in 0u64..cap {
+                let e = cat[hits[hi]]
+                out.push_str("  - ${e.name} (${e.scope_name}) · [${e.extensions}] · ${e.source_label}\n")
+            }
+            if hits.len() > cap {
+                out.push_str("  ... and ${hits.len() - cap} more (pass a filter, e.g. --search-langs sql)\n")
+            }
+            try {
+                std.sys.Stdio.write_out(out.view_of())?
+                return 0u8
+            } catch {
+                std.sys.IoError { .. } => return 1u8
+            }
+        }
+
+        if !install_lang_query.is_empty() {
+            let cat = bloodpad.linguist.load_catalog()
+            let best_opt = bloodpad.linguist.find_best_entry(cat.view_of(), install_lang_query)
+            let entry_opt: Option<u64> = match best_opt {
+                .Some(idx) => .Some(idx)
+                .None => {
+                    // Auto-sync live GitHub Linguist catalog if not found in local curated cache!
+                    match bloodpad.linguist.sync_linguist_catalog() {
+                        .Ok((merged, _, _)) => {
+                            cat = move merged
+                            bloodpad.linguist.find_best_entry(cat.view_of(), install_lang_query)
+                        }
+                        .Err(_) => .None
+                    }
+                }
+            }
+            match entry_opt {
+                .None => {
+                    std.sys.Stdio.eprintln("No language matching '${install_lang_query}' found in VS Code or GitHub Linguist catalog.")
+                    return 1u8
+                }
+                .Some(idx) => {
+                    match bloodpad.linguist.install_catalog_entry(cat[idx]) {
+                        .Ok((_, msg)) => {
+                            let line = "${msg}\n"
+                            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?; true } catch { std.sys.IoError { .. } => false }
+                            return 0u8
+                        }
+                        .Err(err) => {
+                            std.sys.Stdio.eprintln("install-lang error: $err")
+                            return 1u8
+                        }
+                    }
+                }
+            }
+        }
+
+        if !install_grammar_path.is_empty() {
+            match bloodpad.config.install_grammar_file(install_grammar_path) {
+                .Ok(msg) => {
+                    let line = "${msg}\n"
+                    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?; true } catch { std.sys.IoError { .. } => false }
+                    return 0u8
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("install-grammar error: $err")
+                    return 1u8
+                }
+            }
+        }
+
+        if !perf_report_out.is_empty() {
+            return bloodpad.perf_report.generate_html_report_with_opts(perf_report_out, bloodpad.perf_report.PerfReportOptions {
+                label: perf_label
+                set_baseline: perf_baseline
+                record_history: perf_record
+            })
+        }
+
+        if bench_mb > 0u64 {
+            return run_large_benchmark(bench_mb)
+        }
+
+        if want_render_bench {
+            return bloodpad.gui.run_render_benchmark()
+        }
+
+        if !audit_out.is_empty() {
+            return bloodpad.gui.run_audit(audit_out)
+        }
+
+        if !snap_out.is_empty() {
+            return bloodpad.gui.render_single_scene(snap_out, snap_scene, snap_theme, snap_w, snap_h, files.view_of())
+        }
+
+        bloodpad.gui.run_desktop(files.view_of(), grammar_path, snap_theme)
+    }
+}

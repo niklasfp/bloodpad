@@ -1,0 +1,672 @@
+namespace bloodpad.gpu_fx
+
+/// Returns the `(top, bottom)` substrate gradient colors for each GPU hardware theme
+/// (also used for live preview cards in `Settings -> Appearance`).
+pub fn theme_substrate_gradient(id: bloodpad.theme.ThemeId) -> (ui.Color, ui.Color) {
+    match id {
+        .BorealAurora => (ui.Color.srgb(5, 10, 20, 1.0), ui.Color.srgb(9, 20, 36, 1.0))
+        .PlasticBlood => (ui.Color.srgb(12, 2, 5, 1.0), ui.Color.srgb(26, 4, 11, 1.0))
+        .BioluminescentAbyss => (ui.Color.srgb(2, 8, 18, 1.0), ui.Color.srgb(5, 22, 38, 1.0))
+        .VolcanicForge => (ui.Color.srgb(13, 9, 8, 1.0), ui.Color.srgb(26, 12, 9, 1.0))
+        .SakuraTwilight => (ui.Color.srgb(16, 11, 27, 1.0), ui.Color.srgb(32, 18, 44, 1.0))
+        .SynthwaveHorizon => (ui.Color.srgb(9, 5, 22, 1.0), ui.Color.srgb(26, 11, 46, 1.0))
+        .SolarSilk => (ui.Color.srgb(252, 249, 244, 1.0), ui.Color.srgb(243, 236, 226, 1.0))
+        _ => (ui.Color.srgb(18, 20, 26, 1.0), ui.Color.srgb(24, 27, 35, 1.0))
+    }
+}
+
+/// Emits one smooth Gouraud-shaded quad (`2 tris`) with independent colors on all 4 corners.
+priv fn emit_quad(
+    mut c: ui.canvas.Ctx,
+    p00: ui.canvas.Pt,
+    p10: ui.canvas.Pt,
+    p01: ui.canvas.Pt,
+    p11: ui.canvas.Pt,
+    c00: ui.Color,
+    c10: ui.Color,
+    c01: ui.Color,
+    c11: ui.Color,
+) {
+    c.tri(p00, p10, p11, c00, c10, c11, 0u32)
+    c.tri(p00, p11, p01, c00, c11, c01, 0u32)
+}
+
+/// Smooth horizontal envelope `0 -> 1 -> 0` so ribbons fade cleanly at screen edges.
+priv fn edge_fade(u: f32) -> f32 {
+    let a = std.f32.smoothstep(0.0, 0.22, u)
+    let b = std.f32.smoothstep(0.0, 0.22, 1.0 - u)
+    a * b
+}
+
+/// Linearly blends two sRGB colors with an explicit target alpha.
+priv fn mix_rgba(
+    r0: f32,
+    g0: f32,
+    b0: f32,
+    r1: f32,
+    g1: f32,
+    b1: f32,
+    k: f32,
+    a: f32,
+) -> ui.Color {
+    let t = if k < 0.0 { 0.0 } else if k > 1.0 { 1.0 } else { k }
+    let r = std.f32.lerp(r0, r1, t).to_u64()
+    let g = std.f32.lerp(g0, g1, t).to_u64()
+    let b = std.f32.lerp(b0, b1, t).to_u64()
+    let cl_r = if r > 255u64 { 255u8 } else { r.to_u8() }
+    let cl_g = if g > 255u64 { 255u8 } else { g.to_u8() }
+    let cl_b = if b > 255u64 { 255u8 } else { b.to_u8() }
+    ui.Color.srgb(cl_r, cl_g, cl_b, a)
+}
+
+/// 1. Boreal Aurora — flowing Northern Lights curtains with travelling shimmer waves, delicate filaments & Arctic stars.
+priv fn paint_boreal_aurora(mut c: ui.canvas.Ctx, cw: f32, ch: f32, t: f32) {
+    // Curtain 1: primary sweeping emerald -> glacial cyan -> twilight violet veil with soft top AND bottom feathering (16 cols = 64 tris)
+    let cols1: u64 = 16u64
+    let prev_bot = ui.canvas.Pt.new(0.0, 0.0)
+    let prev_mid = ui.canvas.Pt.new(0.0, 0.0)
+    let prev_top = ui.canvas.Pt.new(0.0, 0.0)
+    let prev_c_mid = ui.Color.clear()
+    let prev_c_zero = ui.Color.clear()
+    for i in 0u64..=cols1 {
+        let u = i.to_f32() / cols1.to_f32()
+        let x = u * cw
+        let wave = std.f32.sin(u * 4.2 - t * 0.52) * 0.095
+            + std.f32.sin(u * 8.4 + t * 0.36) * 0.045
+            + std.f32.sin(u * 2.0 - t * 0.22) * 0.050
+        let mid_y = ch * (0.48 - u * 0.12 + wave)
+        let h_up = ch * (0.36 + 0.12 * std.f32.sin(u * 5.8 - t * 0.65))
+        let h_dn = ch * (0.12 + 0.04 * std.f32.sin(u * 4.8 + t * 0.48))
+        let top_y = mid_y - h_up
+        let bot_y = mid_y + h_dn
+        let env = edge_fade(u)
+        let shimmer = 0.45 + 0.55 * (0.5 + 0.5 * std.f32.sin(u * 6.5 - t * 0.92))
+        let hue_k = u * 0.72 + 0.28 * (0.5 + 0.5 * std.f32.sin(u * 3.4 - t * 0.45))
+        let c_mid = mix_rgba(32.0, 234.0, 168.0, 56.0, 189.0, 248.0, hue_k, 0.50 * env * shimmer)
+        let c_zero = mix_rgba(56.0, 189.0, 248.0, 139.0, 92.0, 246.0, u, 0.0)
+        let cur_bot = ui.canvas.Pt.new(x, bot_y)
+        let cur_mid = ui.canvas.Pt.new(x, mid_y)
+        let cur_top = ui.canvas.Pt.new(x, top_y)
+        if i > 0u64 {
+            // Upper rising curtain (mid -> top fade to 0)
+            emit_quad(mut c, prev_top, cur_top, prev_mid, cur_mid, prev_c_zero, c_zero, prev_c_mid, c_mid)
+            // Soft lower skirt (mid -> bot fade to 0, eliminates hard edge)
+            emit_quad(mut c, prev_mid, cur_mid, prev_bot, cur_bot, prev_c_mid, c_mid, prev_c_zero, c_zero)
+        }
+        prev_bot = cur_bot
+        prev_mid = cur_mid
+        prev_top = cur_top
+        prev_c_mid = c_mid
+        prev_c_zero = c_zero
+    }
+
+    // Curtain 2: counter-drifting upper violet -> aurora mint veil for live parallax depth (12 cols = 48 tris)
+    let cols2: u64 = 12u64
+    for i in 0u64..=cols2 {
+        let u = i.to_f32() / cols2.to_f32()
+        let x = cw * (0.12 + u * 0.92)
+        let wave = std.f32.sin(u * 4.8 + t * 0.44 + 1.4) * 0.085
+            + std.f32.sin(u * 9.2 - t * 0.32) * 0.040
+        let mid_y = ch * (0.34 + u * 0.18 + wave)
+        let h_up = ch * (0.28 + 0.10 * std.f32.sin(u * 4.6 + t * 0.56))
+        let h_dn = ch * 0.11
+        let env = edge_fade(u)
+        let shimmer = 0.48 + 0.52 * (0.5 + 0.5 * std.f32.sin(u * 5.5 + t * 0.78))
+        let c_mid = mix_rgba(139.0, 92.0, 246.0, 45.0, 212.0, 191.0, u, 0.38 * env * shimmer)
+        let c_zero = mix_rgba(167.0, 139.0, 250.0, 52.0, 211.0, 153.0, u, 0.0)
+        let cur_bot = ui.canvas.Pt.new(x, mid_y + h_dn)
+        let cur_mid = ui.canvas.Pt.new(x, mid_y)
+        let cur_top = ui.canvas.Pt.new(x, mid_y - h_up)
+        if i > 0u64 {
+            emit_quad(mut c, prev_top, cur_top, prev_mid, cur_mid, prev_c_zero, c_zero, prev_c_mid, c_mid)
+            emit_quad(mut c, prev_mid, cur_mid, prev_bot, cur_bot, prev_c_mid, c_mid, prev_c_zero, c_zero)
+        }
+        prev_bot = cur_bot
+        prev_mid = cur_mid
+        prev_top = cur_top
+        prev_c_mid = c_mid
+        prev_c_zero = c_zero
+    }
+
+    // Delicate, silk-thin vertical aurora filaments gliding and pulsing smoothly along the curtain
+    for ri in 0u64..26u64 {
+        let rf = ri.to_f32()
+        let u = (rf + 0.5) / 26.0
+        let x = u * cw + std.f32.sin(t * 0.55 + rf * 0.9) * 34.0
+        let wave = std.f32.sin(u * 4.2 - t * 0.52) * 0.095 + std.f32.sin(u * 8.4 + t * 0.36) * 0.045
+        let base_y = ch * (0.48 - u * 0.12 + wave)
+        let ray_h = ch * (0.20 + 0.14 * std.f32.sin(rf * 1.5 - t * 0.85))
+        let pulse = 0.5 + 0.5 * std.f32.sin(u * 7.5 - t * 1.15 + rf * 0.4)
+        let a = (0.04 + 0.11 * pulse * pulse) * edge_fade(u)
+        let col = mix_rgba(52.0, 211.0, 153.0, 167.0, 139.0, 250.0, u, a)
+        let lean = 10.0 + std.f32.sin(t * 0.45 + rf) * 8.0
+        c.line(
+            ui.canvas.Pt.new(x, base_y),
+            ui.canvas.Pt.new(x + lean, base_y - ray_h),
+            ui.canvas.StrokeStyle { width: 3.0, ink: col, tail_feather_px: 52.0 },
+        )
+    }
+
+    // Distant Arctic star glints twinkling softly in the upper sky
+    for si in 0u64..16u64 {
+        let sf = si.to_f32()
+        let sx = cw * std.f32.rem_euclid(sf * 0.371 + 0.09, 0.94) + cw * 0.03
+        let sy = ch * std.f32.rem_euclid(sf * 0.219 + 0.05, 0.38) + ch * 0.03
+        let tw = 0.14 + 0.36 * (0.5 + 0.5 * std.f32.sin(t * 1.35 + sf * 2.1))
+        c.arc(
+            ui.canvas.Pt.new(sx, sy),
+            1.1,
+            0.0,
+            6.28,
+            ui.canvas.StrokeStyle { width: 1.4, ink: ui.Color.srgb(220, 245, 255, tw) },
+        )
+    }
+}
+
+/// 2. Plastic Blood — signature Blood-lang glossy sculptural liquid crimson vinyl swells,
+/// razor-sharp wet specular highlights hugging the exact crests, and rising glossy crimson beads.
+priv fn paint_plastic_blood(mut c: ui.canvas.Ctx, cw: f32, ch: f32, t: f32) {
+    // Layer 1: Deep viscous arterial crimson under-swell pouring diagonally across the lower canvas (18 cols = 36 tris)
+    let cols1: u64 = 18u64
+    let prev_top = ui.canvas.Pt.new(0.0, 0.0)
+    let prev_bot = ui.canvas.Pt.new(0.0, 0.0)
+    let prev_ct = ui.Color.clear()
+    let prev_cb = ui.Color.clear()
+    for i in 0u64..=cols1 {
+        let u = i.to_f32() / cols1.to_f32()
+        let x = u * cw
+        let swell = std.f32.sin(u * 4.2 - t * 0.30) * 0.095
+            + std.f32.sin(u * 7.8 + t * 0.22) * 0.042
+        let crest_y = ch * (0.64 - u * 0.26 + swell)
+        let bot_y = ch + 10.0
+        let c_top = mix_rgba(178.0, 12.0, 42.0, 232.0, 20.0, 58.0, u, 0.46)
+        let c_bot = ui.Color.srgb(68, 4, 18, 0.34)
+        let cur_top = ui.canvas.Pt.new(x, crest_y)
+        let cur_bot = ui.canvas.Pt.new(x, bot_y)
+        if i > 0u64 {
+            emit_quad(mut c, prev_top, cur_top, prev_bot, cur_bot, prev_ct, c_top, prev_cb, c_bot)
+            // Wet molded-plastic specular highlight hugging the EXACT liquid crest segment!
+            let env = edge_fade(u)
+            c.line(prev_top, cur_top, ui.canvas.StrokeStyle { width: 16.0, ink: ui.Color.srgb(255, 58, 96, 0.16 * env) })
+            c.line(
+                ui.canvas.Pt.new(prev_top.x, prev_top.y + 4.0),
+                ui.canvas.Pt.new(cur_top.x, cur_top.y + 4.0),
+                ui.canvas.StrokeStyle { width: 4.5, ink: ui.Color.srgb(255, 160, 184, 0.32 * env) },
+            )
+            c.line(
+                ui.canvas.Pt.new(prev_top.x, prev_top.y + 2.0),
+                ui.canvas.Pt.new(cur_top.x, cur_top.y + 2.0),
+                ui.canvas.StrokeStyle { width: 1.8, ink: ui.Color.srgb(255, 240, 246, 0.54 * env) },
+            )
+        }
+        prev_top = cur_top
+        prev_bot = cur_bot
+        prev_ct = c_top
+        prev_cb = c_bot
+    }
+
+    // Layer 2: Upper-right gushing crimson lacquer ribbon with sculpted dark underside + hugging gloss rim (16 cols = 32 tris)
+    let cols2: u64 = 16u64
+    for i in 0u64..=cols2 {
+        let u = i.to_f32() / cols2.to_f32()
+        let x = cw * (0.14 + u * 0.90)
+        let und = std.f32.sin(u * 5.0 + t * 0.26 + 0.8) * 0.08
+            + std.f32.sin(u * 9.2 - t * 0.19) * 0.032
+        let mid_y = ch * (0.16 + u * 0.34 + und)
+        let thick = ch * (0.12 + 0.05 * std.f32.sin(u * 6.0 - t * 0.35))
+        let env = edge_fade(u)
+        let c_top = mix_rgba(248.0, 28.0, 68.0, 196.0, 10.0, 42.0, u, 0.42 * env)
+        let c_bot = ui.Color.srgb(42, 2, 12, 0.0)
+        let cur_top = ui.canvas.Pt.new(x, mid_y - thick * 0.45)
+        let cur_bot = ui.canvas.Pt.new(x, mid_y + thick)
+        if i > 0u64 {
+            emit_quad(mut c, prev_top, cur_top, prev_bot, cur_bot, prev_ct, c_top, prev_cb, c_bot)
+            c.line(
+                ui.canvas.Pt.new(prev_top.x, prev_top.y + 2.0),
+                ui.canvas.Pt.new(cur_top.x, cur_top.y + 2.0),
+                ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.srgb(255, 224, 234, 0.42 * env) },
+            )
+        }
+        prev_top = cur_top
+        prev_bot = cur_bot
+        prev_ct = c_top
+        prev_cb = c_bot
+    }
+
+    // Layer 3: Sculpted glossy carmine crest highlight mesh right along the main liquid ridge (14 cols = 28 tris)
+    let cols3: u64 = 14u64
+    for i in 0u64..=cols3 {
+        let u = i.to_f32() / cols3.to_f32()
+        let x = cw * (0.04 + u * 0.96)
+        let swell = std.f32.sin(u * 4.2 - t * 0.30) * 0.095 + std.f32.sin(u * 7.8 + t * 0.22) * 0.042
+        let crest_y = ch * (0.64 - u * 0.26 + swell)
+        let env = edge_fade(u)
+        let c_top = ui.Color.srgb(255, 58, 96, 0.30 * env)
+        let c_bot = ui.Color.srgb(190, 12, 44, 0.0)
+        let cur_top = ui.canvas.Pt.new(x, crest_y)
+        let cur_bot = ui.canvas.Pt.new(x, crest_y + ch * 0.14)
+        if i > 0u64 {
+            emit_quad(mut c, prev_top, cur_top, prev_bot, cur_bot, prev_ct, c_top, prev_cb, c_bot)
+        }
+        prev_top = cur_top
+        prev_bot = cur_bot
+        prev_ct = c_top
+        prev_cb = c_bot
+    }
+
+    // 7 Sculpted glossy "plastic blood" droplets / globules with bright curved specular arcs
+    for di in 0u64..7u64 {
+        let df = di.to_f32()
+        let base_x = cw * (0.14 + df * 0.13) + std.f32.sin(t * 0.22 + df * 1.6) * 26.0
+        let cycle = std.f32.rem_euclid(df * 0.19 + t * 0.025, 1.0)
+        let cy = ch * (0.94 - cycle * 0.84)
+        let rad = 10.0 + std.f32.rem_euclid(df * 7.0, 14.0)
+        let center = ui.canvas.Pt.new(base_x, cy)
+        c.arc(center, rad + 2.5, 0.0, 6.28, ui.canvas.StrokeStyle { width: 6.0, ink: ui.Color.srgb(88, 6, 24, 0.26) })
+        c.arc(center, rad * 0.58, 0.0, 6.28, ui.canvas.StrokeStyle { width: rad * 0.95, ink: ui.Color.srgb(218, 18, 56, 0.44) })
+        c.arc(center, rad * 0.72, 3.55, 4.65, ui.canvas.StrokeStyle { width: 2.2, ink: ui.Color.srgb(255, 238, 244, 0.65) })
+    }
+}
+
+/// 3. Bioluminescent Abyss — soft feathered underwater caustic shafts & radial-bloom glowing marine spores.
+priv fn paint_bioluminescent_abyss(mut c: ui.canvas.Ctx, cw: f32, ch: f32, t: f32) {
+    // 5 Soft horizontally-feathered underwater caustic shafts (`0 -> center -> 0`, 4 tris each = 20 tris)
+    for bi in 0u64..5u64 {
+        let bf = bi.to_f32()
+        let sway = std.f32.sin(t * 0.42 + bf * 1.35) * 56.0
+        let top_x = cw * (0.12 + bf * 0.19) + sway * 0.35
+        let bot_x = top_x + cw * 0.11 + sway
+        let w_top = cw * (0.08 + 0.025 * std.f32.sin(bf * 2.1 + t * 0.52))
+        let w_bot = w_top * 2.6
+        let pulse = 0.62 + 0.38 * std.f32.sin(t * 0.68 + bf * 1.7)
+        let c_mid = mix_rgba(34.0, 211.0, 238.0, 45.0, 212.0, 191.0, bf / 4.0, 0.24 * pulse)
+        let c_zero = ui.Color.srgb(14, 165, 233, 0.0)
+        let t_l = ui.canvas.Pt.new(top_x - w_top, -10.0)
+        let t_m = ui.canvas.Pt.new(top_x, -10.0)
+        let t_r = ui.canvas.Pt.new(top_x + w_top, -10.0)
+        let b_l = ui.canvas.Pt.new(bot_x - w_bot, ch * 0.90)
+        let b_m = ui.canvas.Pt.new(bot_x, ch * 0.90)
+        let b_r = ui.canvas.Pt.new(bot_x + w_bot, ch * 0.90)
+        emit_quad(mut c, t_l, t_m, b_l, b_m, c_zero, c_mid, c_zero, c_zero)
+        emit_quad(mut c, t_m, t_r, b_m, b_r, c_mid, c_zero, c_zero, c_zero)
+    }
+
+    // 12 Glowing bioluminescent spores with soft filled radial triangle-fan bloom (8 tris each = 96 tris)
+    for si in 0u64..12u64 {
+        let sf = si.to_f32()
+        let x0 = cw * std.f32.rem_euclid(sf * 0.317 + 0.08, 0.88) + cw * 0.06
+        let sx = x0 + std.f32.sin(t * 0.65 + sf * 1.9) * 30.0
+        let cycle = std.f32.rem_euclid(sf * 0.163 + t * 0.048, 1.0)
+        let sy = ch * (0.98 - cycle * 0.96)
+        let glow = (0.55 + 0.45 * std.f32.sin(t * 1.15 + sf * 2.4)) * edge_fade(cycle)
+        let rad = 28.0 + std.f32.rem_euclid(sf * 13.0, 26.0)
+        let center = ui.canvas.Pt.new(sx, sy)
+        let is_violet = (si % 3u64) == 0u64
+        let c_in = if is_violet { ui.Color.srgb(129, 140, 248, 0.24 * glow) } else { ui.Color.srgb(34, 211, 238, 0.26 * glow) }
+        let c_out = if is_violet { ui.Color.srgb(99, 102, 241, 0.0) } else { ui.Color.srgb(14, 165, 233, 0.0) }
+        for k in 0u64..8u64 {
+            let a0 = (k.to_f32() / 8.0) * 6.283185
+            let a1 = ((k + 1u64).to_f32() / 8.0) * 6.283185
+            let (s0, c0) = std.f32.sin_cos(a0)
+            let (s1, c1) = std.f32.sin_cos(a1)
+            c.tri(
+                center,
+                ui.canvas.Pt.new(sx + c0 * rad, sy + s0 * rad),
+                ui.canvas.Pt.new(sx + c1 * rad, sy + s1 * rad),
+                c_in,
+                c_out,
+                c_out,
+                0u32,
+            )
+        }
+        let core_col = if is_violet { ui.Color.srgb(224, 231, 255, 0.72 * glow) } else { ui.Color.srgb(207, 250, 254, 0.78 * glow) }
+        c.arc(center, 1.8, 0.0, 6.28, ui.canvas.StrokeStyle { width: 2.6, ink: core_col })
+    }
+}
+
+/// 4. Volcanic Forge — smoldering basalt furnace bloom, pulsing magma veins & rising sparks/embers.
+priv fn paint_volcanic_forge(mut c: ui.canvas.Ctx, cw: f32, ch: f32, t: f32) {
+    // Warm furnace under-glow breathing along bottom edge (16 cols = 32 tris)
+    let cols: u64 = 16u64
+    let prev_t = ui.canvas.Pt.new(0.0, 0.0)
+    let prev_b = ui.canvas.Pt.new(0.0, 0.0)
+    let prev_cb = ui.Color.clear()
+    let breathe = 0.78 + 0.22 * std.f32.sin(t * 0.42)
+    for i in 0u64..=cols {
+        let u = i.to_f32() / cols.to_f32()
+        let x = u * cw
+        let top_y = ch * (0.52 + 0.08 * std.f32.sin(u * 5.2 + t * 0.25))
+        let cb = mix_rgba(220.0, 48.0, 18.0, 249.0, 115.0, 22.0, 0.5 + 0.5 * std.f32.sin(u * 3.1 + t * 0.20), 0.28 * breathe)
+        let ct = ui.Color.srgb(220, 48, 18, 0.0)
+        let pt_t = ui.canvas.Pt.new(x, top_y)
+        let pt_b = ui.canvas.Pt.new(x, ch + 8.0)
+        if i > 0u64 {
+            emit_quad(mut c, prev_t, pt_t, prev_b, pt_b, ct, ct, prev_cb, cb)
+        }
+        prev_t = pt_t
+        prev_b = pt_b
+        prev_cb = cb
+    }
+
+    // 3 Slow-breathing incandescent magma veins across lower/right obsidian
+    let p1 = 0.70 + 0.30 * std.f32.sin(t * 0.48)
+    let p2 = 0.70 + 0.30 * std.f32.sin(t * 0.39 + 2.0)
+    let v1_0 = ui.canvas.Pt.new(cw * 0.08, ch + 10.0)
+    let v1_1 = ui.canvas.Pt.new(cw * 0.32, ch * 0.76)
+    let v1_2 = ui.canvas.Pt.new(cw * 0.62, ch * 0.88)
+    let v1_3 = ui.canvas.Pt.new(cw + 10.0, ch * 0.58)
+    c.cubic_bezier(v1_0, v1_1, v1_2, v1_3, ui.canvas.StrokeStyle { width: 32.0, ink: ui.Color.srgb(220, 38, 38, 0.14 * p1) })
+    c.cubic_bezier(v1_0, v1_1, v1_2, v1_3, ui.canvas.StrokeStyle { width: 7.5, ink: ui.Color.srgb(249, 115, 22, 0.26 * p1) })
+    c.cubic_bezier(v1_0, v1_1, v1_2, v1_3, ui.canvas.StrokeStyle { width: 1.8, ink: ui.Color.srgb(254, 240, 138, 0.42 * p1) })
+
+    let v2_0 = ui.canvas.Pt.new(cw * 0.52, ch + 12.0)
+    let v2_1 = ui.canvas.Pt.new(cw * 0.68, ch * 0.72)
+    let v2_2 = ui.canvas.Pt.new(cw * 0.84, ch * 0.64)
+    let v2_3 = ui.canvas.Pt.new(cw + 12.0, ch * 0.34)
+    c.cubic_bezier(v2_0, v2_1, v2_2, v2_3, ui.canvas.StrokeStyle { width: 26.0, ink: ui.Color.srgb(234, 88, 12, 0.13 * p2) })
+    c.cubic_bezier(v2_0, v2_1, v2_2, v2_3, ui.canvas.StrokeStyle { width: 5.5, ink: ui.Color.srgb(251, 146, 60, 0.24 * p2) })
+    c.cubic_bezier(v2_0, v2_1, v2_2, v2_3, ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.srgb(254, 249, 195, 0.38 * p2) })
+
+    // 22 Rising glowing embers with heat-shimmer sway
+    for ei in 0u64..22u64 {
+        let ef = ei.to_f32()
+        let x0 = cw * std.f32.rem_euclid(ef * 0.293 + 0.05, 0.94) + cw * 0.03
+        let cyc = std.f32.rem_euclid(ef * 0.171 + t * 0.034, 1.0)
+        let ey = ch * (1.02 - cyc * 0.92)
+        let ex = x0 + std.f32.sin(t * 0.75 + ef * 2.1) * 18.0
+        let a = edge_fade(cyc) * (0.55 + 0.45 * std.f32.sin(t * 1.9 + ef * 3.1))
+        let tail_pt = ui.canvas.Pt.new(ex - std.f32.sin(t * 0.75 + ef * 2.1) * 4.0, ey + 9.0)
+        c.line(
+            ui.canvas.Pt.new(ex, ey),
+            tail_pt,
+            ui.canvas.StrokeStyle { width: 2.2, ink: ui.Color.srgb(251, 146, 60, 0.46 * a), tail_feather_px: 8.0 },
+        )
+        c.arc(
+            ui.canvas.Pt.new(ex, ey),
+            1.4,
+            0.0,
+            6.28,
+            ui.canvas.StrokeStyle { width: 1.8, ink: ui.Color.srgb(254, 240, 138, 0.72 * a) },
+        )
+    }
+}
+
+/// 5. Sakura Twilight — warm dusk horizon lantern glow & 28 lazily tumbling cherry blossom petals.
+priv fn paint_sakura_twilight(mut c: ui.canvas.Ctx, cw: f32, ch: f32, t: f32) {
+    // Dusk horizon rose-amber radial fan glow anchored lower-right (16 radial wedges = 16 tris)
+    let cx = cw * 0.84
+    let cy = ch * 0.86
+    let rx = cw * 0.62
+    let ry = ch * 0.58
+    let center = ui.canvas.Pt.new(cx, cy)
+    let c_in = ui.Color.srgb(244, 114, 182, 0.22)
+    let c_out = ui.Color.srgb(192, 132, 252, 0.0)
+    let segs: u64 = 16u64
+    for i in 0u64..segs {
+        let a0 = (i.to_f32() / segs.to_f32()) * 6.283185
+        let a1 = ((i + 1u64).to_f32() / segs.to_f32()) * 6.283185
+        let (s0, c0) = std.f32.sin_cos(a0)
+        let (s1, c1) = std.f32.sin_cos(a1)
+        let p0 = ui.canvas.Pt.new(cx + c0 * rx, cy + s0 * ry)
+        let p1 = ui.canvas.Pt.new(cx + c1 * rx, cy + s1 * ry)
+        c.tri(center, p0, p1, c_in, c_out, c_out, 0u32)
+    }
+
+    // Subtle secondary lantern glow upper-left (12 tris)
+    let lx = cw * 0.16
+    let ly = ch * 0.18
+    let lcenter = ui.canvas.Pt.new(lx, ly)
+    let lc_in = ui.Color.srgb(251, 146, 60, 0.14)
+    let lc_out = ui.Color.srgb(244, 114, 182, 0.0)
+    for i in 0u64..12u64 {
+        let a0 = (i.to_f32() / 12.0) * 6.283185
+        let a1 = ((i + 1u64).to_f32() / 12.0) * 6.283185
+        let (s0, c0) = std.f32.sin_cos(a0)
+        let (s1, c1) = std.f32.sin_cos(a1)
+        c.tri(
+            lcenter,
+            ui.canvas.Pt.new(lx + c0 * cw * 0.34, ly + s0 * ch * 0.34),
+            ui.canvas.Pt.new(lx + c1 * cw * 0.34, ly + s1 * ch * 0.34),
+            lc_in,
+            lc_out,
+            lc_out,
+            0u32,
+        )
+    }
+
+    // 28 Stylized tumbling cherry blossom petals (2 tris each = 56 tris)
+    for pi in 0u64..28u64 {
+        let pf = pi.to_f32()
+        let cyc = std.f32.rem_euclid(pf * 0.137 + t * 0.022, 1.0)
+        let base_x = cw * std.f32.rem_euclid(pf * 0.391 + 0.11, 1.15) - cyc * cw * 0.24
+        let px = std.f32.rem_euclid(base_x + std.f32.sin(t * 0.45 + pf * 1.7) * 24.0, cw + 40.0) - 20.0
+        let py = cyc * (ch + 40.0) - 20.0
+        let ang = t * (0.35 + std.f32.rem_euclid(pf * 0.17, 0.40)) + pf * 1.4
+        let len_p = 7.0 + std.f32.rem_euclid(pf * 3.1, 6.0)
+        let wid_p = len_p * (0.42 + 0.22 * std.f32.sin(t * 0.9 + pf * 2.3))
+        let cen = ui.canvas.Pt.new(px, py)
+        let tip = ui.canvas.Pt.rotate(ui.canvas.Pt.new(px + len_p, py), cen, ang)
+        let tail = ui.canvas.Pt.rotate(ui.canvas.Pt.new(px - len_p * 0.75, py), cen, ang)
+        let side_a = ui.canvas.Pt.rotate(ui.canvas.Pt.new(px, py - wid_p), cen, ang)
+        let side_b = ui.canvas.Pt.rotate(ui.canvas.Pt.new(px, py + wid_p), cen, ang)
+        let env = edge_fade(cyc)
+        let col_tip = if (pi % 3u64) == 0u64 {
+            ui.Color.srgb(251, 207, 232, 0.34 * env)
+        } else {
+            ui.Color.srgb(253, 164, 175, 0.36 * env)
+        }
+        let col_base = ui.Color.srgb(244, 114, 182, 0.18 * env)
+        c.tri(tip, side_a, tail, col_tip, col_tip, col_base, 0u32)
+        c.tri(tip, tail, side_b, col_tip, col_base, col_tip, 0u32)
+    }
+
+    // Gossamer twilight breeze ribbon
+    let dy = std.f32.sin(t * 0.16) * 24.0
+    c.cubic_bezier(
+        ui.canvas.Pt.new(-20.0, ch * 0.28 + dy),
+        ui.canvas.Pt.new(cw * 0.36, ch * 0.16 - dy),
+        ui.canvas.Pt.new(cw * 0.68, ch * 0.42 + dy),
+        ui.canvas.Pt.new(cw + 20.0, ch * 0.24 - dy),
+        ui.canvas.StrokeStyle { width: 22.0, ink: ui.Color.srgb(249, 168, 212, 0.06) },
+    )
+}
+
+/// 6. Synthwave Horizon — subtle receding 3D perspective laser grid & warm retro-sunset bloom.
+priv fn paint_synthwave_horizon(mut c: ui.canvas.Ctx, cw: f32, ch: f32, t: f32) {
+    let hor_y = ch * 0.64
+    let vp_x = cw * 0.56
+
+    // Soft retro sunset radial bloom above horizon (20 tris)
+    let sun_c = ui.canvas.Pt.new(vp_x, hor_y - ch * 0.04)
+    let sun_r = ch * 0.28
+    let pulse = 0.85 + 0.15 * std.f32.sin(t * 0.40)
+    let c_core = ui.Color.srgb(251, 146, 60, 0.24 * pulse)
+    let c_mid = ui.Color.srgb(236, 72, 153, 0.0)
+    for i in 0u64..20u64 {
+        let a0 = 3.14159 + (i.to_f32() / 20.0) * 3.14159
+        let a1 = 3.14159 + ((i + 1u64).to_f32() / 20.0) * 3.14159
+        let (s0, c0) = std.f32.sin_cos(a0)
+        let (s1, c1) = std.f32.sin_cos(a1)
+        c.tri(
+            sun_c,
+            ui.canvas.Pt.new(sun_c.x + c0 * sun_r * 1.45, sun_c.y + s0 * sun_r),
+            ui.canvas.Pt.new(sun_c.x + c1 * sun_r * 1.45, sun_c.y + s1 * sun_r),
+            c_core,
+            c_mid,
+            c_mid,
+            0u32,
+        )
+    }
+
+    // Horizon neon glow bar
+    c.line(
+        ui.canvas.Pt.new(0.0, hor_y),
+        ui.canvas.Pt.new(cw, hor_y),
+        ui.canvas.StrokeStyle { width: 10.0, ink: ui.Color.srgb(236, 72, 153, 0.14) },
+    )
+    c.line(
+        ui.canvas.Pt.new(0.0, hor_y),
+        ui.canvas.Pt.new(cw, hor_y),
+        ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.srgb(244, 114, 182, 0.34) },
+    )
+
+    // 15 3D Perspective vanishing-point rays fanning across lower ground plane
+    for ri in 0u64..15u64 {
+        let u = (ri.to_f32() / 14.0) * 2.0 - 1.0
+        let bot_x = vp_x + u * cw * 1.15
+        let col = if (ri % 2u64) == 0u64 {
+            ui.Color.srgb(236, 72, 153, 0.16)
+        } else {
+            ui.Color.srgb(34, 211, 238, 0.14)
+        }
+        c.line(
+            ui.canvas.Pt.new(vp_x + u * cw * 0.08, hor_y),
+            ui.canvas.Pt.new(bot_x, ch + 4.0),
+            ui.canvas.StrokeStyle { width: 1.1, ink: col },
+        )
+    }
+
+    // 12 Horizontal perspective scanlines smoothly scrolling forward toward viewer
+    let ground_h = ch - hor_y
+    for hi in 0u64..12u64 {
+        let phase = std.f32.rem_euclid(hi.to_f32() / 12.0 + t * 0.06, 1.0)
+        // Perspective foreshortening: cubic ease bunches lines densely near horizon
+        let depth = phase * phase * phase
+        let y = hor_y + depth * ground_h
+        let a = 0.05 + 0.19 * phase
+        c.line(
+            ui.canvas.Pt.new(0.0, y),
+            ui.canvas.Pt.new(cw, y),
+            ui.canvas.StrokeStyle { width: 1.0 + depth * 0.8, ink: ui.Color.srgb(34, 211, 238, a) },
+        )
+    }
+
+    // Subtle upper night stars
+    for si in 0u64..14u64 {
+        let sf = si.to_f32()
+        let sx = cw * std.f32.rem_euclid(sf * 0.413 + 0.06, 0.94) + cw * 0.03
+        let sy = hor_y * std.f32.rem_euclid(sf * 0.271 + 0.08, 0.84)
+        let tw = 0.12 + 0.22 * (0.5 + 0.5 * std.f32.sin(t * 0.55 + sf * 1.9))
+        c.arc(
+            ui.canvas.Pt.new(sx, sy),
+            1.0,
+            0.0,
+            6.28,
+            ui.canvas.StrokeStyle { width: 1.3, ink: ui.Color.srgb(224, 231, 255, tw) },
+        )
+    }
+}
+
+/// 7. Solar Silk (Light GPU) — warm sunlit champagne-gold & crystal sky-prism silk ribbons over alabaster.
+priv fn paint_solar_silk(mut c: ui.canvas.Ctx, cw: f32, ch: f32, t: f32) {
+    // Ribbon 1: Champagne-gold & sunlit apricot silk flowing diagonally with soft top & bottom feathering (14 cols = 56 tris)
+    let cols1: u64 = 14u64
+    let prev_top = ui.canvas.Pt.new(0.0, 0.0)
+    let prev_mid = ui.canvas.Pt.new(0.0, 0.0)
+    let prev_bot = ui.canvas.Pt.new(0.0, 0.0)
+    let prev_cm = ui.Color.clear()
+    let prev_cz = ui.Color.clear()
+    for i in 0u64..=cols1 {
+        let u = i.to_f32() / cols1.to_f32()
+        let x = u * cw
+        let wave = std.f32.sin(u * 4.0 - t * 0.45) * 0.095
+            + std.f32.sin(u * 7.4 + t * 0.32) * 0.042
+        let mid_y = ch * (0.34 + u * 0.28 + wave)
+        let half_h = ch * (0.17 + 0.06 * std.f32.sin(u * 5.2 - t * 0.55))
+        let env = edge_fade(u)
+        let shimmer = 0.60 + 0.40 * (0.5 + 0.5 * std.f32.sin(u * 5.5 - t * 0.78))
+        let cm = mix_rgba(245.0, 158.0, 11.0, 249.0, 115.0, 22.0, u, 0.38 * env * shimmer)
+        let cz = ui.Color.srgb(245, 158, 11, 0.0)
+        let cur_top = ui.canvas.Pt.new(x, mid_y - half_h)
+        let cur_mid = ui.canvas.Pt.new(x, mid_y)
+        let cur_bot = ui.canvas.Pt.new(x, mid_y + half_h)
+        if i > 0u64 {
+            emit_quad(mut c, prev_top, cur_top, prev_mid, cur_mid, prev_cz, cz, prev_cm, cm)
+            emit_quad(mut c, prev_mid, cur_mid, prev_bot, cur_bot, prev_cm, cm, prev_cz, cz)
+        }
+        prev_top = cur_top
+        prev_mid = cur_mid
+        prev_bot = cur_bot
+        prev_cm = cm
+        prev_cz = cz
+    }
+
+    // Ribbon 2: Crystal sky-blue -> soft lilac prism caustic weaving gently below (14 cols = 56 tris)
+    let cols2: u64 = 14u64
+    for i in 0u64..=cols2 {
+        let u = i.to_f32() / cols2.to_f32()
+        let x = cw * (0.04 + u * 0.96)
+        let wave = std.f32.sin(u * 4.8 + t * 0.38 + 1.8) * 0.085
+            + std.f32.sin(u * 8.2 - t * 0.28) * 0.036
+        let mid_y = ch * (0.68 - u * 0.22 + wave)
+        let half_h = ch * (0.16 + 0.05 * std.f32.sin(u * 4.5 + t * 0.48))
+        let env = edge_fade(u)
+        let shimmer = 0.62 + 0.38 * (0.5 + 0.5 * std.f32.sin(u * 5.0 + t * 0.68))
+        let cm = mix_rgba(14.0, 165.0, 233.0, 168.0, 85.0, 247.0, u, 0.30 * env * shimmer)
+        let cz = ui.Color.srgb(56, 189, 248, 0.0)
+        let cur_top = ui.canvas.Pt.new(x, mid_y - half_h)
+        let cur_mid = ui.canvas.Pt.new(x, mid_y)
+        let cur_bot = ui.canvas.Pt.new(x, mid_y + half_h)
+        if i > 0u64 {
+            emit_quad(mut c, prev_top, cur_top, prev_mid, cur_mid, prev_cz, cz, prev_cm, cm)
+            emit_quad(mut c, prev_mid, cur_mid, prev_bot, cur_bot, prev_cm, cm, prev_cz, cz)
+        }
+        prev_top = cur_top
+        prev_mid = cur_mid
+        prev_bot = cur_bot
+        prev_cm = cm
+        prev_cz = cz
+    }
+
+    // Delicate sunlit pearlescent silk threads catching warm light along the folds
+    let dy = std.f32.sin(t * 0.45) * ch * 0.06
+    c.cubic_bezier(
+        ui.canvas.Pt.new(-20.0, ch * 0.34 + dy),
+        ui.canvas.Pt.new(cw * 0.34, ch * 0.48 - dy),
+        ui.canvas.Pt.new(cw * 0.68, ch * 0.42 + dy),
+        ui.canvas.Pt.new(cw + 20.0, ch * 0.58 - dy),
+        ui.canvas.StrokeStyle { width: 2.2, ink: ui.Color.srgb(217, 119, 6, 0.28) },
+    )
+    c.cubic_bezier(
+        ui.canvas.Pt.new(-20.0, ch * 0.66 - dy),
+        ui.canvas.Pt.new(cw * 0.38, ch * 0.52 + dy),
+        ui.canvas.Pt.new(cw * 0.72, ch * 0.60 - dy),
+        ui.canvas.Pt.new(cw + 20.0, ch * 0.42 + dy),
+        ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.srgb(2, 132, 199, 0.24) },
+    )
+}
+
+/// Renders the active hardware-accelerated GPU animated theme backdrop sized strictly to `(vw, vh)`.
+pub fn draw_gpu_theme_backdrop(
+    mut v: ui.View<bloodpad.model.Msg>,
+    theme: bloodpad.theme.ThemeId,
+    vw: f32,
+    vh: f32,
+    anim_t: f32,
+) {
+    let cw = if vw > 64.0 { vw } else { 840.0 }
+    let ch = if vh > 64.0 { vh } else { 520.0 }
+    let (g_from, g_to) = theme_substrate_gradient(theme)
+    let grad_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient {
+            from: g_from
+            to: g_to
+            vertical: true
+        })
+        clip_children: true
+    })
+    v.stack("gpu_theme_bg", ui.Box { w: .Fill, h: .Fill, style: grad_st }) { mut v =>
+        v.canvas("gpu_theme_fx", ui.Size { w: cw, h: ch }) { mut c, _t =>
+            match theme {
+                .BorealAurora => paint_boreal_aurora(mut c, cw, ch, anim_t)
+                .PlasticBlood => paint_plastic_blood(mut c, cw, ch, anim_t)
+                .BioluminescentAbyss => paint_bioluminescent_abyss(mut c, cw, ch, anim_t)
+                .VolcanicForge => paint_volcanic_forge(mut c, cw, ch, anim_t)
+                .SakuraTwilight => paint_sakura_twilight(mut c, cw, ch, anim_t)
+                .SynthwaveHorizon => paint_synthwave_horizon(mut c, cw, ch, anim_t)
+                .SolarSilk => paint_solar_silk(mut c, cw, ch, anim_t)
+                _ => {}
+            }
+        }
+    }
+}

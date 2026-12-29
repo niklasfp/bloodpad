@@ -1,0 +1,478 @@
+namespace bloodpad.encoding
+
+/// Supported document text encodings for detection, decoding, and saving.
+@derive(Copy, Eq, Hash, Show)
+pub enum TextEncoding {
+    Utf8
+    Utf8Bom
+    Utf16Le
+    Utf16Be
+    Windows1252
+    Iso88591
+}
+
+/// Human-readable status-bar and menu label for a text encoding.
+pub fn TextEncoding.label(e: TextEncoding) -> str {
+    match e {
+        .Utf8 => "UTF-8"
+        .Utf8Bom => "UTF-8 BOM"
+        .Utf16Le => "UTF-16 LE"
+        .Utf16Be => "UTF-16 BE"
+        .Windows1252 => "Windows-1252"
+        .Iso88591 => "ISO-8859-1"
+    }
+}
+
+/// All supported text encodings in menu display order.
+pub fn TextEncoding.all() -> Vec<TextEncoding> {
+    [
+        TextEncoding.Utf8,
+        TextEncoding.Utf8Bom,
+        TextEncoding.Utf16Le,
+        TextEncoding.Utf16Be,
+        TextEncoding.Windows1252,
+        TextEncoding.Iso88591
+    ]
+}
+
+/// Official Windows-1252 (CP1252) Unicode mapping for bytes `0x80..=0x9F`.
+/// Undefined C1 slots (`0x81`, `0x8D`, `0x8F`, `0x90`, `0x9D`) map to their
+/// matching C1 Unicode code points per the WHATWG Encoding Standard so they
+/// round-trip losslessly.
+priv const CP1252_HIGH: [u32; 32] = [
+    0x20ACu32, 0x0081u32, 0x201Au32, 0x0192u32,
+    0x201Eu32, 0x2026u32, 0x2020u32, 0x2021u32,
+    0x02C6u32, 0x2030u32, 0x0160u32, 0x2039u32,
+    0x0152u32, 0x008Du32, 0x017Du32, 0x008Fu32,
+    0x0090u32, 0x2018u32, 0x2019u32, 0x201Cu32,
+    0x201Du32, 0x2022u32, 0x2013u32, 0x2014u32,
+    0x02DCu32, 0x2122u32, 0x0161u32, 0x203Au32,
+    0x0153u32, 0x009Du32, 0x017Eu32, 0x0178u32
+]
+
+/// Maximum byte prefix inspected by the BOM-less UTF-16 null-byte heuristic.
+priv const UTF16_HEURISTIC_LIMIT: u64 = 8192u64
+
+/// Appends one Unicode scalar value as UTF-8 bytes into `out`.
+/// Lone surrogates or out-of-range values are emitted as `U+FFFD`.
+priv fn push_utf8_scalar(mut out: Vec<u8>, cp: u32) {
+    let sc = if (cp >= 0xD800u32 && cp <= 0xDFFFu32) || cp > 0x10FFFFu32 {
+        0xFFFDu32
+    } else {
+        cp
+    }
+    if sc <= 0x7Fu32 {
+        out.push(sc.to_u8())
+    } else if sc <= 0x7FFu32 {
+        out.push((0xC0u32 | (sc >> 6u32)).to_u8())
+        out.push((0x80u32 | (sc & 0x3Fu32)).to_u8())
+    } else if sc <= 0xFFFFu32 {
+        out.push((0xE0u32 | (sc >> 12u32)).to_u8())
+        out.push((0x80u32 | ((sc >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (sc & 0x3Fu32)).to_u8())
+    } else {
+        out.push((0xF0u32 | (sc >> 18u32)).to_u8())
+        out.push((0x80u32 | ((sc >> 12u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((sc >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (sc & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Decodes one UTF-8 scalar value starting at `pos` (`pos < data.len()`),
+/// returning `(scalar, next_pos)`. Malformed bytes yield `(U+FFFD, pos + 1)`.
+priv fn decode_next_utf8_scalar(data: [u8], pos: u64) -> (u32, u64) {
+    let n = data.len()
+    let b0 = data[pos]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), pos + 1u64)
+    }
+    if b0 >= 0xC2u8 && b0 <= 0xDFu8 && pos + 1u64 < n {
+        let b1 = data[pos + 1u64]
+        if (b1 & 0xC0u8) == 0x80u8 {
+            let cp = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+            return (cp, pos + 2u64)
+        }
+    } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 && pos + 2u64 < n {
+        let b1 = data[pos + 1u64]
+        let b2 = data[pos + 2u64]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+            let p0 = (b0 & 0x0Fu8).to_u32() << 12u32
+            let p1 = (b1 & 0x3Fu8).to_u32() << 6u32
+            let p2 = (b2 & 0x3Fu8).to_u32()
+            let cp = p0 | p1 | p2
+            if cp >= 0x800u32 && (cp < 0xD800u32 || cp > 0xDFFFu32) {
+                return (cp, pos + 3u64)
+            }
+        }
+    } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 && pos + 3u64 < n {
+        let b1 = data[pos + 1u64]
+        let b2 = data[pos + 2u64]
+        let b3 = data[pos + 3u64]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+            let p0 = (b0 & 0x07u8).to_u32() << 18u32
+            let p1 = (b1 & 0x3Fu8).to_u32() << 12u32
+            let p2 = (b2 & 0x3Fu8).to_u32() << 6u32
+            let p3 = (b3 & 0x3Fu8).to_u32()
+            let cp = p0 | p1 | p2 | p3
+            if cp >= 0x10000u32 && cp <= 0x10FFFFu32 {
+                return (cp, pos + 4u64)
+            }
+        }
+    }
+    (0xFFFDu32, pos + 1u64)
+}
+
+/// Appends one UTF-16 code unit in little-endian or big-endian byte order.
+priv fn push_u16_unit(mut out: Vec<u8>, unit: u16, le: bool) {
+    if le {
+        out.push((unit & 0xFFu16).to_u8())
+        out.push((unit >> 8u16).to_u8())
+    } else {
+        out.push((unit >> 8u16).to_u8())
+        out.push((unit & 0xFFu16).to_u8())
+    }
+}
+
+/// Reads one UTF-16 code unit from `raw[at..at+2]`.
+priv fn read_u16_unit(raw: [u8], at: u64, le: bool) -> u16 {
+    if le {
+        raw[at].to_u16() | (raw[at + 1u64].to_u16() << 8u16)
+    } else {
+        (raw[at].to_u16() << 8u16) | raw[at + 1u64].to_u16()
+    }
+}
+
+/// Returns `true` if `raw` is strictly valid UTF-8 (zero heap allocation).
+priv fn is_valid_utf8(raw: [u8]) -> bool {
+    try {
+        std.bytes.validate_utf8(raw)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+}
+
+/// Copies `raw` into a `Vec<u8>` if valid UTF-8, otherwise performs lossy UTF-8 decoding.
+priv fn copy_or_lossy_utf8(raw: [u8]) -> Vec<u8> {
+    if raw.len() == 0u64 { return [] }
+    if is_valid_utf8(raw) {
+        let out: Vec<u8> = Vec.with_capacity(raw.len())
+        for i in 0u64..raw.len() {
+            out.push(raw[i])
+        }
+        return move out
+    }
+    let lossy = bloodpad.buffer.bytes_to_utf8_lossy(raw)
+    std.bytes.of_str(lossy)
+}
+
+/// Detects the most likely `TextEncoding` of a raw byte buffer.
+///
+/// Detection order:
+/// 1. Explicit BOM (`EF BB BF`, `FF FE`, `FE FF`).
+/// 2. BOM-less UTF-16 heuristic (even length >= 4 and >= 25% zero bytes strictly
+///    in odd positions for UTF-16 LE, or strictly in even positions for UTF-16 BE).
+/// 3. Strict UTF-8 validation via `std.text.from_utf8_slice`.
+/// 4. Windows-1252 if bytes in `0x80..=0x9F` occur, else ISO-8859-1.
+pub fn detect_encoding(raw: [u8]) -> TextEncoding {
+    let n = raw.len()
+    if n == 0u64 { return .Utf8 }
+
+    if n >= 3u64 && raw[0] == 0xEFu8 && raw[1] == 0xBBu8 && raw[2] == 0xBFu8 {
+        return .Utf8Bom
+    }
+    if n >= 2u64 && raw[0] == 0xFFu8 && raw[1] == 0xFEu8 {
+        return .Utf16Le
+    }
+    if n >= 2u64 && raw[0] == 0xFEu8 && raw[1] == 0xFFu8 {
+        return .Utf16Be
+    }
+
+    // BOM-less UTF-16 heuristic.
+    if n >= 4u64 && (n % 2u64) == 0u64 {
+        let lim = if n > UTF16_HEURISTIC_LIMIT { UTF16_HEURISTIC_LIMIT } else { n }
+        let even_zeros: u64 = 0u64
+        let odd_zeros: u64 = 0u64
+        let i: u64 = 0u64
+        while i < lim {
+            if raw[i] == 0u8 {
+                even_zeros += 1u64
+            }
+            if raw[i + 1u64] == 0u8 {
+                odd_zeros += 1u64
+            }
+            i += 2u64
+        }
+        if odd_zeros * 4u64 >= lim && even_zeros == 0u64 {
+            return .Utf16Le
+        }
+        if even_zeros * 4u64 >= lim && odd_zeros == 0u64 {
+            return .Utf16Be
+        }
+    }
+
+    if is_valid_utf8(raw) {
+        return .Utf8
+    }
+
+    for i in 0u64..n {
+        let b = raw[i]
+        if b >= 0x80u8 && b <= 0x9Fu8 {
+            return .Windows1252
+        }
+    }
+    .Iso88591
+}
+
+/// Decodes UTF-16 LE or BE bytes (stripping a matching leading BOM) into UTF-8 bytes.
+priv fn decode_utf16(raw: [u8], le: bool) -> Vec<u8> {
+    let n = raw.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    if n >= 2u64 {
+        if le && raw[0] == 0xFFu8 && raw[1] == 0xFEu8 {
+            i = 2u64
+        } else if !le && raw[0] == 0xFEu8 && raw[1] == 0xFFu8 {
+            i = 2u64
+        }
+    }
+    while i + 1u64 < n {
+        let u1 = read_u16_unit(raw, i, le)
+        i += 2u64
+        if u1 >= 0xD800u16 && u1 <= 0xDBFFu16 {
+            if i + 1u64 < n {
+                let u2 = read_u16_unit(raw, i, le)
+                if u2 >= 0xDC00u16 && u2 <= 0xDFFFu16 {
+                    i += 2u64
+                    let hi = (u1 - 0xD800u16).to_u32()
+                    let lo = (u2 - 0xDC00u16).to_u32()
+                    let cp = 0x10000u32 + ((hi << 10u32) | lo)
+                    push_utf8_scalar(mut out, cp)
+                } else {
+                    push_utf8_scalar(mut out, 0xFFFDu32)
+                }
+            } else {
+                push_utf8_scalar(mut out, 0xFFFDu32)
+            }
+        } else if u1 >= 0xDC00u16 && u1 <= 0xDFFFu16 {
+            push_utf8_scalar(mut out, 0xFFFDu32)
+        } else {
+            push_utf8_scalar(mut out, u1.to_u32())
+        }
+    }
+    if i < n {
+        push_utf8_scalar(mut out, 0xFFFDu32)
+    }
+    move out
+}
+
+/// Decodes `raw` bytes interpreted as `enc` into clean UTF-8 bytes (without a leading BOM).
+pub fn decode_to_utf8(raw: [u8], enc: TextEncoding) -> Vec<u8> {
+    let n = raw.len()
+    match enc {
+        .Utf8 => copy_or_lossy_utf8(raw)
+        .Utf8Bom => {
+            if n >= 3u64 && raw[0] == 0xEFu8 && raw[1] == 0xBBu8 && raw[2] == 0xBFu8 {
+                copy_or_lossy_utf8(raw[3u64..n])
+            } else {
+                copy_or_lossy_utf8(raw)
+            }
+        }
+        .Utf16Le => decode_utf16(raw, true)
+        .Utf16Be => decode_utf16(raw, false)
+        .Iso88591 => {
+            let out: Vec<u8> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let b = raw[i]
+                if b < 0x80u8 {
+                    out.push(b)
+                } else {
+                    out.push(0xC0u8 | (b >> 6u8))
+                    out.push(0x80u8 | (b & 0x3Fu8))
+                }
+            }
+            move out
+        }
+        .Windows1252 => {
+            let out: Vec<u8> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let b = raw[i]
+                if b < 0x80u8 {
+                    out.push(b)
+                } else if b <= 0x9Fu8 {
+                    let cp = CP1252_HIGH[(b - 0x80u8).to_u64()]
+                    push_utf8_scalar(mut out, cp)
+                } else {
+                    out.push(0xC0u8 | (b >> 6u8))
+                    out.push(0x80u8 | (b & 0x3Fu8))
+                }
+            }
+            move out
+        }
+    }
+}
+
+/// Looks up a Unicode scalar value in the Windows-1252 `0x80..=0x9F` table.
+priv fn find_cp1252_high(cp: u32) -> Option<u8> {
+    for k in 0u64..32u64 {
+        if CP1252_HIGH[k] == cp {
+            return .Some((0x80u64 + k).to_u8())
+        }
+    }
+    .None
+}
+
+/// Encodes clean UTF-8 bytes into UTF-16 LE or BE with a leading BOM.
+priv fn encode_utf16(utf8: [u8], le: bool) -> Vec<u8> {
+    let n = utf8.len()
+    let out: Vec<u8> = Vec.with_capacity(n * 2u64 + 2u64)
+    push_u16_unit(mut out, 0xFEFFu16, le)
+    let pos: u64 = 0u64
+    while pos < n {
+        let (cp, next_pos) = decode_next_utf8_scalar(utf8, pos)
+        pos = next_pos
+        if cp <= 0xFFFFu32 {
+            push_u16_unit(mut out, cp.to_u16(), le)
+        } else {
+            let v = cp - 0x10000u32
+            let hi = (0xD800u32 + (v >> 10u32)).to_u16()
+            let lo = (0xDC00u32 + (v & 0x3FFu32)).to_u16()
+            push_u16_unit(mut out, hi, le)
+            push_u16_unit(mut out, lo, le)
+        }
+    }
+    move out
+}
+
+/// Encodes clean UTF-8 bytes into the requested `TextEncoding` (prepending BOM
+/// for `Utf8Bom`, `Utf16Le`, and `Utf16Be`; replacing unrepresentable characters
+/// with `'?'` in single-byte encodings).
+pub fn encode_from_utf8(utf8: [u8], enc: TextEncoding) -> Vec<u8> {
+    let n = utf8.len()
+    match enc {
+        .Utf8 => {
+            let out: Vec<u8> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                out.push(utf8[i])
+            }
+            move out
+        }
+        .Utf8Bom => {
+            let out: Vec<u8> = Vec.with_capacity(n + 3u64)
+            out.push(0xEFu8)
+            out.push(0xBBu8)
+            out.push(0xBFu8)
+            for i in 0u64..n {
+                out.push(utf8[i])
+            }
+            move out
+        }
+        .Utf16Le => encode_utf16(utf8, true)
+        .Utf16Be => encode_utf16(utf8, false)
+        .Iso88591 => {
+            let out: Vec<u8> = Vec.with_capacity(n)
+            let pos: u64 = 0u64
+            while pos < n {
+                let (cp, next_pos) = decode_next_utf8_scalar(utf8, pos)
+                pos = next_pos
+                if cp <= 0xFFu32 {
+                    out.push(cp.to_u8())
+                } else {
+                    out.push('?')
+                }
+            }
+            move out
+        }
+        .Windows1252 => {
+            let out: Vec<u8> = Vec.with_capacity(n)
+            let pos: u64 = 0u64
+            while pos < n {
+                let (cp, next_pos) = decode_next_utf8_scalar(utf8, pos)
+                pos = next_pos
+                if cp < 0x80u32 || (cp >= 0xA0u32 && cp <= 0xFFu32) {
+                    out.push(cp.to_u8())
+                } else if find_cp1252_high(cp) is .Some(b) {
+                    out.push(b)
+                } else {
+                    out.push('?')
+                }
+            }
+            move out
+        }
+    }
+}
+
+/// Parses one ASCII hexadecimal digit (`0-9`, `a-f`, `A-F`).
+priv fn hex_digit_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10u8)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10u8)
+    } else {
+        .None
+    }
+}
+
+/// Parses two ASCII hex digits into one byte.
+priv fn parse_hex_byte(b1: u8, b2: u8) -> Option<u8> {
+    let .Some(hi) = hex_digit_value(b1) else { return .None }
+    let .Some(lo) = hex_digit_value(b2) else { return .None }
+    .Some((hi << 4u8) | lo)
+}
+
+/// Expands Notepad++ Extended Search escapes:
+/// `\n` (LF), `\r` (CR), `\t` (TAB), `\\` (literal backslash), `\0` (NUL byte),
+/// and `\xNN` (two hex digits, emitted as ASCII if `< 0x80` or UTF-8 `U+0080..U+00FF`
+/// if `>= 0x80`). Unrecognized escapes such as `\q` remain literal.
+pub fn unescape_extended(s: str) -> str {
+    let n = s.len()
+    if n == 0u64 { return "" }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' && i + 1u64 < n {
+            let next = s.byte(i + 1u64)
+            if next == 'n' {
+                out.push_byte('\n')
+                i += 2u64
+            } else if next == 'r' {
+                out.push_byte('\r')
+                i += 2u64
+            } else if next == 't' {
+                out.push_byte('\t')
+                i += 2u64
+            } else if next == '\\' {
+                out.push_byte('\\')
+                i += 2u64
+            } else if next == '0' {
+                out.push_byte(0u8)
+                i += 2u64
+            } else if next == 'x' && i + 3u64 < n {
+                if parse_hex_byte(s.byte(i + 2u64), s.byte(i + 3u64)) is .Some(val) {
+                    if val < 0x80u8 {
+                        out.push_byte(val)
+                    } else {
+                        out.push_byte(0xC0u8 | (val >> 6u8))
+                        out.push_byte(0x80u8 | (val & 0x3Fu8))
+                    }
+                    i += 4u64
+                } else {
+                    out.push_byte('\\')
+                    out.push_byte(next)
+                    i += 2u64
+                }
+            } else {
+                out.push_byte('\\')
+                out.push_byte(next)
+                i += 2u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}

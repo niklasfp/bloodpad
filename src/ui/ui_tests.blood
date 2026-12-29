@@ -1,0 +1,471 @@
+/// Tests for headless GUI driving, system font enumeration, GPU FX animation, DevTools window, and context-aware menus.
+namespace bloodpad.ui_tests
+
+// =============================================================================
+// 6. Headless `pkg/ui` Interactive GUI + `ui.Tape` Replay Tests
+// =============================================================================
+
+test "headless GUI drives typing, wheel scroll, shortcuts, modals, and ui.Tape replay" {
+    let state = bloodpad.state.initial_state()
+    let scene = ui.Scene.open<bloodpad.model.Msg>(4096u64, 1380.0, 860.0)
+    let sh = ui.FakeShell {}
+
+    // Initial render
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    let code_id = ui.key("root").child("shell").child("editor_body").child("code_col").child("code_surface")
+    let rect_opt = scene.rect_of(code_id)
+    assert rect_opt.is_some()
+    let .Some(r) = rect_opt else { return }
+
+    let cmd_m = if std.os.macos() { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }
+
+    // Focus code surface, scroll via real .Wheel event, and verify precise trackpad accumulation
+    let tape = ui.Tape {
+        steps: [
+            .Focus { id: code_id }
+            .Wheel { x: r.x + 120.0, y: r.y + 120.0, dy: 4.0, dx: 0.0, phase: .Changed, momentum_phase: .None, precise: true }
+            .Wheel { x: r.x + 120.0, y: r.y + 120.0, dy: 4.0, dx: 0.0, phase: .Changed, momentum_phase: .None, precise: true }
+            .Wheel { x: r.x + 120.0, y: r.y + 120.0, dy: 120.0, dx: 0.0, phase: .Changed, momentum_phase: .None, precise: true }
+            .Key { key: .Char { ch: 'f' }, mods: cmd_m }
+            .Key { key: .Escape, mods: ui.Mods {} }
+            .Key { key: .Char { ch: 'g' }, mods: cmd_m }
+            .Key { key: .Escape, mods: ui.Mods {} }
+            .Tick { now_ns: 650_000_000u64 }
+        ]
+    }
+    let run = tape.run_with(mut scene, mut state, mut sh, ui.OutlineText {}, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert run.kinds.len() == 9u64
+    // Total dy = 128pt / ~20.25pt row_h == 6 lines (NOT 9+ lines from snapping tiny ticks to 3 lines each!)
+    assert state.tabs[0].scroll_line == 6u64
+    assert !state.find_open
+    assert state.modal is .None
+
+    // Drive mouse click-and-drag selection across line 0 ("namespace bloodpad.demo")
+    let drag_y = r.y + 10.0
+    let drag_x0 = r.x + 80.0
+    let drag_x1 = r.x + 170.0
+    scene.input_with(mut state, .Down { x: drag_x0, y: drag_y }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert state.mouse_selecting
+    let anc_after_down = state.tabs[0].anchor
+    scene.input_with(mut state, .Move { x: drag_x1, y: drag_y }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert state.tabs[0].anchor == anc_after_down
+    assert state.tabs[0].cursor > anc_after_down
+    scene.input_with(mut state, .Up { x: drag_x1, y: drag_y }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert !state.mouse_selecting
+    assert bloodpad.state.has_selection(state.tabs[0])
+    // Single click elsewhere collapses selection back to a caret
+    scene.input_with(mut state, .Down { x: drag_x1, y: drag_y }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    scene.input_with(mut state, .Up { x: drag_x1, y: drag_y }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert !bloodpad.state.has_selection(state.tabs[0])
+
+    // Drive real typing via .Commit / .Key and verify Undo restores cleanly
+    let before_bytes = state.tabs[0].buf.total_bytes
+    scene.input_with(mut state, .Focus { id: code_id }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    scene.input_with(mut state, .Commit { text: "// hello", composed: false }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert state.tabs[0].buf.total_bytes == before_bytes + 8u64
+    scene.input_with(mut state, .Key { key: .Char { ch: 'z' }, mods: cmd_m }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert state.tabs[0].buf.total_bytes == before_bytes
+
+    // Dialog Cancel (Esc) reverts Settings live preview (including Plastic Blood GPU FX theme!)
+    assert state.theme is .ObsidianDark
+    bloodpad.state.reduce(mut state, .OpenSettings)
+    assert state.modal is .Settings
+    bloodpad.state.reduce(mut state, .SetTheme { id: .PlasticBlood })
+    bloodpad.state.reduce(mut state, .SetTabSize { size: 2u64 })
+    assert state.theme is .PlasticBlood
+    assert state.settings.tab_size == 2u64
+    // Render Aurora GPU Glass + Settings inside a compact 1024x720 viewport and verify zero overflow!
+    let narrow_scene = ui.Scene.open<bloodpad.model.Msg>(4096u64, 1024.0, 720.0)
+    bloodpad.state.reduce(mut state, .SetViewportSize { w: 1024.0, h: 720.0 })
+    let _ = narrow_scene.step_with(state, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    let card_id = ui.key("root").child("modal_backdrop").child("settings_card")
+    let card_r_opt = narrow_scene.rect_of(card_id)
+    assert card_r_opt.is_some()
+    let .Some(cr) = card_r_opt else { return }
+    assert cr.x >= 0.0 && cr.y >= 0.0
+    assert cr.x + cr.w <= 1024.5 && cr.y + cr.h <= 720.5
+
+    // Esc cancels and restores original ObsidianDark theme & tab_size=4
+    narrow_scene.input_with(mut state, .Key { key: .Escape, mods: ui.Mods {} }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert state.modal is .None
+    assert state.theme is .ObsidianDark
+    assert state.settings.tab_size == 4u64
+
+    // Pointer cursor resolves to I-beam (.Text) over editable code, .Default over gutter/chrome/modals
+    assert bloodpad.gui.resolve_editor_cursor(state, r, r.x + 120.0, r.y + 40.0) is .Text
+    assert bloodpad.gui.resolve_editor_cursor(state, r, r.x + 12.0, r.y + 40.0) is .Default
+    assert bloodpad.gui.resolve_editor_cursor(state, r, r.x + 120.0, r.y - 20.0) is .Default
+
+    // Hover tooltips: icon buttons & shortened tabs expose full filename + descriptive help text
+    bloodpad.state.reduce(mut state, .OpenFileLoaded {
+        title: "extremely_long_service_controller_implementation.blood"
+        path: "/workspace/src/extremely_long_service_controller_implementation.blood"
+        buf: bloodpad.buffer.TextBuffer.from_str("pub fn run() {}\n")
+    })
+    let tip_scene = ui.Scene.open<bloodpad.model.Msg>(4096u64, 960.0, 680.0)
+    bloodpad.state.reduce(mut state, .SetViewportSize { w: 960.0, h: 680.0 })
+    let _ = tip_scene.step_with(state, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    let tab_last = state.tabs.len() - 1u64
+    let tab_id = ui.key("root").child("shell").child("tab_bar").child("tabs_left").child("tab_$tab_last")
+    if tip_scene.rect_of(tab_id) is .Some(tr) {
+        let hit = bloodpad.gui.resolve_hover_tooltip(state, tip_scene, tr.x + 16.0, tr.y + tr.h * 0.5)
+        assert hit.is_some()
+        if hit is .Some(t) {
+            assert t.title == "extremely_long_service_controller_implementation.blood"
+            assert t.detail == "/workspace/src/extremely_long_service_controller_implementation.blood"
+        }
+    } else {
+        assert false
+    }
+    let wrap_id = ui.key("root").child("shell").child("tab_bar").child("tabs_right").child("tb_wrap")
+    if tip_scene.rect_of(wrap_id) is .Some(wr) {
+        let hit = bloodpad.gui.resolve_hover_tooltip(state, tip_scene, wr.x + wr.w * 0.5, wr.y + wr.h * 0.5)
+        assert hit.is_some()
+        if hit is .Some(t) {
+            assert t.title == "Word Wrap"
+            assert !t.detail.is_empty()
+        }
+    } else {
+        assert false
+    }
+
+    // App brand name stays full-width (never truncated to "Blo...") even with 10+ tabs open,
+    // and acts as passive titlebar chrome (no tooltip, clicking does not open About).
+    for _nt in 0u64..8u64 {
+        bloodpad.state.reduce(mut state, .NewTab)
+    }
+    let _ = tip_scene.step_with(state, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    let brand_id = ui.key("root").child("shell").child("tab_bar").child("brand")
+    if tip_scene.rect_of(brand_id) is .Some(br) {
+        assert br.w >= 88.0
+        assert bloodpad.gui.resolve_hover_tooltip(state, tip_scene, br.x + br.w * 0.5, br.y + br.h * 0.5) is .None
+        tip_scene.input_with(mut state, .Down { x: br.x + br.w * 0.5, y: br.y + br.h * 0.5 }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        tip_scene.input_with(mut state, .Up { x: br.x + br.w * 0.5, y: br.y + br.h * 0.5 }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        assert state.modal is .None
+    } else {
+        assert false
+    }
+
+    // Context menu dispatch: right-clicking a tab opens Tab context menu (Close, Close Others, Close Right)
+    let tab1_id = ui.key("root").child("shell").child("tab_bar").child("tabs_left").child("tab_1")
+    if tip_scene.rect_of(tab1_id) is .Some(t1r) {
+        assert bloodpad.gui.dispatch_context_click(mut state, tip_scene, t1r.x + 12.0, t1r.y + t1r.h * 0.5)
+        assert state.ctx_menu is .Tab { tab_idx: 1u64, .. }
+        let tabs_before_right = state.tabs.len()
+        bloodpad.state.reduce(mut state, .CloseTabsToRight { idx: 1u64 })
+        assert state.tabs.len() == 2u64 && tabs_before_right > 2u64
+        assert state.ctx_menu is .None
+    } else {
+        assert false
+    }
+    // Right-clicking the code editor opens standard Editor context menu (Cut, Copy, Paste, Select All, etc.)
+    let _ = tip_scene.step_with(state, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    let tip_code_id = ui.key("root").child("shell").child("editor_body").child("code_col").child("code_surface")
+    if tip_scene.rect_of(tip_code_id) is .Some(tcr) {
+        assert bloodpad.gui.dispatch_context_click(mut state, tip_scene, tcr.x + 120.0, tcr.y + 40.0)
+        assert state.ctx_menu is .Editor { .. }
+        bloodpad.state.reduce(mut state, .CloseContextMenu)
+        assert state.ctx_menu is .None
+    } else {
+        assert false
+    }
+
+    bloodpad.state.reduce(mut state, .OpenAbout)
+    assert state.modal is .About
+    bloodpad.state.reduce(mut state, .CancelModal)
+    assert state.modal is .None
+
+    bloodpad.state.reduce(mut state, .OpenSettings)
+    assert bloodpad.gui.resolve_editor_cursor(state, r, r.x + 120.0, r.y + 40.0) is .Default
+    bloodpad.state.reduce(mut state, .CancelModal)
+}
+
+test "real system font catalog enumerates installed OS fonts and supports filtering" {
+    provide { bloodpad.gui.MacMenuSys } {
+        let state = bloodpad.state.initial_state()
+        bloodpad.gui.load_system_fonts(mut state)
+        assert state.system_fonts.len() >= 10u64
+        let mono_n: u64 = 0u64
+        let saw_menlo = false
+        for i in 0u64..state.system_fonts.len() {
+            if state.system_fonts[i].is_mono { mono_n += 1u64 }
+            if state.system_fonts[i].family == "Menlo" { saw_menlo = true }
+        }
+        assert mono_n >= 4u64
+        assert saw_menlo
+        bloodpad.state.reduce(mut state, .SetFontSearch { text: "menlo" })
+        assert state.font_search == "menlo"
+        bloodpad.state.reduce(mut state, .SetFontMonoOnly { mono_only: false })
+        assert !state.font_mono_only
+    }
+}
+
+test "Boreal Aurora GPU backdrop animates triangle vertices and colors across invalidated frames" {
+    let state = bloodpad.state.initial_state()
+    bloodpad.state.reduce(mut state, .SetTheme { id: .BorealAurora })
+    bloodpad.state.reduce(mut state, .SetViewportSize { w: 1280.0, h: 800.0 })
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<bloodpad.model.Msg>(4096u64, 1280.0, 800.0)
+
+    state.anim_time_s = 4.2
+    scene.invalidate()
+    let fk1 = scene.step_with(state, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    assert fk1 is .Rebuild { .. }
+    let n1 = scene.slab.shown.tris.len()
+    assert n1 >= 96u64
+    let y1_sum: f32 = 0.0
+    for i in 0u64..n1 {
+        let t = scene.slab.shown.tris[i]
+        let a = std.simd.f32x2.to_array(t.a)
+        let b = std.simd.f32x2.to_array(t.b)
+        let c = std.simd.f32x2.to_array(t.c)
+        y1_sum = y1_sum + a[1u64] + b[1u64] + c[1u64]
+    }
+
+    state.anim_time_s = 5.4
+    scene.invalidate()
+    let fk2 = scene.step_with(state, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    assert fk2 is .Rebuild { .. }
+    let n2 = scene.slab.shown.tris.len()
+    assert n2 == n1
+    let y2_sum: f32 = 0.0
+    let moved_tris: u64 = 0u64
+    for i in 0u64..n2 {
+        let t = scene.slab.shown.tris[i]
+        let ta = std.simd.f32x2.to_array(t.a)
+        let tb = std.simd.f32x2.to_array(t.b)
+        let tc = std.simd.f32x2.to_array(t.c)
+        y2_sum = y2_sum + ta[1u64] + tb[1u64] + tc[1u64]
+        if i < scene.slab.prev.tris.len() {
+            let p = scene.slab.prev.tris[i]
+            let pa = std.simd.f32x2.to_array(p.a)
+            let pb = std.simd.f32x2.to_array(p.b)
+            let dy = (ta[1u64] - pa[1u64]) * (ta[1u64] - pa[1u64]) + (tb[1u64] - pb[1u64]) * (tb[1u64] - pb[1u64])
+            if dy > 25.0 { moved_tris = moved_tris + 1u64 }
+        }
+    }
+    assert moved_tris >= 48u64
+    assert y1_sum != y2_sum
+}
+
+test "Developer Tools side window records live FPS/frame history and renders cleanly" {
+    let state = bloodpad.state.initial_state()
+    assert !state.devtools_open
+    bloodpad.state.reduce(mut state, .ToggleDevTools)
+    assert state.devtools_open
+    state.dev.ttfr_us = 88_500u64
+    for i in 0u64..70u64 {
+        bloodpad.devtools.record_frame(mut state.dev, 1200u64 + i * 10u64, 900u64, 2400u64 + i * 10u64, "Rebuild", 112u64, 12u64, 30u64)
+    }
+    assert state.dev.total_frames == 70u64
+    assert state.dev.history_total_us.len() == bloodpad.devtools.SPARK_CAP
+    assert state.dev.avg_frame_us > 0u64
+    assert state.dev.min_frame_us > 0u64
+    assert state.dev.max_frame_us >= state.dev.min_frame_us
+
+    let sh = ui.FakeShell {}
+    let sc = ui.Scene.open<bloodpad.model.Msg>(4096u64, 376.0, 680.0)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, bloodpad.devtools.draw_devtools_window)
+    assert sc.rect_of(ui.key("dt_root").child("dt_bar")).is_some()
+    assert sc.rect_of(ui.key("dt_root").child("dt_scroll").child("dt_body").child("dt_c_fps").child("dt_spark_wrap")).is_some()
+    assert sc.rect_of(ui.key("dt_root").child("dt_foot")).is_some()
+
+    bloodpad.state.reduce(mut state, .DevResetStats)
+    assert state.dev.total_frames == 0u64
+    assert state.dev.history_total_us.is_empty()
+    assert state.dev.ttfr_us == 88_500u64
+    bloodpad.state.reduce(mut state, .CloseDevTools)
+    assert !state.devtools_open
+}
+
+test "Menu context enablement (Home 0-tab, untitled, file-backed, Read-Only, folding-off) and 100% menu action coverage" {
+    // 1. Context enablement on 0-tab Home page: doc/edit/selection/fold/language items MUST be disabled!
+    let home_st = bloodpad.state.initial_state()
+    bloodpad.state.reduce(mut home_st, .CloseAllTabs)
+    assert home_st.tabs.is_empty()
+    assert bloodpad.gui.is_menu_tag_enabled(home_st, 1u32) // Settings
+    assert bloodpad.gui.is_menu_tag_enabled(home_st, 2u32) // About
+    assert bloodpad.gui.is_menu_tag_enabled(home_st, 10u32) // New File
+    assert bloodpad.gui.is_menu_tag_enabled(home_st, 11u32) // Open
+    assert bloodpad.gui.is_menu_tag_enabled(home_st, 79u32) // Command Palette
+    assert bloodpad.gui.is_menu_tag_enabled(home_st, 100u32) // Theme
+    assert bloodpad.gui.is_menu_tag_enabled(home_st, 148u32) // Find in Files
+    assert bloodpad.gui.is_menu_tag_enabled(home_st, 171u32) // Open Folder as Workspace
+    assert bloodpad.gui.is_menu_tag_enabled(home_st, 180u32) // Workspace Sidebar
+    assert !bloodpad.gui.is_menu_tag_enabled(home_st, 13u32) // Save disabled
+    assert !bloodpad.gui.is_menu_tag_enabled(home_st, 18u32) // Close disabled
+    assert !bloodpad.gui.is_menu_tag_enabled(home_st, 30u32) // Undo disabled
+    assert !bloodpad.gui.is_menu_tag_enabled(home_st, 33u32) // Copy disabled
+    assert !bloodpad.gui.is_menu_tag_enabled(home_st, 50u32) // Select All disabled
+    assert !bloodpad.gui.is_menu_tag_enabled(home_st, 70u32) // Find disabled
+    assert !bloodpad.gui.is_menu_tag_enabled(home_st, 130u32) // UPPERCASE disabled
+    assert !bloodpad.gui.is_menu_tag_enabled(home_st, 134u32) // Remove Duplicate Lines disabled
+    assert !bloodpad.gui.is_menu_tag_enabled(home_st, 152u32) // Fold All disabled
+    assert !bloodpad.gui.is_menu_tag_enabled(home_st, 161u32) // Split View disabled
+    assert !bloodpad.gui.is_menu_tag_enabled(home_st, 172u32) // Macro Record disabled
+    assert !bloodpad.gui.is_menu_tag_enabled(home_st, 178u32) // Incremental Search disabled
+    assert !bloodpad.gui.is_menu_tag_enabled(home_st, 179u32) // Symbol Outline disabled
+    assert !bloodpad.gui.is_menu_tag_enabled(home_st, 200u32) // Per-doc Language disabled
+    assert !bloodpad.gui.is_menu_tag_enabled(home_st, 530u32) // Convert Case submenu disabled
+    assert !bloodpad.gui.is_menu_tag_enabled(home_st, 531u32) // Line Operations submenu disabled
+    assert !bloodpad.gui.is_menu_tag_enabled(home_st, 535u32) // Code Folding submenu disabled
+
+    // 2. Untitled tab with NO selection & empty undo stack: selection/undo/bookmark/macro/boundary items disabled!
+    let st = bloodpad.state.state_with_tab("menu_test.blood", "", bloodpad.buffer.TextBuffer.from_str("  zebra  \n  alpha  \nfn foo() {\n  return 1\n}\n"))
+    assert bloodpad.gui.is_menu_tag_enabled(st, 13u32) // Save enabled
+    assert bloodpad.gui.is_menu_tag_enabled(st, 34u32) // Paste enabled
+    assert bloodpad.gui.is_menu_tag_enabled(st, 50u32) // Select All enabled (non-empty)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 37u32) // Move Line Up disabled at line 0
+    assert bloodpad.gui.is_menu_tag_enabled(st, 38u32) // Move Line Down enabled at line 0
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 163u32) // Split Sync V disabled when Split View closed
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 164u32) // Split Sync H disabled when Split View closed
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 153u32) // Unfold All disabled when nothing is folded
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 19u32) // Close Other Tabs disabled with 1 tab
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 30u32) // Undo disabled (empty stack)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 31u32) // Redo disabled (empty stack)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 32u32) // Cut disabled (no selection)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 33u32) // Copy disabled (no selection)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 130u32) // UPPERCASE disabled (no selection)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 530u32) // Convert Case submenu disabled (no selection)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 55u32) // Next Bookmark disabled (0 bookmarks)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 65u32) // Clear All Pens disabled (no active pen)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 72u32) // Find Next disabled (empty query)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 160u32) // Clear Extra Carets disabled (1 caret)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 173u32) // Playback Macro disabled (none recorded)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 16u32) // Reload disabled (untitled)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 17u32) // Reveal disabled (untitled)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 158u32) // Tail -f disabled (untitled)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 169u32) // Trash disabled (untitled)
+
+    // Empty 0-byte tab disables Select All and Line Operations; Command Palette on Home hides doc-only Edit commands
+    let empty_st = bloodpad.state.state_with_tab("empty.txt", "", bloodpad.buffer.TextBuffer.empty())
+    assert !bloodpad.gui.is_menu_tag_enabled(empty_st, 50u32) // Select All disabled on 0-byte file
+    assert !bloodpad.gui.is_menu_tag_enabled(empty_st, 43u32) // Sort Lines disabled on 1-line empty file
+    assert !bloodpad.gui.is_menu_tag_enabled(empty_st, 531u32) // Line Operations submenu disabled
+    let home_pal = bloodpad.state.filter_palette_commands(home_st, "Transform to UPPERCASE")
+    assert home_pal.is_empty()
+
+    // 2b. Selecting text enables Cut, Copy, and Convert Case immediately!
+    st.tabs[0].anchor = 2u64
+    st.tabs[0].cursor = 7u64
+    assert bloodpad.gui.is_menu_tag_enabled(st, 32u32) // Cut enabled
+    assert bloodpad.gui.is_menu_tag_enabled(st, 33u32) // Copy enabled
+    assert bloodpad.gui.is_menu_tag_enabled(st, 130u32) // UPPERCASE enabled
+    assert bloodpad.gui.is_menu_tag_enabled(st, 530u32) // Convert Case submenu enabled
+
+    // 3. Read-Only tab: mutating Edit/Case/Line disabled; Copy (with selection)/Selection/Find/Read-Only toggle stay enabled
+    bloodpad.state.reduce(mut st, .ToggleReadOnly)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 32u32) // Cut disabled (RO)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 130u32) // UPPERCASE disabled (RO)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 530u32) // Convert Case submenu disabled (RO)
+    assert bloodpad.gui.is_menu_tag_enabled(st, 33u32) // Copy still enabled (has selection)
+    assert bloodpad.gui.is_menu_tag_enabled(st, 50u32) // Select All still enabled
+    assert bloodpad.gui.is_menu_tag_enabled(st, 166u32) // Toggle Read-Only still enabled
+    bloodpad.state.reduce(mut st, .ToggleReadOnly)
+    st.tabs[0].anchor = st.tabs[0].cursor
+
+    // 4. Code Folding disabled in Settings -> all fold tags (151..157, 535) disabled & folds unfolded
+    bloodpad.state.reduce(mut st, .FoldAll)
+    assert !st.tabs[0].folded_starts.is_empty()
+    bloodpad.state.reduce(mut st, .ToggleCodeFolding)
+    assert !st.settings.code_folding
+    assert st.tabs[0].folded_starts.is_empty()
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 151u32)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 152u32)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 535u32)
+    bloodpad.state.reduce(mut st, .ToggleCodeFolding)
+    assert st.settings.code_folding
+
+    // 5. Verify map_macos_menu_cmd resolves every major menu tag cleanly
+    let check_tags: [u32; 30] = [
+        1u32, 2u32, 10u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32, 17u32,
+        18u32, 19u32, 20u32, 30u32, 35u32, 36u32, 40u32, 41u32, 42u32, 43u32,
+        50u32, 52u32, 53u32, 72u32, 73u32, 130u32, 134u32, 151u32, 172u32, 178u32,
+    ]
+    for ci in 0u64..30u64 {
+        assert bloodpad.gui.map_macos_menu_cmd(check_tags[ci], st).is_some()
+    }
+    assert bloodpad.gui.map_macos_menu_cmd(200u32, st).is_some()
+
+    // 6. Exercise all remaining Edit / Selection / Search / View / File / Language menu actions!
+    bloodpad.state.reduce(mut st, .TrimTrailingWhitespace)
+    assert st.tabs[0].buf.line_text(0u64) == "  zebra"
+    bloodpad.state.reduce(mut st, .InsertTab)
+    assert st.tabs[0].buf.line_text(0u64).starts_with("      zebra")
+    bloodpad.state.reduce(mut st, .OutdentLine)
+    assert st.tabs[0].buf.line_text(0u64) == "  zebra"
+    bloodpad.state.reduce(mut st, .SortLinesAsc)
+    assert st.tabs[0].buf.line_text(0u64) == "  alpha"
+    bloodpad.state.reduce(mut st, .DeleteLine)
+    assert st.tabs[0].buf.line_text(0u64) == "  return 1" || st.tabs[0].buf.line_text(0u64) != "  alpha"
+    bloodpad.state.reduce(mut st, .SetEol { eol: .CrLf })
+    assert st.tabs[0].buf.eol is .CrLf
+    bloodpad.state.reduce(mut st, .SetEol { eol: .Lf })
+    assert st.tabs[0].buf.eol is .Lf
+    bloodpad.state.reduce(mut st, .RequestCut)
+    bloodpad.state.reduce(mut st, .RequestPaste)
+    assert st.pending_io is .ClipboardPaste
+    st.pending_io = .None
+
+    // Selection & Bookmarks menu actions
+    bloodpad.state.reduce(mut st, .SelectAll)
+    assert st.tabs[0].anchor == 0u64 && st.tabs[0].cursor == st.tabs[0].buf.total_bytes
+    bloodpad.state.reduce(mut st, .ClickPosition { line: 0u64, col: 3u64, extend: false })
+    bloodpad.state.reduce(mut st, .ExpandSelectionToWord)
+    assert bloodpad.state.has_selection(st.tabs[0])
+    let br_st = bloodpad.state.state_with_tab("br.blood", "", bloodpad.buffer.TextBuffer.from_str("fn a() { return 1 }\n"))
+    bloodpad.state.reduce(mut br_st, .ClickPosition { line: 0u64, col: 7u64, extend: false })
+    bloodpad.state.reduce(mut br_st, .JumpToMatchingBracket)
+    assert br_st.tabs[0].cursor == 18u64
+    bloodpad.state.reduce(mut st, .ToggleBookmarkAtCursor)
+    assert st.tabs[0].bookmarks.len() == 1u64
+    bloodpad.state.reduce(mut st, .PrevBookmark)
+    bloodpad.state.reduce(mut st, .ClearBookmarks)
+    assert st.tabs[0].bookmarks.is_empty()
+
+    // Search menu actions
+    bloodpad.state.reduce(mut st, .OpenFind { with_replace: false })
+    bloodpad.state.reduce(mut st, .ToggleFindCase)
+    assert st.find_opts.case_sensitive
+    bloodpad.state.reduce(mut st, .ToggleFindWholeWord)
+    assert st.find_opts.whole_word
+    bloodpad.state.reduce(mut st, .SetFindQuery { text: "return" })
+    bloodpad.state.reduce(mut st, .FindNext)
+    bloodpad.state.reduce(mut st, .FindPrev)
+    bloodpad.state.reduce(mut st, .OpenFindInFiles)
+    assert st.find_scope is .InFiles
+    bloodpad.state.reduce(mut st, .ToggleSearchDrawer)
+    assert st.search_drawer_open
+
+    // View & Zoom & Split & Macro & Language menu actions
+    bloodpad.state.reduce(mut st, .ToggleWhitespace)
+    assert st.show_whitespace
+    bloodpad.state.reduce(mut st, .ToggleMinimap)
+    assert !st.show_minimap
+    bloodpad.state.reduce(mut st, .ToggleShowLineNumbers)
+    assert !st.settings.show_line_numbers
+    bloodpad.state.reduce(mut st, .ToggleHighlightCurrentLine)
+    assert !st.settings.highlight_current_line
+    bloodpad.state.reduce(mut st, .ToggleShowStatusBar)
+    assert !st.settings.show_status_bar
+    let z0 = st.font_pt
+    bloodpad.state.reduce(mut st, .ZoomIn)
+    assert st.font_pt > z0
+    bloodpad.state.reduce(mut st, .ZoomOut)
+    assert st.font_pt == z0
+    bloodpad.state.reduce(mut st, .ZoomReset)
+    assert st.font_pt == 13.5
+    bloodpad.state.reduce(mut st, .CloneTabToSplit { idx: 0u64 })
+    assert st.split_open
+    bloodpad.state.reduce(mut st, .ToggleSplitSyncH)
+    assert st.split_sync_h
+    bloodpad.state.reduce(mut st, .ToggleFoldAtCursor)
+    bloodpad.state.reduce(mut st, .OpenLastMacroInTab)
+    assert st.tabs.len() == 2u64
+    bloodpad.state.reduce(mut st, .CloseOtherTabs)
+    assert st.tabs.len() == 1u64
+    bloodpad.state.reduce(mut st, .ReopenClosedTab)
+    assert st.tabs.len() == 2u64
+    bloodpad.state.reduce(mut st, .SelectGrammar { idx: 0u64 })
+    assert st.tabs[st.active_tab].grammar_idx == 0u64
+}
