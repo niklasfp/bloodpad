@@ -1,0 +1,1397 @@
+/// Core editor state constructors, highlight refresh, workspace/outline sync, and tail polling.
+namespace bloodpad.state
+
+/// Maximum search hits collected at once to keep huge 100 MiB+ log searches instantaneous.
+pub const MAX_SEARCH_HITS: u64 = 5000u64
+
+/// Formats a `u64` with comma thousands separators (e.g. `1048576` -> `"1,048,576"`).
+pub fn format_u64_commas(n: u64) -> str {
+    let raw = "$n"
+    let len = raw.len()
+    if len <= 3u64 { return raw }
+    let out = std.bytes.Bytes.with_capacity(len + len / 3u64)
+    for i in 0u64..len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 {
+            out.push_byte(',')
+        }
+        out.push_byte(raw.byte(i))
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => raw }
+}
+
+/// Formats a byte count into a human-friendly size string (`482 B`, `14.2 KiB`, `52.4 MiB`).
+pub fn format_byte_size(bytes: u64) -> str {
+    if bytes < 1024u64 {
+        "$bytes B"
+    } else if bytes < 1_048_576u64 {
+        let whole = bytes / 1024u64
+        let tenths = ((bytes % 1024u64) * 10u64) / 1024u64
+        "${whole}.${tenths} KiB"
+    } else {
+        let whole = bytes / 1_048_576u64
+        let tenths = ((bytes % 1_048_576u64) * 10u64) / 1_048_576u64
+        "${whole}.${tenths} MiB"
+    }
+}
+
+/// Extracts the basename from a POSIX/Windows file path.
+pub fn basename_of(path: str) -> str {
+    let n = path.len()
+    if n == 0u64 { return "untitled" }
+    let k = n
+    while k > 0u64 {
+        let b = path.byte(k - 1u64)
+        if b == '/' || b == '\\' {
+            let v: view str = path[k..n]
+            return v.to_owned()
+        }
+        k -= 1u64
+    }
+    path.clone()
+}
+
+/// Constructs a new `TabDoc` from a title, optional file path, buffer, and grammar index.
+pub fn make_tab(
+    id: u64,
+    title: str,
+    path: str,
+    move buf: bloodpad.buffer.TextBuffer,
+    grammar_idx: u64,
+) -> bloodpad.model.TabDoc {
+    let paged = buf.is_paged()
+    bloodpad.model.TabDoc {
+        id
+        title: title.clone()
+        path: path.clone()
+        buf: move buf
+        grammar_idx
+        cursor: 0u64
+        anchor: 0u64
+        preferred_col: 0u64
+        scroll_line: 0u64
+        scroll_px_acc: 0.0
+        scroll_col: 0u64
+        scroll_col_px_acc: 0.0
+        bookmarks: []
+        find_hits: []
+        find_truncated: false
+        find_active_idx: 0u64
+        find_error: ""
+        needs_prefetch: paged
+        needs_paged_search: false
+        pending_goto_line: .None
+        pending_goto_col: 0u64
+        hl_rev: 0u64
+        hl_grammar: grammar_idx
+        hl_first_line: 0u64
+        hl_count: 0u64
+        hl_valid: false
+        hl_lines: []
+        cursor_scope: ""
+    }
+}
+
+/// Creates the default BloodPad state with 3 rich sample tabs showcasing Blood, TypeScript, and Logs.
+pub fn initial_state() -> bloodpad.model.EditorState {
+    let grammars = bloodpad.textmate.builtin_grammars()
+    let g_blood = bloodpad.textmate.detect_grammar_index(grammars.view_of(), "piece_table.blood")
+    let g_ts = bloodpad.textmate.detect_grammar_index(grammars.view_of(), "tm_showcase.ts")
+    let g_log = bloodpad.textmate.detect_grammar_index(grammars.view_of(), "production.log")
+
+    let t1 = make_tab(1u64, "piece_table.blood", "", bloodpad.buffer.TextBuffer.from_str(bloodpad.samples.sample_blood_code()), g_blood)
+    t1.bookmarks = [17u64, 38u64]
+    let t2 = make_tab(2u64, "tm_showcase.ts", "", bloodpad.buffer.TextBuffer.from_str(bloodpad.samples.sample_ts_code()), g_ts)
+    let t3 = make_tab(3u64, "production.log", "", bloodpad.buffer.TextBuffer.from_str(bloodpad.samples.sample_log_code()), g_log)
+
+    let state = bloodpad.model.EditorState {
+        tabs: [move t1, move t2, move t3]
+        active_tab: 0u64
+        next_tab_id: 4u64
+        grammars: move grammars
+        catalog: bloodpad.linguist.curated_catalog()
+        catalog_search: ""
+        theme: .ObsidianDark
+        font_pt: 13.5
+        font_family: ""
+        font_input: ""
+        font_search: ""
+        font_mono_only: true
+        font_combo_open: false
+        system_fonts: []
+        font_loaded_ok: false
+        code_char_w_ratio: 0.61
+        word_wrap: false
+        show_whitespace: false
+        show_minimap: true
+        overtype: false
+        settings: bloodpad.model.EditorSettings {}
+        settings_dirty: false
+        settings_cat: .Themes
+        settings_snapshot: .None
+        open_menu: .None
+        force_in_window_menu: false
+        pens: ["", "", "", "", ""]
+        closed_tabs: []
+        recent_files: []
+        find_open: false
+        replace_open: false
+        find_query: ""
+        replace_text: ""
+        find_opts: bloodpad.buffer.SearchOptions {}
+        goto_input: ""
+        modal: .None
+        viewport_rows: 36u64
+        viewport_cols: 112u64
+        viewport_w: 1380.0
+        viewport_h: 860.0
+        mac_fullscreen: false
+        mac_left_inset: 90.0
+        mac_titlebar_h: 48.0
+        mouse_selecting: false
+        settings_scroll_y: 0.0
+        settings_scroll_h: 390.0
+        settings_content_h: 620.0
+        font_scroll_y: 0.0
+        font_scroll_h: 168.0
+        font_content_h: 260.0
+        busy_status: ""
+        status_toast: "Ready · 18 languages loaded"
+        pending_io: .None
+    }
+    refresh_active_highlights(mut state)
+    move state
+}
+
+/// Creates a state opened directly onto one specific tab (used for CLI file open & benchmarks).
+pub fn state_with_tab(
+    title: str,
+    path: str,
+    move buf: bloodpad.buffer.TextBuffer,
+) -> bloodpad.model.EditorState {
+    let grammars = bloodpad.textmate.builtin_grammars()
+    let g_idx = bloodpad.textmate.detect_grammar_index(grammars.view_of(), title)
+    let tab = make_tab(1u64, title, path, move buf, g_idx)
+    let state = bloodpad.model.EditorState {
+        tabs: [move tab]
+        active_tab: 0u64
+        next_tab_id: 2u64
+        grammars: move grammars
+        catalog: bloodpad.linguist.curated_catalog()
+        catalog_search: ""
+        theme: .ObsidianDark
+        font_pt: 13.5
+        font_family: ""
+        font_input: ""
+        font_search: ""
+        font_mono_only: true
+        font_combo_open: false
+        system_fonts: []
+        font_loaded_ok: false
+        code_char_w_ratio: 0.61
+        word_wrap: false
+        show_whitespace: false
+        show_minimap: true
+        overtype: false
+        settings: bloodpad.model.EditorSettings {}
+        settings_dirty: false
+        settings_cat: .Themes
+        settings_snapshot: .None
+        open_menu: .None
+        force_in_window_menu: false
+        pens: ["", "", "", "", ""]
+        closed_tabs: []
+        recent_files: []
+        find_open: false
+        replace_open: false
+        find_query: ""
+        replace_text: ""
+        find_opts: bloodpad.buffer.SearchOptions {}
+        goto_input: ""
+        modal: .None
+        viewport_rows: 36u64
+        viewport_cols: 112u64
+        viewport_w: 1380.0
+        viewport_h: 860.0
+        mac_fullscreen: false
+        mac_left_inset: 90.0
+        mac_titlebar_h: 48.0
+        mouse_selecting: false
+        settings_scroll_y: 0.0
+        settings_scroll_h: 390.0
+        settings_content_h: 620.0
+        font_scroll_y: 0.0
+        font_scroll_h: 168.0
+        font_content_h: 260.0
+        busy_status: ""
+        status_toast: "Ready"
+        pending_io: .None
+    }
+    refresh_active_highlights(mut state)
+    move state
+}
+
+/// Computes the exact maximum horizontal scroll column for the active tab's visible viewport lines.
+/// Returns `0` when all visible lines fit horizontally inside `viewport_cols`.
+pub fn max_scroll_col(tab: bloodpad.model.TabDoc, viewport_cols: u64) -> u64 {
+    let max_len: u64 = 0u64
+    for i in 0u64..tab.hl_lines.len() {
+        let l = tab.hl_lines[i].text.len()
+        if l > max_len { max_len = l }
+    }
+    let vis = if viewport_cols > 8u64 { viewport_cols } else { 8u64 }
+    if max_len > vis { max_len - vis + 4u64 } else { 0u64 }
+}
+
+/// Returns ordered `(sel_start, sel_end)` byte offsets for a tab.
+pub fn selection_range(tab: bloodpad.model.TabDoc) -> (u64, u64) {
+    if tab.anchor <= tab.cursor {
+        (tab.anchor, tab.cursor)
+    } else {
+        (tab.cursor, tab.anchor)
+    }
+}
+
+/// Returns true if the tab currently has a non-empty selection.
+pub fn has_selection(tab: bloodpad.model.TabDoc) -> bool {
+    tab.anchor != tab.cursor
+}
+
+/// Returns the currently selected text (capped at 1 MiB for clipboard safety).
+pub fn selected_text(tab: bloodpad.model.TabDoc) -> str {
+    let (lo, hi) = selection_range(tab)
+    if hi <= lo { return "" }
+    let len = if hi - lo > 1_048_576u64 { 1_048_576u64 } else { hi - lo }
+    let raw = tab.buf.read_range_cached(lo, len)
+    bloodpad.buffer.bytes_to_utf8_lossy(raw.view_of())
+}
+
+/// Returns true if `line` is bookmarked in `tab`.
+pub fn is_bookmarked(tab: bloodpad.model.TabDoc, line: u64) -> bool {
+    for i in 0u64..tab.bookmarks.len() {
+        if tab.bookmarks[i] == line { return true }
+    }
+    false
+}
+
+/// Finds a matching bracket (`()`, `[]`, `{}`) around the cursor on the active viewport (fast bounded scan).
+pub fn find_matching_bracket(tab: bloodpad.model.TabDoc) -> Option<(u64, u64)> {
+    let total = tab.buf.total_bytes
+    if total == 0u64 { return .None }
+    let probe_pos = if tab.cursor < total { tab.cursor } else { total - 1u64 }
+    let b_arr = tab.buf.read_range_cached(probe_pos, 1u64)
+    let ch = if b_arr.len() == 1u64 { b_arr[0] } else { 0u8 }
+    let target_pos = probe_pos
+    let ok_ch = ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch == '{' || ch == '}'
+    if !ok_ch && tab.cursor > 0u64 {
+        let prev = tab.buf.read_range_cached(tab.cursor - 1u64, 1u64)
+        if prev.len() == 1u64 {
+            let pc = prev[0]
+            if pc == '(' || pc == ')' || pc == '[' || pc == ']' || pc == '{' || pc == '}' {
+                ch = pc
+                target_pos = tab.cursor - 1u64
+                ok_ch = true
+            }
+        }
+    }
+    if !ok_ch { return .None }
+
+    let (open_b, close_b, forward): (u8, u8, bool) = if ch == '(' {
+        ('(', ')', true)
+    } else if ch == ')' {
+        ('(', ')', false)
+    } else if ch == '[' {
+        ('[', ']', true)
+    } else if ch == ']' {
+        ('[', ']', false)
+    } else if ch == '{' {
+        ('{', '}', true)
+    } else {
+        ('{', '}', false)
+    }
+
+    let max_scan: u64 = 16_384u64
+    if forward {
+        let win_len = if total - target_pos < max_scan { total - target_pos } else { max_scan }
+        let chunk = tab.buf.read_range_cached(target_pos, win_len)
+        let depth: i64 = 0
+        for i in 0u64..chunk.len() {
+            let b = chunk[i]
+            if b == open_b { depth += 1 }
+            else if b == close_b {
+                depth -= 1
+                if depth == 0 {
+                    return .Some((target_pos, target_pos + i))
+                }
+            }
+        }
+    } else {
+        let start = if target_pos >= max_scan { target_pos - max_scan } else { 0u64 }
+        let chunk = tab.buf.read_range_cached(start, target_pos - start + 1u64)
+        let depth: i64 = 0
+        let k = chunk.len()
+        while k > 0u64 {
+            k -= 1u64
+            let b = chunk[k]
+            if b == close_b { depth += 1 }
+            else if b == open_b {
+                depth -= 1
+                if depth == 0 {
+                    return .Some((start + k, target_pos))
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Recomputes `fold_hidden` from `fold_ranges` and `folded_starts`, clamping `scroll_line` to a visible line.
+priv fn rebuild_fold_hidden(mut tab: bloodpad.model.TabDoc) {
+    tab.fold_hidden = bloodpad.folding.build_hidden_spans(tab.fold_ranges.view_of(), tab.folded_starts.view_of())
+    if !tab.fold_hidden.is_empty() && bloodpad.folding.is_line_hidden(tab.scroll_line, tab.fold_hidden.view_of()) {
+        let vis = bloodpad.folding.logical_to_visible(tab.scroll_line, tab.fold_hidden.view_of())
+        tab.scroll_line = bloodpad.folding.visible_to_logical(vis, tab.buf.total_lines, tab.fold_hidden.view_of())
+    }
+    tab.hl_valid = false
+}
+
+/// Synchronizes `tab.fold_ranges` and `tab.fold_hidden` when the buffer revision or grammar changes.
+/// Automatically unfolds any collapsed block whose interior is edited or contains the caret.
+pub fn sync_tab_folds(mut tab: bloodpad.model.TabDoc, grammars: [bloodpad.textmate.TmGrammar]) {
+    let rev_changed = tab.fold_rev != tab.buf.rev
+    let gram_changed = tab.fold_grammar != tab.grammar_idx
+    if !rev_changed && !gram_changed { return }
+
+    let (cur_ln, _) = tab.buf.offset_to_line_col(tab.cursor)
+    if rev_changed && !tab.folded_starts.is_empty() {
+        let _ = bloodpad.folding.unfold_containing(mut tab.folded_starts, tab.fold_ranges.view_of(), cur_ln)
+    }
+
+    let scope = if tab.grammar_idx < grammars.len() { grammars[tab.grammar_idx].scope_name.clone() } else { "text.plain" }
+    tab.fold_ranges = bloodpad.folding.compute_fold_ranges(tab.buf, scope, 12_000u64)
+
+    // Keep only folded_starts that still correspond to a valid fold range start.
+    if !tab.folded_starts.is_empty() {
+        let kept: Vec<u64> = []
+        for fi in 0u64..tab.folded_starts.len() {
+            let st_ln = tab.folded_starts[fi]
+            if bloodpad.folding.fold_range_at_start(tab.fold_ranges.view_of(), st_ln).is_some() {
+                kept.push(st_ln)
+            }
+        }
+        tab.folded_starts = move kept
+    }
+    tab.fold_hidden = bloodpad.folding.build_hidden_spans(tab.fold_ranges.view_of(), tab.folded_starts.view_of())
+    if rev_changed && !tab.fold_hidden.is_empty() && bloodpad.folding.is_line_hidden(cur_ln, tab.fold_hidden.view_of()) {
+        if bloodpad.folding.unfold_containing(mut tab.folded_starts, tab.fold_ranges.view_of(), cur_ln) {
+            tab.fold_hidden = bloodpad.folding.build_hidden_spans(tab.fold_ranges.view_of(), tab.folded_starts.view_of())
+        }
+    }
+    tab.fold_rev = tab.buf.rev
+    tab.fold_grammar = tab.grammar_idx
+}
+
+/// Ensures the active tab's `scroll_line` (and `scroll_col` when wrap is off) keeps the cursor visible.
+priv fn ensure_cursor_visible(mut tab: bloodpad.model.TabDoc, viewport_rows: u64, viewport_cols: u64 = 100u64, word_wrap: bool = false) {
+    let rows = if viewport_rows < 6u64 { 6u64 } else { viewport_rows }
+    let (cur_line, cur_col) = tab.buf.offset_to_line_col(tab.cursor)
+    // Auto-unfold if the caret landed inside a collapsed interior (e.g. GoToLine / Find / Edit).
+    if !tab.fold_hidden.is_empty() && bloodpad.folding.is_line_hidden(cur_line, tab.fold_hidden.view_of()) {
+        if bloodpad.folding.unfold_containing(mut tab.folded_starts, tab.fold_ranges.view_of(), cur_line) {
+            rebuild_fold_hidden(mut tab)
+        }
+    }
+    let old_scroll = tab.scroll_line
+    if tab.fold_hidden.is_empty() {
+        if cur_line < tab.scroll_line {
+            tab.scroll_line = cur_line
+        } else if cur_line >= tab.scroll_line + rows {
+            tab.scroll_line = cur_line - rows + 1u64
+        }
+    } else {
+        let cur_vis = bloodpad.folding.logical_to_visible(cur_line, tab.fold_hidden.view_of())
+        let scr_vis = bloodpad.folding.logical_to_visible(tab.scroll_line, tab.fold_hidden.view_of())
+        if cur_vis < scr_vis {
+            tab.scroll_line = bloodpad.folding.visible_to_logical(cur_vis, tab.buf.total_lines, tab.fold_hidden.view_of())
+        } else if cur_vis >= scr_vis + rows {
+            let want_vis = cur_vis - rows + 1u64
+            tab.scroll_line = bloodpad.folding.visible_to_logical(want_vis, tab.buf.total_lines, tab.fold_hidden.view_of())
+        }
+    }
+    if word_wrap {
+        tab.scroll_col = 0u64
+    } else {
+        let cols = if viewport_cols > 12u64 { viewport_cols } else { 40u64 }
+        let margin = if cols > 8u64 { 4u64 } else { 1u64 }
+        if cur_col < tab.scroll_col {
+            tab.scroll_col = cur_col
+        } else if cur_col + margin >= tab.scroll_col + cols {
+            tab.scroll_col = cur_col + margin - cols + 1u64
+        }
+    }
+    if tab.scroll_line != old_scroll && tab.buf.is_paged() {
+        tab.needs_prefetch = true
+    }
+}
+
+/// Classifies a byte for standard non-Vim word navigation (`0 = whitespace`, `1 = word`, `2 = punctuation`).
+priv fn word_char_class(b: u8) -> u8 {
+    if b == ' ' || b == '\t' || b == '\r' || b == '\n' { return 0u8 }
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 128u8 {
+        return 1u8
+    }
+    2u8
+}
+
+priv fn is_ascii_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+priv fn is_ascii_lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+priv fn is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_ascii_alpha(b: u8) -> bool { is_ascii_upper(b) || is_ascii_lower(b) }
+
+/// Standard non-Vim word-left offset (VS Code / macOS `⌥←` / Windows `Ctrl+←`).
+priv fn word_left_offset(buf: bloodpad.buffer.TextBuffer, offset: u64) -> u64 {
+    if offset == 0u64 { return 0u64 }
+    let (ln, col) = buf.offset_to_line_col(offset)
+    if col == 0u64 {
+        return prev_utf8_offset(buf, offset)
+    }
+    let line = buf.line_text(ln)
+    let (line_start, _) = buf.line_byte_bounds(ln)
+    let i = if col > line.len() { line.len() } else { col }
+    // Skip any whitespace immediately to the left.
+    while i > 0u64 && word_char_class(line.byte(i - 1u64)) == 0u8 {
+        i -= 1u64
+    }
+    if i == 0u64 { return line_start }
+    let cls = word_char_class(line.byte(i - 1u64))
+    while i > 0u64 && word_char_class(line.byte(i - 1u64)) == cls {
+        i -= 1u64
+    }
+    line_start + line.floor_char_boundary(i)
+}
+
+/// Standard non-Vim word-right offset (VS Code / macOS `⌥→` / Windows `Ctrl+→`).
+priv fn word_right_offset(buf: bloodpad.buffer.TextBuffer, offset: u64) -> u64 {
+    if offset >= buf.total_bytes { return buf.total_bytes }
+    let (ln, col) = buf.offset_to_line_col(offset)
+    let line = buf.line_text(ln)
+    let (line_start, line_end) = buf.line_byte_bounds(ln)
+    if col >= line.len() {
+        return next_utf8_offset(buf, line_end)
+    }
+    let i = col
+    // Skip leading whitespace, then consume one contiguous word or punctuation run.
+    while i < line.len() && word_char_class(line.byte(i)) == 0u8 {
+        i += 1u64
+    }
+    if i >= line.len() { return line_end }
+    let cls = word_char_class(line.byte(i))
+    while i < line.len() && word_char_class(line.byte(i)) == cls {
+        i += 1u64
+    }
+    line_start + line.floor_char_boundary(i)
+}
+
+/// Returns true if index `i` (`0 < i < len`) is a camelCase / PascalCase / snake_case / digit subword boundary.
+priv fn is_subword_boundary(line: str, i: u64) -> bool {
+    if i == 0u64 || i >= line.len() { return true }
+    let prev = line.byte(i - 1u64)
+    let cur = line.byte(i)
+    if prev == '_' && cur != '_' { return true }
+    if cur == '_' && prev != '_' { return true }
+    if is_ascii_lower(prev) && is_ascii_upper(cur) { return true }
+    if is_ascii_upper(prev) && is_ascii_upper(cur) && i + 1u64 < line.len() && is_ascii_lower(line.byte(i + 1u64)) {
+        return true
+    }
+    if is_ascii_alpha(prev) && is_ascii_digit(cur) { return true }
+    if is_ascii_digit(prev) && is_ascii_alpha(cur) { return true }
+    false
+}
+
+/// Subword-left offset stopping at camelCase, PascalCase, snake_case, and digit transitions (`⌃←` on macOS, `Alt+←` on Win/Linux).
+priv fn subword_left_offset(buf: bloodpad.buffer.TextBuffer, offset: u64) -> u64 {
+    if offset == 0u64 { return 0u64 }
+    let (ln, col) = buf.offset_to_line_col(offset)
+    if col == 0u64 {
+        return prev_utf8_offset(buf, offset)
+    }
+    let line = buf.line_text(ln)
+    let (line_start, _) = buf.line_byte_bounds(ln)
+    let i = if col > line.len() { line.len() } else { col }
+    while i > 0u64 && (word_char_class(line.byte(i - 1u64)) == 0u8 || line.byte(i - 1u64) == '_') {
+        i -= 1u64
+    }
+    if i == 0u64 { return line_start }
+    let cls = word_char_class(line.byte(i - 1u64))
+    if cls != 1u8 {
+        while i > 0u64 && word_char_class(line.byte(i - 1u64)) == cls {
+            i -= 1u64
+        }
+        return line_start + line.floor_char_boundary(i)
+    }
+    i -= 1u64
+    while i > 0u64 && word_char_class(line.byte(i - 1u64)) == 1u8 && line.byte(i - 1u64) != '_' && !is_subword_boundary(line, i) {
+        i -= 1u64
+    }
+    line_start + line.floor_char_boundary(i)
+}
+
+/// Subword-right offset stopping at camelCase, PascalCase, snake_case, and digit transitions (`⌃→` on macOS, `Alt+→` on Win/Linux).
+priv fn subword_right_offset(buf: bloodpad.buffer.TextBuffer, offset: u64) -> u64 {
+    if offset >= buf.total_bytes { return buf.total_bytes }
+    let (ln, col) = buf.offset_to_line_col(offset)
+    let line = buf.line_text(ln)
+    let (line_start, line_end) = buf.line_byte_bounds(ln)
+    if col >= line.len() {
+        return next_utf8_offset(buf, line_end)
+    }
+    let i = col
+    while i < line.len() && (word_char_class(line.byte(i)) == 0u8 || line.byte(i) == '_') {
+        i += 1u64
+    }
+    if i >= line.len() { return line_end }
+    let cls = word_char_class(line.byte(i))
+    if cls != 1u8 {
+        while i < line.len() && word_char_class(line.byte(i)) == cls {
+            i += 1u64
+        }
+        return line_start + line.floor_char_boundary(i)
+    }
+    i += 1u64
+    while i < line.len() && word_char_class(line.byte(i)) == 1u8 && line.byte(i) != '_' && !is_subword_boundary(line, i) {
+        i += 1u64
+    }
+    line_start + line.floor_char_boundary(i)
+}
+
+priv fn grammar_has_multiline(g: bloodpad.textmate.TmGrammar) -> bool {
+    for i in 0u64..g.rules.len() {
+        if g.rules[i] is .BeginEnd { .. } { return true }
+    }
+    false
+}
+
+/// Recomputes cached TextMate highlighted lines for the active tab's visible viewport if stale.
+/// Uses O(1) rolling-window reuse on incremental scrolling and single-pass `read_lines_batch`
+/// so scrolling 50–100 MiB files runs in < 0.5 ms per scroll tick (120 FPS!).
+pub fn refresh_active_highlights(mut s: bloodpad.model.EditorState) {
+    if s.tabs.len() == 0u64 || s.active_tab >= s.tabs.len() { return }
+    let idx = s.active_tab
+    sync_tab_folds(mut s.tabs[idx], s.grammars.view_of())
+    let want_count = s.viewport_rows + 8u64
+    let tab_rev = s.tabs[idx].buf.rev
+    let tab_g = s.tabs[idx].grammar_idx
+    let first = s.tabs[idx].scroll_line
+    let has_folds = !s.tabs[idx].fold_hidden.is_empty()
+    let need_rehl = !s.tabs[idx].hl_valid ||
+        s.tabs[idx].hl_rev != tab_rev ||
+        s.tabs[idx].hl_grammar != tab_g ||
+        s.tabs[idx].hl_first_line != first ||
+        s.tabs[idx].hl_count != want_count
+
+    let g_idx = if tab_g < s.grammars.len() { tab_g } else { 0u64 }
+    let (cur_line, cur_col) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
+
+    if need_rehl && s.grammars.len() > 0u64 {
+        let total = s.tabs[idx].buf.total_lines
+        let is_multiline = grammar_has_multiline(s.grammars[g_idx])
+
+        if has_folds {
+            // Visible-line pass when code blocks are collapsed: collect `want_count` visible logical lines
+            // via O(log F) `visible_to_logical` so scrolling, line numbers & syntax stay 100% aligned!
+            let vis_total = bloodpad.folding.visible_line_count(total, s.tabs[idx].fold_hidden.view_of())
+            let first_vis = bloodpad.folding.logical_to_visible(first, s.tabs[idx].fold_hidden.view_of())
+            let vis_end = if first_vis + want_count < vis_total { first_vis + want_count } else { vis_total }
+            let want_vis_n = if vis_end > first_vis { vis_end - first_vis } else { 0u64 }
+            let cached: Vec<bloodpad.model.CachedHighlightLine> = Vec.with_capacity(want_vis_n)
+            if want_vis_n > 0u64 {
+                let first_log = bloodpad.folding.visible_to_logical(first_vis, total, s.tabs[idx].fold_hidden.view_of())
+                let last_log = bloodpad.folding.visible_to_logical(vis_end - 1u64, total, s.tabs[idx].fold_hidden.view_of())
+                let warm_lines: u64 = if is_multiline { 64u64 } else { 0u64 }
+                let warm_start = if first_log > warm_lines { first_log - warm_lines } else { 0u64 }
+                let span_lines = if last_log >= warm_start { last_log - warm_start + 1u64 } else { 0u64 }
+                if !is_multiline || span_lines > 4096u64 {
+                    let st = bloodpad.textmate.LineState.initial()
+                    for vi in first_vis..vis_end {
+                        let ln = bloodpad.folding.visible_to_logical(vi, total, s.tabs[idx].fold_hidden.view_of())
+                        let b_start = s.tabs[idx].buf.line_start_offset(ln)
+                        let txt = s.tabs[idx].buf.line_text(ln)
+                        let (spans, next_st) = bloodpad.textmate.tokenize_line(s.grammars[g_idx], txt, st)
+                        st = move next_st
+                        cached.push(bloodpad.model.CachedHighlightLine {
+                            line_idx: ln
+                            byte_start: b_start
+                            text: move txt
+                            spans: move spans
+                        })
+                    }
+                } else {
+                    let batch = s.tabs[idx].buf.read_lines_batch(warm_start, span_lines)
+                    let st = bloodpad.textmate.LineState.initial()
+                    for bi in 0u64..batch.len() {
+                        let ln = warm_start + bi
+                        let b_start = batch[bi].0
+                        let txt = batch[bi].1.clone()
+                        if ln < first_log || bloodpad.folding.is_line_hidden(ln, s.tabs[idx].fold_hidden.view_of()) {
+                            let (_, next_st) = bloodpad.textmate.tokenize_line(s.grammars[g_idx], txt, st)
+                            st = move next_st
+                        } else {
+                            let (spans, next_st) = bloodpad.textmate.tokenize_line(s.grammars[g_idx], txt, st)
+                            st = move next_st
+                            cached.push(bloodpad.model.CachedHighlightLine {
+                                line_idx: ln
+                                byte_start: b_start
+                                text: move txt
+                                spans: move spans
+                            })
+                        }
+                    }
+                }
+            }
+            s.tabs[idx].hl_lines = move cached
+            s.tabs[idx].hl_rev = tab_rev
+            s.tabs[idx].hl_grammar = tab_g
+            s.tabs[idx].hl_first_line = first
+            s.tabs[idx].hl_count = want_count
+            s.tabs[idx].hl_valid = true
+        } else {
+        let end_line = if first + want_count < total { first + want_count } else { total }
+        let need_n = if end_line > first { end_line - first } else { 0u64 }
+
+        // Fast rolling-window reuse when scrolling a single-line grammar (or valid unchanged buffer):
+        // carry over overlapping cached lines and ONLY tokenize newly revealed edge lines!
+        let old_first = s.tabs[idx].hl_first_line
+        let old_len = s.tabs[idx].hl_lines.len()
+        let old_end = old_first + old_len
+        let can_reuse = !is_multiline &&
+            s.tabs[idx].hl_valid &&
+            s.tabs[idx].hl_rev == tab_rev &&
+            s.tabs[idx].hl_grammar == tab_g &&
+            old_len > 0u64 &&
+            first < old_end &&
+            end_line > old_first
+
+        if can_reuse {
+            let old_lines = std.mem.take(mut s.tabs[idx].hl_lines)
+            let cached: Vec<bloodpad.model.CachedHighlightLine> = Vec.with_capacity(need_n)
+            let st = bloodpad.textmate.LineState.initial()
+
+            // Newly exposed lines above `old_first` (scrolling up)
+            if first < old_first {
+                let top_n = old_first - first
+                let batch = s.tabs[idx].buf.read_lines_batch(first, top_n)
+                for bi in 0u64..batch.len() {
+                    let b_start = batch[bi].0
+                    let txt = batch[bi].1.clone()
+                    let (spans, next_st) = bloodpad.textmate.tokenize_line(s.grammars[g_idx], txt, st)
+                    st = move next_st
+                    cached.push(bloodpad.model.CachedHighlightLine {
+                        line_idx: first + bi
+                        byte_start: b_start
+                        text: move txt
+                        spans: move spans
+                    })
+                }
+            }
+
+            // Reuse overlapping lines directly without re-reading or re-tokenizing!
+            let ov_lo = if first > old_first { first } else { old_first }
+            let ov_hi = if end_line < old_end { end_line } else { old_end }
+            for oi in 0u64..old_lines.len() {
+                let ln = old_lines[oi].line_idx
+                if ln >= ov_lo && ln < ov_hi {
+                    cached.push(bloodpad.model.CachedHighlightLine {
+                        line_idx: ln
+                        byte_start: old_lines[oi].byte_start
+                        text: old_lines[oi].text.clone()
+                        spans: old_lines[oi].spans.clone()
+                    })
+                }
+            }
+
+            // Newly exposed lines below `old_end` (scrolling down)
+            if end_line > old_end {
+                let bot_n = end_line - old_end
+                let batch = s.tabs[idx].buf.read_lines_batch(old_end, bot_n)
+                for bi in 0u64..batch.len() {
+                    let b_start = batch[bi].0
+                    let txt = batch[bi].1.clone()
+                    let (spans, next_st) = bloodpad.textmate.tokenize_line(s.grammars[g_idx], txt, st)
+                    st = move next_st
+                    cached.push(bloodpad.model.CachedHighlightLine {
+                        line_idx: old_end + bi
+                        byte_start: b_start
+                        text: move txt
+                        spans: move spans
+                    })
+                }
+            }
+
+            s.tabs[idx].hl_lines = move cached
+            s.tabs[idx].hl_rev = tab_rev
+            s.tabs[idx].hl_grammar = tab_g
+            s.tabs[idx].hl_first_line = first
+            s.tabs[idx].hl_count = want_count
+            s.tabs[idx].hl_valid = true
+        } else {
+            // Full viewport pass using single contiguous `read_lines_batch` (O(1) checkpoint lookup!).
+            let warm_lines: u64 = if is_multiline { 64u64 } else { 0u64 }
+            let warm_start = if first > warm_lines { first - warm_lines } else { 0u64 }
+            let total_batch = if end_line > warm_start { end_line - warm_start } else { 0u64 }
+            let batch = s.tabs[idx].buf.read_lines_batch(warm_start, total_batch)
+            let st = bloodpad.textmate.LineState.initial()
+            let cached: Vec<bloodpad.model.CachedHighlightLine> = Vec.with_capacity(need_n)
+
+            for bi in 0u64..batch.len() {
+                let ln = warm_start + bi
+                let b_start = batch[bi].0
+                let txt = batch[bi].1.clone()
+                if ln < first {
+                    let (_, next_st) = bloodpad.textmate.tokenize_line(s.grammars[g_idx], txt, st)
+                    st = move next_st
+                } else {
+                    let (spans, next_st) = bloodpad.textmate.tokenize_line(s.grammars[g_idx], txt, st)
+                    st = move next_st
+                    cached.push(bloodpad.model.CachedHighlightLine {
+                        line_idx: ln
+                        byte_start: b_start
+                        text: move txt
+                        spans: move spans
+                    })
+                }
+            }
+
+            s.tabs[idx].hl_lines = move cached
+            s.tabs[idx].hl_rev = tab_rev
+            s.tabs[idx].hl_grammar = tab_g
+            s.tabs[idx].hl_first_line = first
+            s.tabs[idx].hl_count = want_count
+            s.tabs[idx].hl_valid = true
+        }
+        }
+    }
+
+    // Update live TextMate scope under the caret for the status bar & Scope Inspector.
+    let fallback_scope = if g_idx < s.grammars.len() { s.grammars[g_idx].scope_name.clone() } else { "text.plain" }
+    let found_scope = fallback_scope.clone()
+    for hi in 0u64..s.tabs[idx].hl_lines.len() {
+        if s.tabs[idx].hl_lines[hi].line_idx == cur_line {
+            found_scope = bloodpad.textmate.scope_at_col(
+                s.tabs[idx].hl_lines[hi].spans.view_of(),
+                cur_col,
+                fallback_scope,
+            )
+            break
+        }
+    }
+    s.tabs[idx].cursor_scope = move found_scope
+    if s.split_open {
+        refresh_split_highlights(mut s)
+    }
+    if s.outline_open {
+        refresh_outline_if_open(mut s)
+    }
+    if s.workspace.open {
+        rebuild_workspace_rows(mut s)
+    }
+}
+
+/// Rebuilds the flattened visible rows for the Folder as Workspace sidebar.
+pub fn rebuild_workspace_rows(mut s: bloodpad.model.EditorState) {
+    let active_path = if s.active_tab < s.tabs.len() { s.tabs[s.active_tab].path.clone() } else { "" }
+    s.workspace_visible_rows = bloodpad.folder_tree.flatten_visible_rows(s.workspace, active_path)
+    if s.workspace_visible_rows.is_empty() {
+        s.workspace.selected_idx = 0u64
+    } else if s.workspace.selected_idx >= s.workspace_visible_rows.len() {
+        s.workspace.selected_idx = s.workspace_visible_rows.len() - 1u64
+    }
+}
+
+/// Refreshes the Symbol Outline for the currently active tab when the sidebar is open.
+pub fn refresh_outline_if_open(mut s: bloodpad.model.EditorState) {
+    if !s.outline_open || s.active_tab >= s.tabs.len() || s.grammars.is_empty() { return }
+    let idx = s.active_tab
+    let g_idx = if s.tabs[idx].grammar_idx < s.grammars.len() { s.tabs[idx].grammar_idx } else { 0u64 }
+    let res = bloodpad.outline.extract_outline(
+        mut s.tabs[idx].buf,
+        s.grammars[g_idx],
+        bloodpad.outline.DEFAULT_OUTLINE_MAX_LINES,
+    )
+    s.outline_symbols = move res.symbols
+    s.outline_truncated = res.truncated
+    let filtered = bloodpad.outline.filter_and_sort_outline(
+        s.outline_symbols.view_of(),
+        s.outline_filter,
+        s.outline_sort_alpha,
+    )
+    if filtered.is_empty() {
+        s.outline_selected = 0u64
+    } else if s.outline_selected >= filtered.len() {
+        s.outline_selected = filtered.len() - 1u64
+    }
+}
+
+/// Records an editing/navigation `Msg` into `s.macro_steps` while Lua macro recording is active.
+priv fn maybe_record_macro_step(mut s: bloodpad.model.EditorState, msg: bloodpad.model.Msg) {
+    if !s.macro_recording { return }
+    match msg {
+        .InsertText { text } => {
+            if !text.is_empty() {
+                s.macro_steps.push(.Insert { text: text.clone() })
+            }
+        }
+        .InsertNewline => s.macro_steps.push(.Newline)
+        .Backspace => s.macro_steps.push(.Backspace)
+        .DeleteForward => s.macro_steps.push(.Delete)
+        .InsertTab => s.macro_steps.push(.Indent)
+        .OutdentLine => s.macro_steps.push(.Outdent)
+        .MoveLeft { extend } => s.macro_steps.push(.Move { dir: "left", extend })
+        .MoveRight { extend } => s.macro_steps.push(.Move { dir: "right", extend })
+        .MoveUp { extend } => s.macro_steps.push(.Move { dir: "up", extend })
+        .MoveDown { extend } => s.macro_steps.push(.Move { dir: "down", extend })
+        .MoveLineHome { extend } => s.macro_steps.push(.Move { dir: "home", extend })
+        .MoveLineEnd { extend } => s.macro_steps.push(.Move { dir: "end", extend })
+        .MoveWordLeft { extend } => s.macro_steps.push(.Move { dir: "word_left", extend })
+        .MoveWordRight { extend } => s.macro_steps.push(.Move { dir: "word_right", extend })
+        .MoveDocStart { extend } => s.macro_steps.push(.Move { dir: "doc_start", extend })
+        .MoveDocEnd { extend } => s.macro_steps.push(.Move { dir: "doc_end", extend })
+        .SelectLine => s.macro_steps.push(.SelectLine)
+        .SelectAll => s.macro_steps.push(.SelectAll)
+        .DuplicateLine => s.macro_steps.push(.DuplicateLine)
+        .DeleteLine => s.macro_steps.push(.DeleteLine)
+        .MoveLineUp => s.macro_steps.push(.MoveLineUp)
+        .MoveLineDown => s.macro_steps.push(.MoveLineDown)
+        .ToggleLineComment => s.macro_steps.push(.ToggleComment)
+        .TransformCase { op } => {
+            match op {
+                .Upper => s.macro_steps.push(.Uppercase)
+                .Lower => s.macro_steps.push(.Lowercase)
+                .Title => s.macro_steps.push(.TitleCase)
+                .Invert => s.macro_steps.push(.InvertCase)
+            }
+        }
+        .ToggleBookmarkAtCursor => s.macro_steps.push(.ToggleBookmark)
+        .FindNext => {
+            if !s.find_query.is_empty() {
+                s.macro_steps.push(.FindNext { query: s.find_query.clone() })
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Builds a `LuaEditorSnapshot` from the active tab for sandboxed `pkg/lua` macro execution.
+priv fn snapshot_tab_for_lua(s: bloodpad.model.EditorState) -> Option<bloodpad.macro_lua.LuaEditorSnapshot> {
+    if s.active_tab >= s.tabs.len() { return .None }
+    let idx = s.active_tab
+    if s.tabs[idx].buf.is_paged() { return .None }
+    let raw = s.tabs[idx].buf.read_range_cached(0u64, s.tabs[idx].buf.total_bytes)
+    let text = bloodpad.buffer.bytes_to_utf8_lossy(raw.view_of())
+    let g_idx = if s.tabs[idx].grammar_idx < s.grammars.len() { s.tabs[idx].grammar_idx } else { 0u64 }
+    let lang_name = if g_idx < s.grammars.len() { s.grammars[g_idx].name.clone() } else { "Plain Text" }
+    let g_scope = if g_idx < s.grammars.len() { s.grammars[g_idx].scope_name.clone() } else { "text.plain" }
+    let cmt = comment_prefix_for_scope(g_scope)
+    .Some(bloodpad.macro_lua.LuaEditorSnapshot {
+        text: move text
+        caret: s.tabs[idx].cursor
+        anchor: s.tabs[idx].anchor
+        bookmarks: s.tabs[idx].bookmarks.clone()
+        path: s.tabs[idx].path.clone()
+        language: move lang_name
+        comment_prefix: move cmt
+        tab_size: s.settings.tab_size
+        insert_spaces: s.settings.insert_spaces
+        read_only: s.tabs[idx].read_only
+    })
+}
+
+/// Applies the result of a sandboxed Lua macro run back to the active tab in a single undoable step.
+priv fn apply_lua_exec_result(
+    mut s: bloodpad.model.EditorState,
+    res: bloodpad.macro_lua.LuaExecResult,
+    label: str,
+) {
+    if !res.ok {
+        s.status_toast = "Lua error: ${res.error}"
+        return
+    }
+    if s.active_tab >= s.tabs.len() { return }
+    let idx = s.active_tab
+    if res.mutated {
+        if s.tabs[idx].read_only {
+            s.status_toast = "Tab is Read-Only — macro edit blocked"
+            return
+        }
+        let old_len = s.tabs[idx].buf.total_bytes
+        let cursor_before = s.tabs[idx].cursor
+        let new_len = res.text.len()
+        let clamped_after = if res.caret <= new_len { res.caret } else { new_len }
+        s.tabs[idx].buf.replace_range(0u64, old_len, res.text, cursor_before, clamped_after)
+        s.tabs[idx].hl_valid = false
+        s.tabs[idx].extra_carets.clear()
+        s.session_dirty = true
+    }
+    let max_off = s.tabs[idx].buf.total_bytes
+    s.tabs[idx].cursor = if res.caret <= max_off { res.caret } else { max_off }
+    s.tabs[idx].anchor = if res.anchor <= max_off { res.anchor } else { max_off }
+    s.tabs[idx].bookmarks = res.bookmarks.clone()
+    let (cln, ccol) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
+    s.tabs[idx].preferred_col = ccol
+    if bloodpad.folding.unfold_containing(mut s.tabs[idx].folded_starts, s.tabs[idx].fold_ranges.view_of(), cln) {
+        s.tabs[idx].fold_hidden = bloodpad.folding.build_hidden_spans(s.tabs[idx].fold_ranges.view_of(), s.tabs[idx].folded_starts.view_of())
+    }
+    ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+    refresh_active_highlights(mut s)
+    if !s.find_query.is_empty() { recompute_search(mut s) }
+    if !res.toasts.is_empty() {
+        s.status_toast = res.toasts[res.toasts.len() - 1u64].clone()
+    } else if !res.prints.is_empty() {
+        s.status_toast = "Lua: ${res.prints[res.prints.len() - 1u64]}"
+    } else if res.iterations > 1u64 {
+        s.status_toast = "${label} ran ${res.iterations} time(s)"
+    } else {
+        s.status_toast = "${label} completed"
+    }
+}
+
+/// Runs live Incremental Search from `s.inc_search_origin_cursor` and highlights/jumps to the hit.
+priv fn run_inc_search(mut s: bloodpad.model.EditorState, jump_mode: i64) {
+    if s.active_tab >= s.tabs.len() { return }
+    let idx = s.active_tab
+    if s.inc_search_query.is_empty() {
+        s.tabs[idx].find_hits.clear()
+        s.inc_search_match_idx = 0u64
+        s.inc_search_match_total = 0u64
+        s.inc_search_not_found = false
+        s.tabs[idx].cursor = if s.inc_search_origin_cursor <= s.tabs[idx].buf.total_bytes { s.inc_search_origin_cursor } else { s.tabs[idx].buf.total_bytes }
+        s.tabs[idx].anchor = if s.inc_search_origin_anchor <= s.tabs[idx].buf.total_bytes { s.inc_search_origin_anchor } else { s.tabs[idx].buf.total_bytes }
+        s.tabs[idx].scroll_line = s.inc_search_origin_scroll
+        refresh_active_highlights(mut s)
+        return
+    }
+    let opts = bloodpad.buffer.SearchOptions {
+        case_sensitive: s.inc_search_case
+        whole_word: false
+        use_regex: false
+        use_extended: false
+    }
+    let res = bloodpad.buffer.search_buffer_cached(s.tabs[idx].buf, s.inc_search_query, opts, s.settings.max_search_hits)
+    let total = res.hits.len()
+    s.inc_search_match_total = total
+    if total == 0u64 {
+        s.inc_search_match_idx = 0u64
+        s.inc_search_not_found = true
+        s.tabs[idx].find_hits.clear()
+        refresh_active_highlights(mut s)
+        return
+    }
+    s.inc_search_not_found = false
+    let chosen: u64 = 0u64
+    if jump_mode == 0 {
+        // Jump from saved origin cursor (live typing)
+        chosen = for i in 0u64..total {
+            if res.hits[i].start >= s.inc_search_origin_cursor { break i }
+        } else {
+            0u64
+        }
+    } else if jump_mode > 0 {
+        chosen = (s.inc_search_match_idx + 1u64) % total
+    } else {
+        chosen = (s.inc_search_match_idx + total - 1u64) % total
+    }
+    s.inc_search_match_idx = chosen
+    let hit = res.hits[chosen]
+    if s.inc_search_highlight_all {
+        s.tabs[idx].find_hits = move res.hits
+        s.tabs[idx].find_active_idx = chosen
+    } else {
+        s.tabs[idx].find_hits = [hit]
+        s.tabs[idx].find_active_idx = 0u64
+    }
+    s.tabs[idx].anchor = hit.start
+    s.tabs[idx].cursor = hit.end
+    let (hln, hcol) = s.tabs[idx].buf.offset_to_line_col(hit.end)
+    s.tabs[idx].preferred_col = hcol
+    if bloodpad.folding.unfold_containing(mut s.tabs[idx].folded_starts, s.tabs[idx].fold_ranges.view_of(), hln) {
+        s.tabs[idx].fold_hidden = bloodpad.folding.build_hidden_spans(s.tabs[idx].fold_ranges.view_of(), s.tabs[idx].folded_starts.view_of())
+    }
+    ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+    refresh_active_highlights(mut s)
+}
+
+/// Tokenizes visible lines for the right-hand Split View pane so both panes render 60 FPS syntax independently.
+pub fn refresh_split_highlights(mut s: bloodpad.model.EditorState) {
+    if !s.split_open || s.tabs.is_empty() {
+        s.split_hl_lines.clear()
+        return
+    }
+    if s.split_tab >= s.tabs.len() {
+        s.split_tab = s.tabs.len() - 1u64
+    }
+    let idx = s.split_tab
+    let g_idx = if s.tabs[idx].grammar_idx < s.grammars.len() { s.tabs[idx].grammar_idx } else { 0u64 }
+    if s.grammars.is_empty() { return }
+    let total = s.tabs[idx].buf.total_lines
+    let first = if s.split_scroll_line < total { s.split_scroll_line } else { if total > 0u64 { total - 1u64 } else { 0u64 } }
+    s.split_scroll_line = first
+    let want_count = s.viewport_rows + 4u64
+    let end_line = if first + want_count < total { first + want_count } else { total }
+    let is_multiline = grammar_has_multiline(s.grammars[g_idx])
+    let warm_lines: u64 = if is_multiline { 32u64 } else { 0u64 }
+    let warm_start = if first > warm_lines { first - warm_lines } else { 0u64 }
+    let batch_n = if end_line > warm_start { end_line - warm_start } else { 0u64 }
+    let batch = s.tabs[idx].buf.read_lines_batch(warm_start, batch_n)
+    let st = bloodpad.textmate.LineState.initial()
+    let cached: Vec<bloodpad.model.CachedHighlightLine> = Vec.with_capacity(if end_line > first { end_line - first } else { 0u64 })
+    for bi in 0u64..batch.len() {
+        let ln = warm_start + bi
+        let b_start = batch[bi].0
+        let txt = batch[bi].1.clone()
+        if ln < first {
+            let (_, next_st) = bloodpad.textmate.tokenize_line(s.grammars[g_idx], txt, st)
+            st = move next_st
+        } else {
+            let (spans, next_st) = bloodpad.textmate.tokenize_line(s.grammars[g_idx], txt, st)
+            st = move next_st
+            cached.push(bloodpad.model.CachedHighlightLine {
+                line_idx: ln
+                byte_start: b_start
+                text: move txt
+                spans: move spans
+            })
+        }
+    }
+    s.split_hl_lines = move cached
+}
+
+/// Host-side synchronization: prefetches paged file blocks for the visible viewport and runs
+/// streaming search over large paged files. Called from the host event loop / CLI / tests.
+pub fn sync_host_buffers(mut s: bloodpad.model.EditorState) needs { std.sys.Fs } {
+    if s.tabs.len() == 0u64 || s.active_tab >= s.tabs.len() { return }
+    let idx = s.active_tab
+    let need_refresh = !s.tabs[idx].hl_valid
+    if s.tabs[idx].needs_prefetch {
+        let warm_start = if s.tabs[idx].scroll_line > 64u64 { s.tabs[idx].scroll_line - 64u64 } else { 0u64 }
+        let fetched = s.tabs[idx].buf.prefetch_viewport(warm_start, s.viewport_rows + 80u64)
+        s.tabs[idx].needs_prefetch = false
+        if s.tabs[idx].pending_goto_line is .Some(target_ln) {
+            let off = s.tabs[idx].buf.line_col_to_offset(target_ln, s.tabs[idx].pending_goto_col)
+            s.tabs[idx].cursor = off
+            s.tabs[idx].anchor = off
+            s.tabs[idx].preferred_col = s.tabs[idx].pending_goto_col
+            s.tabs[idx].pending_goto_line = .None
+            s.tabs[idx].hl_valid = false
+            need_refresh = true
+        } else if fetched {
+            s.tabs[idx].hl_valid = false
+            need_refresh = true
+        } else if s.tabs[idx].hl_first_line != s.tabs[idx].scroll_line {
+            need_refresh = true
+        }
+    }
+    if s.tabs[idx].needs_paged_search {
+        let res = bloodpad.buffer.search_buffer(
+            mut s.tabs[idx].buf,
+            s.find_query,
+            s.find_opts,
+            s.settings.max_search_hits,
+        )
+        s.tabs[idx].find_hits = move res.hits
+        s.tabs[idx].find_truncated = res.truncated
+        s.tabs[idx].find_error = res.error
+        s.tabs[idx].find_active_idx = 0u64
+        s.tabs[idx].needs_paged_search = false
+        if s.tabs[idx].find_hits.len() > 0u64 {
+            let hit = s.tabs[idx].find_hits[0]
+            s.tabs[idx].anchor = hit.start
+            s.tabs[idx].cursor = hit.end
+            ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows)
+            if s.tabs[idx].needs_prefetch {
+                let ws = if s.tabs[idx].scroll_line > 64u64 { s.tabs[idx].scroll_line - 64u64 } else { 0u64 }
+                let _ = s.tabs[idx].buf.prefetch_viewport(ws, s.viewport_rows + 80u64)
+                s.tabs[idx].needs_prefetch = false
+            }
+            s.tabs[idx].hl_valid = false
+        }
+        need_refresh = true
+    }
+    if need_refresh {
+        refresh_active_highlights(mut s)
+    }
+}
+
+/// Re-runs search for the active tab (immediately for in-memory buffers, deferred to host for paged files).
+priv fn recompute_search(mut s: bloodpad.model.EditorState) {
+    if s.tabs.len() == 0u64 || s.active_tab >= s.tabs.len() { return }
+    let idx = s.active_tab
+    if s.find_query.is_empty() {
+        s.tabs[idx].find_hits.clear()
+        s.tabs[idx].find_truncated = false
+        s.tabs[idx].find_error = ""
+        s.tabs[idx].find_active_idx = 0u64
+        s.tabs[idx].needs_paged_search = false
+        return
+    }
+    if s.tabs[idx].buf.is_paged() {
+        s.tabs[idx].needs_paged_search = true
+        return
+    }
+    let res = bloodpad.buffer.search_buffer_cached(
+        s.tabs[idx].buf,
+        s.find_query,
+        s.find_opts,
+        s.settings.max_search_hits,
+    )
+    s.tabs[idx].find_hits = move res.hits
+    s.tabs[idx].find_truncated = res.truncated
+    s.tabs[idx].find_error = res.error
+    s.tabs[idx].find_active_idx = 0u64
+}
+
+/// Jumps cursor and viewport to the `hit_idx`-th search match.
+priv fn jump_to_hit(mut tab: bloodpad.model.TabDoc, hit_idx: u64, viewport_rows: u64) {
+    if hit_idx >= tab.find_hits.len() { return }
+    let h = tab.find_hits[hit_idx]
+    tab.find_active_idx = hit_idx
+    tab.anchor = h.start
+    tab.cursor = h.end
+    let (_, c) = tab.buf.offset_to_line_col(tab.cursor)
+    tab.preferred_col = c
+    ensure_cursor_visible(mut tab, viewport_rows)
+}
+
+/// Returns the comment prefix for a grammar scope (used by `Cmd+/` ToggleLineComment).
+priv fn comment_prefix_for_scope(scope: str) -> str {
+    if scope.starts_with("source.python") || scope.starts_with("text.log") {
+        "# "
+    } else if scope.starts_with("text.html.markdown") {
+        "> "
+    } else {
+        "// "
+    }
+}
+
+/// Moves backward by one UTF-8 scalar boundary in the buffer.
+priv fn prev_utf8_offset(buf: bloodpad.buffer.TextBuffer, off: u64) -> u64 {
+    if off == 0u64 { return 0u64 }
+    let back = if off >= 4u64 { 4u64 } else { off }
+    let chunk = buf.read_range_cached(off - back, back)
+    let k = chunk.len()
+    if k == 0u64 { return off - 1u64 }
+    k -= 1u64
+    // Step over UTF-8 continuation bytes (10xxxxxx).
+    while k > 0u64 && (chunk[k] & 0xC0u8) == 0x80u8 {
+        k -= 1u64
+    }
+    // Step over \r\n pair atomically when moving back across CRLF.
+    if k > 0u64 && chunk[k] == 10u8 && chunk[k - 1u64] == 13u8 {
+        k -= 1u64
+    }
+    (off - back) + k
+}
+
+/// Moves forward by one UTF-8 scalar boundary in the buffer.
+priv fn next_utf8_offset(buf: bloodpad.buffer.TextBuffer, off: u64) -> u64 {
+    if off >= buf.total_bytes { return buf.total_bytes }
+    let avail = buf.total_bytes - off
+    let take = if avail >= 4u64 { 4u64 } else { avail }
+    let chunk = buf.read_range_cached(off, take)
+    if chunk.len() == 0u64 { return off }
+    let b0 = chunk[0]
+    if b0 == 13u8 && chunk.len() >= 2u64 && chunk[1] == 10u8 {
+        return off + 2u64
+    }
+    let step: u64 = if b0 < 0x80u8 {
+        1u64
+    } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+        2u64
+    } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+        3u64
+    } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+        4u64
+    } else {
+        1u64
+    }
+    if off + step > buf.total_bytes { buf.total_bytes } else { off + step }
+}
+
+/// Checks if a byte belongs to an identifier/word (for double-click word selection).
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// Records a file path in the MRU recent-files list (capped at 12).
+priv fn push_recent_file(mut s: bloodpad.model.EditorState, path: str) {
+    if path.is_empty() { return }
+    let next: Vec<str> = [path.clone()]
+    for i in 0u64..s.recent_files.len() {
+        if s.recent_files[i] != path && next.len() < 12u64 {
+            next.push(s.recent_files[i].clone())
+        }
+    }
+    s.recent_files = move next
+}
+
+/// Saves a lightweight snapshot of a closing tab for `Reopen Closed Tab (Cmd+Shift+T)`.
+priv fn remember_closed_tab(mut s: bloodpad.model.EditorState, tab: bloodpad.model.TabDoc) {
+    let content = if !tab.buf.is_paged() && tab.buf.total_bytes <= 262_144u64 {
+        let raw = tab.buf.read_range_cached(0u64, tab.buf.total_bytes)
+        bloodpad.buffer.bytes_to_utf8_lossy(raw.view_of())
+    } else {
+        ""
+    }
+    if s.closed_tabs.len() >= 12u64 {
+        let trimmed: Vec<bloodpad.model.ClosedTabInfo> = []
+        for i in 1u64..s.closed_tabs.len() {
+            trimmed.push(bloodpad.model.ClosedTabInfo {
+                title: s.closed_tabs[i].title.clone()
+                path: s.closed_tabs[i].path.clone()
+                content: s.closed_tabs[i].content.clone()
+                grammar_idx: s.closed_tabs[i].grammar_idx
+            })
+        }
+        s.closed_tabs = move trimmed
+    }
+    s.closed_tabs.push(bloodpad.model.ClosedTabInfo {
+        title: tab.title.clone()
+        path: tab.path.clone()
+        content: move content
+        grammar_idx: tab.grammar_idx
+    })
+}
+
+/// Picks the smallest unused `"untitled-N.txt"` title starting at `1`.
+priv fn next_untitled_title(tabs: [bloodpad.model.TabDoc]) -> str {
+    let n: u64 = 1u64
+    loop {
+        let cand = "untitled-$n.txt"
+        let used = for i in 0u64..tabs.len() {
+            if tabs[i].title == cand { break true }
+        } else {
+            false
+        }
+        if !used { return cand }
+        n += 1u64
+    }
+}
+
+/// Returns `true` when `tab` is an already-empty, unmodified untitled scratchpad tab.
+priv fn is_empty_clean_untitled(tab: bloodpad.model.TabDoc) -> bool {
+    tab.path.is_empty() && !tab.buf.dirty && tab.buf.total_bytes == 0u64
+}
+
+/// Polls one file-backed tab for external disk changes or incremental Live Tail (`tail -f`) appends.
+/// Returns `true` if the tab changed and the UI should re-render.
+pub fn poll_tab_external_and_tail(
+    mut s: bloodpad.model.EditorState,
+    idx: u64,
+    is_tail_tick: bool,
+) -> bool needs { std.sys.Fs } {
+    if idx >= s.tabs.len() { return false }
+    let path = s.tabs[idx].path.clone()
+    if path.is_empty() { return false }
+
+    // Seed initial stamp without triggering a spurious alert on newly opened/restored tabs.
+    if !s.tabs[idx].disk_stamp.exists {
+        s.tabs[idx].disk_stamp = bloodpad.watch.stat_file(path)
+        return false
+    }
+
+    let threshold = s.settings.paged_threshold_mb * 1_048_576u64
+
+    if s.tabs[idx].tail_mode {
+        if !is_tail_tick { return false }
+        let res = bloodpad.watch.poll_tail_buffer(
+            mut s.tabs[idx].buf,
+            path,
+            mut s.tabs[idx].disk_stamp,
+            threshold,
+        )
+        match res {
+            .Ok(.Unchanged) => false
+            .Ok(.Appended { added_bytes, added_lines }) => {
+                s.tabs[idx].external_changed = false
+                s.tabs[idx].hl_valid = false
+                let total = s.tabs[idx].buf.total_lines
+                let rows = if s.viewport_rows > 2u64 { s.viewport_rows } else { 20u64 }
+                if s.tabs[idx].tail_pinned {
+                    s.tabs[idx].scroll_line = if total > rows { total - rows } else { 0u64 }
+                    let end_off = s.tabs[idx].buf.total_bytes
+                    s.tabs[idx].cursor = end_off
+                    s.tabs[idx].anchor = end_off
+                }
+                if s.tabs[idx].buf.is_paged() {
+                    s.tabs[idx].needs_prefetch = true
+                }
+                if idx == s.active_tab {
+                    sync_host_buffers(mut s)
+                    refresh_active_highlights(mut s)
+                }
+                s.status_toast = "Tail +${added_lines} line(s) (+${format_byte_size(added_bytes)})"
+                true
+            }
+            .Ok(.Reloaded) => {
+                s.tabs[idx].external_changed = false
+                s.tabs[idx].hl_valid = false
+                let total = s.tabs[idx].buf.total_lines
+                let rows = if s.viewport_rows > 2u64 { s.viewport_rows } else { 20u64 }
+                let max_off = s.tabs[idx].buf.total_bytes
+                if s.tabs[idx].tail_pinned {
+                    s.tabs[idx].scroll_line = if total > rows { total - rows } else { 0u64 }
+                    s.tabs[idx].cursor = max_off
+                    s.tabs[idx].anchor = max_off
+                } else {
+                    if s.tabs[idx].cursor > max_off { s.tabs[idx].cursor = max_off }
+                    if s.tabs[idx].anchor > max_off { s.tabs[idx].anchor = max_off }
+                    let max_ln = if total > 0u64 { total - 1u64 } else { 0u64 }
+                    if s.tabs[idx].scroll_line > max_ln { s.tabs[idx].scroll_line = max_ln }
+                }
+                if s.tabs[idx].buf.is_paged() {
+                    s.tabs[idx].needs_prefetch = true
+                }
+                if idx == s.active_tab {
+                    sync_host_buffers(mut s)
+                    refresh_active_highlights(mut s)
+                }
+                s.status_toast = "Tail reloaded ${s.tabs[idx].title}"
+                true
+            }
+            .Err(_) => false
+        }
+    } else {
+        if is_tail_tick { return false }
+        let cur = bloodpad.watch.stat_file(path)
+        if !bloodpad.watch.stamp_changed(s.tabs[idx].disk_stamp, cur) {
+            return false
+        }
+        s.tabs[idx].disk_stamp = cur
+        if !s.tabs[idx].buf.dirty && s.settings.auto_reload_external {
+            let opened: Option<bloodpad.buffer.TextBuffer> = try {
+                .Some(bloodpad.buffer.TextBuffer.open_file_with_threshold(path, threshold)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if move opened is .Some(nbuf) {
+                let is_pg = nbuf.is_paged()
+                s.tabs[idx].buf = move nbuf
+                let max_off = s.tabs[idx].buf.total_bytes
+                let max_ln = if s.tabs[idx].buf.total_lines > 0u64 { s.tabs[idx].buf.total_lines - 1u64 } else { 0u64 }
+                if s.tabs[idx].cursor > max_off { s.tabs[idx].cursor = max_off }
+                if s.tabs[idx].anchor > max_off { s.tabs[idx].anchor = max_off }
+                if s.tabs[idx].scroll_line > max_ln { s.tabs[idx].scroll_line = max_ln }
+                s.tabs[idx].external_changed = false
+                s.tabs[idx].needs_prefetch = is_pg
+                s.tabs[idx].hl_valid = false
+                if idx == s.active_tab {
+                    sync_host_buffers(mut s)
+                    refresh_active_highlights(mut s)
+                }
+                s.status_toast = "Auto-reloaded ${s.tabs[idx].title} (changed on disk)"
+                return true
+            }
+            return false
+        }
+        s.tabs[idx].external_changed = true
+        s.status_toast = "${s.tabs[idx].title} changed on disk"
+        true
+    }
+}

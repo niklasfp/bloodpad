@@ -1,0 +1,136 @@
+/// Tests for per-machine `perf-history.json` isolation, baseline pinning, deltas, and SVG chart rendering.
+namespace bloodpad.perf_report_tests
+
+test "perf report time-series history isolates machines, pins baseline, deduplicates same commit, tracks deltas, and renders SVG charts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_perf_hist") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let hpath = std.path.join(tmp.path(), "perf-history.json")
+        let hist = bloodpad.perf_report.load_history(hpath)
+        assert hist.machines.is_empty()
+
+        let m2_id = "macos:apple-m2-pro:12c:32gb"
+        let m2_lbl = "Apple M2 Pro (12 cores, 32 GiB, macOS)"
+        let linux_id = "linux:amd-epyc:16c:64gb"
+        let linux_lbl = "AMD EPYC (16 cores, 64 GiB, Linux)"
+
+        // 1. First snapshot on Apple M2 Pro automatically pins both machine baseline and primary_machine_id
+        let mi0 = bloodpad.perf_report.record_history_snapshot(mut hist, m2_id, m2_lbl, bloodpad.perf_report.PerfSnapshot {
+            label: "Tier 1 Baseline"
+            timestamp: "2026-12-28 09:00 UTC"
+            git_sha: "f34c4f1"
+            toolchain: "blood 0.0.25"
+            cold_ttfr_us: 95_000u64
+            warm_ttfr_us: 21_500u64
+            mem_100mb_fp_bytes: 33_554_432u64
+            gpu_session_fp_bytes: 102_760_448u64
+            exe_bytes: 4_063_370u64
+            src_bytes: 1_100_454u64
+            code_frame_us: 3100u64
+            scroll_50mb_us: 3500u64
+            aurora_frame_us: 5000u64
+            syntax_lps: 320_000u64
+            piece_seq_ns: 39u64
+        }, true)
+        assert mi0 == 0u64
+        assert hist.primary_machine_id == m2_id
+        assert hist.machines[0].runs.len() == 1u64
+        assert hist.machines[0].baseline_idx == 0u64
+        assert hist.machines[0].runs[0].is_baseline
+
+        // 2. Re-running on exact same (machine, label, git_sha) updates in place instead of duplicating
+        let _ = bloodpad.perf_report.record_history_snapshot(mut hist, m2_id, m2_lbl, bloodpad.perf_report.PerfSnapshot {
+            label: "Tier 1 Baseline"
+            timestamp: "2026-12-28 09:05 UTC"
+            git_sha: "f34c4f1"
+            toolchain: "blood 0.0.25"
+            cold_ttfr_us: 94_000u64
+            warm_ttfr_us: 21_000u64
+            mem_100mb_fp_bytes: 33_554_432u64
+            gpu_session_fp_bytes: 102_760_448u64
+            exe_bytes: 4_063_370u64
+            src_bytes: 1_100_454u64
+            code_frame_us: 3000u64
+            scroll_50mb_us: 3450u64
+            aurora_frame_us: 4950u64
+            syntax_lps: 325_000u64
+            piece_seq_ns: 39u64
+        }, false)
+        assert hist.machines[0].runs.len() == 1u64
+        assert hist.machines[0].runs[0].cold_ttfr_us == 94_000u64
+        assert hist.machines[0].runs[0].is_baseline
+
+        // 3. New commit on Apple M2 Pro appends to M2 series
+        let _ = bloodpad.perf_report.record_history_snapshot(mut hist, m2_id, m2_lbl, bloodpad.perf_report.PerfSnapshot {
+            label: "Tier 2 Split"
+            timestamp: "2026-12-29 10:00 UTC"
+            git_sha: "a1b2c3d"
+            toolchain: "blood 0.0.25"
+            cold_ttfr_us: 84_600u64
+            warm_ttfr_us: 20_000u64
+            mem_100mb_fp_bytes: 33_554_432u64
+            gpu_session_fp_bytes: 104_857_600u64
+            exe_bytes: 4_299_161u64
+            src_bytes: 1_200_000u64
+            code_frame_us: 2950u64
+            scroll_50mb_us: 3400u64
+            aurora_frame_us: 4900u64
+            syntax_lps: 340_000u64
+            piece_seq_ns: 38u64
+        }, false)
+        assert hist.machines[0].runs.len() == 2u64
+
+        // 4. Different machine goes into an isolated bucket — NEVER pollutes Apple M2 Pro series!
+        let mi1 = bloodpad.perf_report.record_history_snapshot(mut hist, linux_id, linux_lbl, bloodpad.perf_report.PerfSnapshot {
+            label: "Linux CI"
+            timestamp: "2026-12-29 11:00 UTC"
+            git_sha: "a1b2c3d"
+            toolchain: "blood 0.0.25"
+            cold_ttfr_us: 150_000u64
+            warm_ttfr_us: 30_000u64
+            mem_100mb_fp_bytes: 40_000_000u64
+            gpu_session_fp_bytes: 120_000_000u64
+            exe_bytes: 4_500_000u64
+            src_bytes: 1_200_000u64
+            code_frame_us: 4200u64
+            scroll_50mb_us: 4800u64
+            aurora_frame_us: 6500u64
+            syntax_lps: 250_000u64
+            piece_seq_ns: 45u64
+        }, false)
+        assert mi1 == 1u64
+        assert hist.machines.len() == 2u64
+        assert hist.machines[0].runs.len() == 2u64
+        assert hist.machines[1].runs.len() == 1u64
+        assert hist.primary_machine_id == m2_id
+
+        assert bloodpad.perf_report.save_history(hpath, hist)
+        let loaded = bloodpad.perf_report.load_history(hpath)
+        assert loaded.machines.len() == 2u64
+        assert loaded.machines[0].runs[0].label == "Tier 1 Baseline"
+        assert loaded.machines[0].runs[1].label == "Tier 2 Split"
+        assert loaded.machines[1].runs[0].label == "Linux CI"
+
+        let (dt_ok, cls_ok) = bloodpad.perf_report.format_delta_pct(84_600u64, 94_000u64, true)
+        assert dt_ok == "−10.0%" && cls_ok == "ok"
+        let (dt_reg, cls_reg) = bloodpad.perf_report.format_delta_pct(103_400u64, 94_000u64, true)
+        assert dt_reg == "+10.0%" && cls_reg == "reg"
+
+        let html = std.bytes.Bytes.with_capacity(4096u64)
+        bloodpad.perf_report.push_timeseries_section(mut html, loaded, 0u64)
+        let html_s = bloodpad.buffer.bytes_to_utf8_lossy(html.view_of())
+        assert html_s.contains("Performance Time Series")
+        assert html_s.contains("Primary Reference Machine")
+        assert html_s.contains("<polyline")
+        assert html_s.contains("Tier 1 Baseline")
+        assert html_s.contains("Tier 2 Split")
+        assert html_s.contains("Other recorded hardware profiles")
+    }
+}

@@ -1,0 +1,527 @@
+/// Native OS bridge (`MacMenuSys`), system font catalog, menu enablement, and host font sync.
+namespace bloodpad.gui
+
+/// Native macOS AppKit system menu bar & OS font catalog bridge (`src/native/macos_menu.c`).
+/// Compiles to no-op stubs on Linux, Windows, and zero-GPU TUI builds.
+pub extern service MacMenuSys {
+    fn install(host_handle: u64) -> u32 = "bloodpad_macos_menu_install"
+    fn poll() -> u32 = "bloodpad_macos_menu_poll"
+    fn poll_drop(mut out: [u8]) -> u64 = "bloodpad_macos_menu_poll_drop"
+    fn poll_rclick() -> u64 = "bloodpad_macos_menu_poll_rclick"
+    fn set_check(tag: u32, checked: u32) = "bloodpad_macos_menu_set_check"
+    fn set_enabled(tag: u32, enabled: u32) = "bloodpad_macos_menu_set_enabled"
+    fn set_languages(names: [u8]) = "bloodpad_macos_menu_set_languages"
+    fn set_recents(names: [u8]) = "bloodpad_macos_menu_set_recents"
+    fn chrome_metrics() -> u64 = "bloodpad_macos_menu_chrome_metrics"
+    fn list_fonts(mut out: [u8]) -> u64 = "bloodpad_sys_list_fonts"
+}
+
+/// Handles a file dropped onto the BloodPad window from Finder / OS file manager:
+/// - `.tmLanguage.json` / `.tmLanguage` grammar files are installed into the pluggable grammars folder & loaded immediately.
+/// - Any source/text/log file is opened in a tab (using 64 KiB paged mode for large files) or focused if already open.
+pub fn handle_dropped_file(mut state: bloodpad.model.EditorState, path: str) -> bool
+    needs { std.sys.Fs, std.sys.Env }
+{
+    if path.is_empty() { return false }
+    let lower = path.lower()
+    if lower.ends_with(".tmlanguage.json") || lower.ends_with(".tmlanguage") {
+        let raw_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        if raw_opt is .Some(raw) {
+            match bloodpad.config.parse_any_tmlanguage(raw) {
+                .Ok((g, _)) => {
+                    let saved = match bloodpad.config.install_grammar_file(path) {
+                        .Ok(_) => " (saved to grammars folder)"
+                        .Err(_) => ""
+                    }
+                    let gn = g.name.clone()
+                    let gr = g.compiled_rules
+                    bloodpad.state.reduce(mut state, .GrammarLoaded { grammar: move g })
+                    bloodpad.state.reduce(mut state, .SetToast { text: "Installed & loaded $gn ($gr rules)$saved" })
+                    return true
+                }
+                .Err(e) => {
+                    bloodpad.state.reduce(mut state, .SetToast { text: "Dropped grammar error: $e" })
+                    return false
+                }
+            }
+        }
+        return false
+    }
+
+    // If this exact path is already open in a tab, focus it instead of opening a duplicate.
+    for ti in 0u64..state.tabs.len() {
+        if state.tabs[ti].path == path {
+            bloodpad.state.reduce(mut state, .SelectTab { idx: ti })
+            bloodpad.state.reduce(mut state, .SetToast { text: "Switched to ${state.tabs[ti].title}" })
+            return true
+        }
+    }
+
+    let thresh = state.settings.paged_threshold_mb * 1_048_576u64
+    let opened: Result<bloodpad.buffer.TextBuffer, str> = try {
+        let b = bloodpad.buffer.TextBuffer.open_file_with_threshold(path, thresh)?
+        Result.Ok(move b)
+    } catch {
+        std.sys.IoError { .. } => Result.Err("Could not open dropped file: ${bloodpad.state.basename_of(path)}")
+    }
+    match move opened {
+        .Ok(buf) => {
+            bloodpad.state.reduce(mut state, .OpenFileLoaded {
+                title: bloodpad.state.basename_of(path)
+                path: path.clone()
+                buf: move buf
+            })
+            bloodpad.state.sync_host_buffers(mut state)
+            true
+        }
+        .Err(err) => {
+            bloodpad.state.reduce(mut state, .SetToast { text: err })
+            false
+        }
+    }
+}
+
+/// Populates `s.system_fonts` from the native OS font catalog (`NSFontManager` on macOS),
+/// falling back to common cross-platform coding font families on hosts without native enumeration.
+pub fn load_system_fonts(mut s: bloodpad.model.EditorState) needs { MacMenuSys } {
+    let raw_buf = Vec.filled<u8>(65536u64, 0u8)
+    let slice = raw_buf.items.slice_mut(0u64, 65536u64)
+    let n = MacMenuSys.list_fonts(mut slice)
+    let out: Vec<bloodpad.model.SystemFontEntry> = []
+    if n > 0u64 {
+        let clamped = if n > 65536u64 { 65536u64 } else { n }
+        let bytes_v = raw_buf.view_of()
+        let text = bloodpad.buffer.bytes_to_utf8_lossy(bytes_v[0u64..clamped])
+        let lines = text.lines()
+        for i in 0u64..lines.len() {
+            let ln = lines[i]
+            if ln.len() < 3u64 || ln.byte(1u64) != '\t' { continue }
+            let is_mono = ln.byte(0u64) == '1'
+            let fam_v: view str = ln[2u64..ln.len()]
+            let fam = fam_v.to_owned().trim()
+            if !fam.is_empty() {
+                out.push(bloodpad.model.SystemFontEntry { family: move fam, is_mono })
+            }
+        }
+    }
+    if out.len() == 0u64 {
+        let fallback: Vec<str> = [
+            "Menlo", "Monaco", "PT Mono", "SF Mono", "Courier New",
+            "Fira Code", "JetBrains Mono", "Cascadia Code", "Consolas",
+            "DejaVu Sans Mono", "Liberation Mono", "Ubuntu Mono", "Iosevka",
+        ]
+        for i in 0u64..fallback.len() {
+            out.push(bloodpad.model.SystemFontEntry { family: fallback[i].clone(), is_mono: true })
+        }
+    }
+    s.system_fonts = move out
+}
+
+priv fn show_in_window_menu(s: bloodpad.model.EditorState) -> bool {
+    !std.os.macos() || s.force_in_window_menu
+}
+
+/// Returns `true` when the active tab has a non-empty primary or multi-cursor selection.
+priv fn active_has_selection(s: bloodpad.model.EditorState) -> bool {
+    if s.tabs.is_empty() || s.active_tab >= s.tabs.len() { return false }
+    let tab = s.tabs[s.active_tab]
+    if tab.cursor != tab.anchor { return true }
+    for ci in 0u64..tab.extra_carets.len() {
+        if tab.extra_carets[ci].cursor != tab.extra_carets[ci].anchor {
+            return true
+        }
+    }
+    false
+}
+
+/// Single source of truth for whether a menu command tag is valid/enabled in the current context:
+/// - Disables all document-dependent actions when no document tab is open (Home page).
+/// - Disables selection-dependent actions (`Cut`, `Copy`, `Convert Case`) when no text is selected.
+/// - Disables `Undo`/`Redo` when respective stacks are empty, bookmark nav/batch ops when no bookmarks exist,
+///   `Clear Extra Carets` when single-caret, `Clear All Pens` when no pen is active, and macro playback/save
+///   when no macro has been recorded yet.
+/// - Disables file-backed actions (`Reload`, `Reveal`, `Trash`, `Tail -f`) on unsaved untitled tabs.
+/// - Disables mutating edit/case/line/macro-play actions on Read-Only tabs.
+/// - Disables code-folding commands when `settings.code_folding == false`.
+pub fn is_menu_tag_enabled(s: bloodpad.model.EditorState, tag: u32) -> bool {
+    let has_doc = !s.tabs.is_empty() && s.active_tab < s.tabs.len()
+    let has_file = has_doc && !s.tabs[s.active_tab].path.is_empty()
+    let is_paged = has_doc && s.tabs[s.active_tab].buf.is_paged()
+    let has_text = has_doc && s.tabs[s.active_tab].buf.total_bytes > 0u64
+    let multi_line = has_doc && s.tabs[s.active_tab].buf.total_lines > 1u64
+    let can_edit = has_doc && !s.tabs[s.active_tab].read_only
+    let can_edit_mem = can_edit && !is_paged
+    let has_sel = active_has_selection(s)
+    let (cur_ln, _) = if has_doc {
+        s.tabs[s.active_tab].buf.offset_to_line_col(s.tabs[s.active_tab].cursor)
+    } else {
+        (0u64, 0u64)
+    }
+    let can_move_up = can_edit && cur_ln > 0u64
+    let can_move_dn = can_edit && (cur_ln + 1u64 < s.tabs[s.active_tab].buf.total_lines)
+    let has_undo = can_edit && !s.tabs[s.active_tab].buf.undo_stack.is_empty()
+    let has_redo = can_edit && !s.tabs[s.active_tab].buf.redo_stack.is_empty()
+    let has_bms = has_doc && !s.tabs[s.active_tab].bookmarks.is_empty()
+    let has_extra = has_doc && !s.tabs[s.active_tab].extra_carets.is_empty()
+    let has_pen = for pi in 0u64..s.pens.len() {
+        if !s.pens[pi].is_empty() { break true }
+    } else {
+        false
+    }
+    let has_query = has_doc && !s.find_query.is_empty()
+    let has_macro = !s.macro_last_lua.is_empty() && !s.macro_recording
+    let can_fold = has_doc && s.settings.code_folding
+    let has_folds = can_fold && !s.tabs[s.active_tab].fold_ranges.is_empty()
+    let has_folded = can_fold && !s.tabs[s.active_tab].folded_starts.is_empty()
+    let has_ws = !s.workspace.root_path.is_empty()
+    match tag {
+        // App-level & global preferences — always enabled
+        1u32 | 2u32 | 10u32 | 11u32 | 21u32 | 22u32 | 79u32 | 80u32 | 81u32 | 82u32 | 83u32 | 84u32 | 85u32 | 86u32 | 87u32 | 88u32 | 90u32 | 119u32 | 120u32 | 148u32 | 150u32 | 171u32 | 180u32 => true
+        t if t >= 100u32 && t <= 112u32 => true
+        t if t >= 500u32 && t <= 519u32 => true
+        // Context-conditional global & tab-count actions
+        12u32 => !s.closed_tabs.is_empty()
+        19u32 => s.tabs.len() > 1u64
+        181u32 => has_ws
+        // File-backed document required
+        16u32 | 17u32 | 158u32 | 169u32 => has_file
+        // Save requires editable open doc (Save As always available for any open doc)
+        13u32 => can_edit
+        // Undo / Redo require non-empty stacks
+        30u32 => has_undo
+        31u32 => has_redo
+        // Selection-dependent Edit commands (`Cut`, `Copy`, `Convert Case` items & submenu)
+        32u32 => can_edit && has_sel
+        33u32 => has_doc && has_sel
+        t if (t >= 130u32 && t <= 133u32) || t == 530u32 => can_edit_mem && has_sel
+        // Line movement boundaries
+        37u32 => can_move_up
+        38u32 => can_move_dn
+        // Select All / Find-dependent / Extra carets / Bookmarks / Pens / Macro / Split Sync
+        50u32 => has_text
+        160u32 => has_extra
+        55u32 | 56u32 | 57u32 | 143u32 => has_bms
+        144u32 | 145u32 | 146u32 => can_edit_mem && has_bms
+        65u32 => has_doc && has_pen
+        72u32 | 73u32 | 149u32 => has_query
+        163u32 | 164u32 => has_doc && s.split_open
+        172u32 => s.macro_recording || can_edit_mem
+        173u32 | 174u32 => can_edit_mem && has_macro
+        175u32 | 176u32 => has_macro
+        177u32 => can_edit_mem && has_text
+        // Line Operations & Trim & EOL conversion (require in-memory editable doc)
+        42u32 => can_edit_mem && has_text
+        44u32 | 45u32 => can_edit_mem
+        43u32 | 531u32 => can_edit_mem && multi_line
+        t if t >= 134u32 && t <= 142u32 => can_edit_mem && multi_line
+        // Other mutating document edits (require open editable tab)
+        34u32 | 35u32 | 36u32 | 39u32 | 40u32 | 41u32 => can_edit
+        // Code folding (requires open doc AND settings.code_folding enabled AND relevant ranges)
+        151u32 | 535u32 => can_fold
+        152u32 | 154u32 | 155u32 | 156u32 | 157u32 => has_folds
+        153u32 => has_folded
+        // Open document required (read or doc-level action)
+        14u32 | 15u32 | 18u32 | 20u32 | 89u32 | 147u32 | 159u32 | 161u32 | 162u32 | 165u32 | 166u32 | 167u32 | 168u32 | 170u32 | 178u32 | 179u32 | 532u32 | 533u32 | 534u32 => has_doc
+        51u32 | 52u32 | 53u32 | 54u32 => has_doc
+        t if t >= 60u32 && t <= 64u32 => has_doc
+        70u32 | 71u32 | 74u32 | 75u32 | 76u32 | 77u32 | 78u32 => has_doc
+        t if t >= 200u32 && t <= 455u32 => has_doc
+        _ => false
+    }
+}
+
+pub fn map_macos_menu_cmd(cmd: u32, s: bloodpad.model.EditorState) -> Option<bloodpad.model.Msg> {
+    let active_tab = s.active_tab
+    match cmd {
+        1u32 => .Some(.OpenSettings)
+        2u32 => .Some(.OpenAbout)
+        10u32 => .Some(.NewTab)
+        11u32 => .Some(.RequestOpenFile)
+        12u32 => .Some(.ReopenClosedTab)
+        13u32 => .Some(.RequestSave)
+        14u32 => .Some(.RequestSaveAs)
+        15u32 => .Some(.RequestSaveAll)
+        16u32 => .Some(.RequestReload)
+        17u32 => .Some(.RequestRevealInFinder)
+        18u32 => .Some(.CloseTab { idx: active_tab })
+        19u32 => .Some(.CloseOtherTabs)
+        20u32 => .Some(.CloseAllTabs)
+        21u32 => .Some(.RequestGenerateLargeDemo)
+        22u32 => .Some(.RequestDiscardSession)
+        30u32 => .Some(.Undo)
+        31u32 => .Some(.Redo)
+        32u32 => .Some(.RequestCut)
+        33u32 => .Some(.RequestCopy)
+        34u32 => .Some(.RequestPaste)
+        35u32 => .Some(.DuplicateLine)
+        36u32 => .Some(.DeleteLine)
+        37u32 => .Some(.MoveLineUp)
+        38u32 => .Some(.MoveLineDown)
+        39u32 => .Some(.ToggleLineComment)
+        40u32 => .Some(.InsertTab)
+        41u32 => .Some(.OutdentLine)
+        42u32 => .Some(.TrimTrailingWhitespace)
+        43u32 => .Some(.SortLinesAsc)
+        44u32 => .Some(.SetEol { eol: .Lf })
+        45u32 => .Some(.SetEol { eol: .CrLf })
+        50u32 => .Some(.SelectAll)
+        51u32 => .Some(.SelectLine)
+        52u32 => .Some(.ExpandSelectionToWord)
+        53u32 => .Some(.JumpToMatchingBracket)
+        54u32 => .Some(.ToggleBookmarkAtCursor)
+        55u32 => .Some(.NextBookmark)
+        56u32 => .Some(.PrevBookmark)
+        57u32 => .Some(.ClearBookmarks)
+        60u32 => .Some(.MarkPenAtCursor { pen: 0u64 })
+        61u32 => .Some(.MarkPenAtCursor { pen: 1u64 })
+        62u32 => .Some(.MarkPenAtCursor { pen: 2u64 })
+        63u32 => .Some(.MarkPenAtCursor { pen: 3u64 })
+        64u32 => .Some(.MarkPenAtCursor { pen: 4u64 })
+        65u32 => .Some(.ClearAllPens)
+        70u32 => .Some(.OpenFind { with_replace: false })
+        71u32 => .Some(.OpenFind { with_replace: true })
+        72u32 => .Some(.FindNext)
+        73u32 => .Some(.FindPrev)
+        74u32 => .Some(.OpenGoToLine)
+        75u32 => .Some(.ToggleFindCase)
+        76u32 => .Some(.ToggleFindWholeWord)
+        77u32 => .Some(.ToggleFindRegex)
+        78u32 => .Some(.OpenFindInTabs)
+        79u32 => .Some(.OpenCommandPalette)
+        80u32 => .Some(.ToggleWordWrap)
+        81u32 => .Some(.ToggleWhitespace)
+        82u32 => .Some(.ToggleMinimap)
+        83u32 => .Some(.ToggleShowLineNumbers)
+        84u32 => .Some(.ToggleHighlightCurrentLine)
+        85u32 => .Some(.ToggleShowStatusBar)
+        86u32 => .Some(.ZoomIn)
+        87u32 => .Some(.ZoomOut)
+        88u32 => .Some(.ZoomReset)
+        89u32 => .Some(.OpenScopeInspector)
+        90u32 => .Some(.ToggleDevTools)
+        100u32 => .Some(.SetTheme { id: .ObsidianDark })
+        101u32 => .Some(.SetTheme { id: .BloodCrimson })
+        102u32 => .Some(.SetTheme { id: .ClassicLight })
+        103u32 => .Some(.SetTheme { id: .MonokaiPro })
+        104u32 => .Some(.SetTheme { id: .SolarizedDark })
+        105u32 => .Some(.SetTheme { id: .BorealAurora })
+        106u32 => .Some(.SetTheme { id: .PlasticBlood })
+        107u32 => .Some(.SetTheme { id: .BioluminescentAbyss })
+        108u32 => .Some(.SetTheme { id: .VolcanicForge })
+        109u32 => .Some(.SetTheme { id: .SakuraTwilight })
+        110u32 => .Some(.SetTheme { id: .SynthwaveHorizon })
+        111u32 => .Some(.SetTheme { id: .SolarSilk })
+        112u32 => .Some(.SetTheme { id: .GitHubBlack })
+        119u32 => .Some(.RequestLoadGrammar)
+        120u32 => .Some(.RequestReloadGrammars)
+        130u32 => .Some(.TransformCase { op: .Upper })
+        131u32 => .Some(.TransformCase { op: .Lower })
+        132u32 => .Some(.TransformCase { op: .Title })
+        133u32 => .Some(.TransformCase { op: .Invert })
+        134u32 => .Some(.TransformLines { op: .RemoveDuplicates })
+        135u32 => .Some(.TransformLines { op: .RemoveConsecutiveDuplicates })
+        136u32 => .Some(.TransformLines { op: .RemoveEmptyLines })
+        137u32 => .Some(.TransformLines { op: .RemoveWhitespaceOnlyLines })
+        138u32 => .Some(.TransformLines { op: .SortDesc })
+        139u32 => .Some(.TransformLines { op: .SortNumericAsc })
+        140u32 => .Some(.TransformLines { op: .SortNumericDesc })
+        141u32 => .Some(.TransformLines { op: .JoinLines })
+        142u32 => .Some(.TransformLines { op: .ReverseLines })
+        143u32 => .Some(.CopyBookmarkedLines)
+        144u32 => .Some(.CutBookmarkedLines)
+        145u32 => .Some(.RemoveBookmarkedLines)
+        146u32 => .Some(.RemoveUnmarkedLines)
+        147u32 => .Some(.InvertBookmarks)
+        148u32 => .Some(.OpenFindInFiles)
+        149u32 => .Some(.BookmarkAllMatches)
+        150u32 => .Some(.ToggleSearchDrawer)
+        151u32 => .Some(.ToggleFoldAtCursor)
+        152u32 => .Some(.FoldAll)
+        153u32 => .Some(.UnfoldAll)
+        154u32 => .Some(.FoldLevel { level: 1u64 })
+        155u32 => .Some(.FoldLevel { level: 2u64 })
+        156u32 => .Some(.FoldLevel { level: 3u64 })
+        157u32 => .Some(.FoldLevel { level: 4u64 })
+        158u32 => .Some(.ToggleTailMode)
+        159u32 => .Some(.SelectNextOccurrence)
+        160u32 => .Some(.ClearExtraCarets)
+        161u32 => .Some(.ToggleSplitView)
+        162u32 => .Some(.CloneTabToSplit { idx: active_tab })
+        163u32 => .Some(.ToggleSplitSyncV)
+        164u32 => .Some(.ToggleSplitSyncH)
+        165u32 => .Some(.OpenEncodingPicker)
+        166u32 => .Some(.ToggleReadOnly)
+        167u32 => .Some(.OpenDocumentSummary)
+        168u32 => .Some(.OpenRenameFile { idx: active_tab })
+        169u32 => .Some(.RequestTrashTab { idx: active_tab })
+        170u32 => .Some(.ToggleFindExtended)
+        171u32 => .Some(.RequestOpenWorkspaceFolder)
+        172u32 => .Some(.ToggleMacroRecording)
+        173u32 => .Some(.PlayLastMacro)
+        174u32 => .Some(.OpenRunMacroModal)
+        175u32 => .Some(.OpenSaveMacroModal)
+        176u32 => .Some(.OpenLastMacroInTab)
+        177u32 => .Some(.RunCurrentBufferAsLua)
+        178u32 => .Some(.OpenIncrementalSearch)
+        179u32 => .Some(.ToggleOutlineSidebar)
+        180u32 => .Some(.ToggleWorkspaceSidebar)
+        181u32 => .Some(.CloseWorkspace)
+        c if c >= 200u32 && c <= 455u32 => .Some(.SelectGrammar { idx: (c - 200u32).to_u64() })
+        c if c >= 500u32 && c <= 511u32 => {
+            let ri = (c - 500u32).to_u64()
+            if ri < s.recent_files.len() {
+                .Some(.RequestOpenRecent { path: s.recent_files[ri].clone() })
+            } else {
+                .None
+            }
+        }
+        519u32 => .Some(.ClearRecentFiles)
+        _ => .None
+    }
+}
+
+priv fn sync_macos_language_menu(s: bloodpad.model.EditorState) needs { MacMenuSys } {
+    if !std.os.macos() { return }
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    for gi in 0u64..s.grammars.len() {
+        b.push_str(s.grammars[gi].name)
+        b.push_byte('\n')
+    }
+    MacMenuSys.set_languages(b.view_of())
+}
+
+priv fn sync_macos_recent_menu(s: bloodpad.model.EditorState) needs { MacMenuSys } {
+    if !std.os.macos() { return }
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    let lim = if s.recent_files.len() > 12u64 { 12u64 } else { s.recent_files.len() }
+    for ri in 0u64..lim {
+        let p = s.recent_files[ri]
+        let base = bloodpad.state.basename_of(p)
+        let dir_opt: Option<str> = try { .Some(std.path.parent(p)?) } catch { NotFound => .None }
+        let label = match dir_opt {
+            .Some(d) => if !d.is_empty() { "${base} — ${ui.tokens.fit(d, 42, .Left)}" } else { base }
+            .None => base
+        }
+        b.push_str(label)
+        b.push_byte('\n')
+    }
+    MacMenuSys.set_recents(b.view_of())
+}
+
+priv fn sync_macos_menu_checks(s: bloodpad.model.EditorState) needs { MacMenuSys } {
+    if !std.os.macos() { return }
+    let has_doc_chk = !s.tabs.is_empty() && s.active_tab < s.tabs.len()
+    let eol: bloodpad.buffer.EolMode = if has_doc_chk { s.tabs[s.active_tab].buf.eol } else { .Lf }
+    MacMenuSys.set_check(44u32, if has_doc_chk && (eol is .Lf) { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(45u32, if has_doc_chk && (eol is .CrLf) { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(75u32, if s.find_opts.case_sensitive { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(76u32, if s.find_opts.whole_word { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(77u32, if s.find_opts.use_regex { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(150u32, if s.search_drawer_open { 1u32 } else { 0u32 })
+    let tail_chk = s.active_tab < s.tabs.len() && s.tabs[s.active_tab].tail_mode
+    MacMenuSys.set_check(158u32, if tail_chk { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(161u32, if s.split_open { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(163u32, if s.split_sync_v { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(164u32, if s.split_sync_h { 1u32 } else { 0u32 })
+    let ro_chk = s.active_tab < s.tabs.len() && s.tabs[s.active_tab].read_only
+    MacMenuSys.set_check(166u32, if ro_chk { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(170u32, if s.find_opts.use_extended { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(172u32, if s.macro_recording { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(178u32, if s.inc_search_open { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(179u32, if s.outline_open { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(180u32, if s.workspace.open { 1u32 } else { 0u32 })
+    // Synchronize enabled/disabled state for every document-dependent menu item & submenu
+    for t in 1u32..=181u32 {
+        MacMenuSys.set_enabled(t, if is_menu_tag_enabled(s, t) { 1u32 } else { 0u32 })
+    }
+    let lang_end: u32 = 200u32 + s.grammars.len().to_u32()
+    let max_lang: u32 = if lang_end <= 456u32 { lang_end } else { 456u32 }
+    let active_g_tag: u32 = if has_doc_chk { 200u32 + s.tabs[s.active_tab].grammar_idx.to_u32() } else { 0u32 }
+    for lt in 200u32..max_lang {
+        MacMenuSys.set_enabled(lt, if is_menu_tag_enabled(s, lt) { 1u32 } else { 0u32 })
+        MacMenuSys.set_check(lt, if has_doc_chk && lt == active_g_tag { 1u32 } else { 0u32 })
+    }
+    for st in 530u32..=535u32 {
+        MacMenuSys.set_enabled(st, if is_menu_tag_enabled(s, st) { 1u32 } else { 0u32 })
+    }
+    MacMenuSys.set_check(80u32, if s.word_wrap { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(81u32, if s.show_whitespace { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(82u32, if s.show_minimap { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(83u32, if s.settings.show_line_numbers { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(84u32, if s.settings.highlight_current_line { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(85u32, if s.settings.show_status_bar { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(90u32, if s.devtools_open { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(100u32, if s.theme is .ObsidianDark { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(101u32, if s.theme is .BloodCrimson { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(102u32, if s.theme is .ClassicLight { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(103u32, if s.theme is .MonokaiPro { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(104u32, if s.theme is .SolarizedDark { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(105u32, if s.theme is .BorealAurora { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(106u32, if s.theme is .PlasticBlood { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(107u32, if s.theme is .BioluminescentAbyss { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(108u32, if s.theme is .VolcanicForge { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(109u32, if s.theme is .SakuraTwilight { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(110u32, if s.theme is .SynthwaveHorizon { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(111u32, if s.theme is .SolarSilk { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(112u32, if s.theme is .GitHubBlack { 1u32 } else { 0u32 })
+}
+
+priv fn font_sans(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_REGULAR) }
+priv fn font_medium(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MEDIUM) }
+/// Uses crisp `FACE_MEDIUM` instead of `FACE_SEMIBOLD` to avoid `pkg/ui` R8 stem-bloom artifacts
+/// on dark-on-light bold/semibold glyphs while keeping clear visual hierarchy via size & contrast.
+priv fn font_semibold(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MEDIUM) }
+priv fn font_mono(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MONO) }
+
+/// Resolves the active code font (`ui.FACE_USER` when a custom family or non-default weight is loaded, else `ui.FACE_MONO`).
+priv fn code_font(s: bloodpad.model.EditorState, pt: f32) -> ui.Font {
+    let face = if s.font_loaded_ok { ui.FACE_USER } else { ui.FACE_MONO }
+    ui.Font.sized(pt, face)
+}
+
+priv fn code_char_w(s: bloodpad.model.EditorState) -> f32 {
+    let r = if s.code_char_w_ratio >= 0.45 && s.code_char_w_ratio <= 0.85 { s.code_char_w_ratio } else { 0.61 }
+    s.font_pt * r
+}
+
+/// Applies the selected editor font family, weight, and OpenType ligatures (`calt,liga`) to the native window host.
+pub fn sync_host_font(mut sh: ui.Window, mut s: bloodpad.model.EditorState) needs { ui.WindowHost } {
+    let feats = if s.settings.font_ligatures { "calt,liga" } else { "-calt,-liga" }
+    let eff_family = if !s.font_family.is_empty() {
+        s.font_family.clone()
+    } else if s.settings.font_weight != 0u8 {
+        if std.os.macos() { "Menlo" } else if std.os.windows() { "Consolas" } else { "DejaVu Sans Mono" }
+    } else {
+        ""
+    }
+    if eff_family.is_empty() {
+        s.font_loaded_ok = false
+        let _ = sh.font_features(ui.FACE_MONO, feats)
+        s.code_char_w_ratio = 0.61
+        return
+    }
+    let ok = sh.font(ui.FACE_USER, eff_family, s.settings.font_weight)
+    s.font_loaded_ok = ok
+    if ok {
+        let _ = sh.font_features(ui.FACE_USER, feats)
+        let h = sh.host_handle()
+        if h != 0u64 {
+            let probe = std.bytes.of_str("MMMMMMMMMM")
+            let fam_b = std.bytes.of_str(eff_family)
+            let w10 = ui.WindowHost.measure_text(h, probe.view_of(), s.font_pt, s.settings.font_weight.to_u64(), fam_b.view_of())
+            if w10 > 20.0 && s.font_pt > 0.0 {
+                let ratio = (w10 / 10.0) / s.font_pt
+                if ratio >= 0.45 && ratio <= 0.85 {
+                    s.code_char_w_ratio = ratio
+                }
+            }
+        }
+    } else {
+        s.code_char_w_ratio = 0.61
+    }
+}
