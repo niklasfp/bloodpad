@@ -1364,13 +1364,6 @@ priv fn draw_modal(
                 }
             }
             .About => {
-                let badge_st = v.style(ui.Style {
-                    bg: .Some(p.accent_soft)
-                    border_w: 1.0
-                    border: .Some(p.accent.with_alpha(0.55))
-                    corners: .Capsule
-                    pad: ui.Insets.xy(10.0, 3.0)
-                })
                 let info_box_st = v.style(ui.Style {
                     bg: .Some(p.toolbar_bg.with_alpha(0.58))
                     border_w: 1.0
@@ -1385,19 +1378,15 @@ priv fn draw_modal(
                 } else {
                     "Linux (Vulkan)"
                 }
-                let ver_pill = "v${bloodpad.model.APP_VERSION} · ${bloodpad.model.BUILD_GIT_SHA}"
                 v.col("about_card", ui.Box { w: .Fixed { pt: 430.0 }, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
                     v.on_click(.Noop)
-                    v.row("ab_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
-                        v.row("ab_hl", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                    v.row("ab_hdr", ui.Box { w: .Fill, h: .Hug, justify: .Start, align: .Center }) { mut v =>
+                        v.row("ab_hl", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
                             sf_icon(mut v, "ab_ic", "doc.text.fill", 24.0, p.accent)
-                            v.col("ab_ht", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.col("ab_ht", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                                 v.text("ab_name", "BloodPad", v.style(ui.Style { font: font_semibold(17.0), color: .Some(p.ink) }))
                                 v.text("ab_tag", "Fast Cross-Platform Code Editor in Pure Blood", sub_st)
                             }
-                        }
-                        v.row("ab_vp", ui.Box { w: .Hug, h: .Hug, align: .Center, style: badge_st }) { mut v =>
-                            v.text("ab_vpt", ver_pill, v.style(ui.Style { font: font_mono(11.0), color: .Some(p.accent) }))
                         }
                     }
                     v.rect("ab_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
@@ -1409,7 +1398,6 @@ priv fn draw_modal(
                         v.text("ab_gr", "Languages : ${s.grammars.len()} active (${s.catalog.len()} in catalog)", mono_st)
                         v.text("ab_th", "Theme     : ${s.theme.label()}", mono_st)
                     }
-                    v.text("ab_eng", "Piece Table + 64 KiB Paged LRU large-file engine · Pluggable VS Code & GitHub Linguist syntax engine · Hardware-accelerated Metal/Vulkan/D3D12 UI.", sub_st)
                     let ab_upd_line = match s.update_status {
                         .Idle => "Updates: ${s.settings.update_channel.label()} channel (${s.settings.update_check_mode.as_str()} checks)"
                         .Checking { channel } => "Checking ${channel.label()} channel for signed updates…"
@@ -1426,6 +1414,7 @@ priv fn draw_modal(
                         v.text("ab_upd_st", ab_upd_line, v.style(ui.Style { font: font_medium(11.5), color: .Some(p.ink) }))
                         v.text("ab_upd_cap", s.update_capability.summary(), sub_st)
                     }
+                    v.text("ab_eng", "Piece Table + 64 KiB Paged LRU large-file engine · Pluggable VS Code & GitHub Linguist syntax engine · Hardware-accelerated Metal/Vulkan/D3D12 UI.", sub_st)
                     v.row("ab_foot", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 8.0 }) { mut v =>
                         v.row("ab_foot_l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                             if ab_can_check || ab_busy {
