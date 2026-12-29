@@ -1,0 +1,443 @@
+name: CI
+
+# Pull request, push-to-main, and manual verification workflow for BloodPad.
+#
+# - Pull requests (non-draft): detect changed paths, run manifest/packaging checks, Linux Blood
+#   verification gate + release build + CLI smoke, macOS Blood gate + release build + BloodPad.app
+#   bundle verification (`src/native/macos_menu.c` and `packaging/macos/package.sh` only execute on
+#   macOS), and website staging verification when relevant paths change. Pure docs-only PRs skip
+#   the build jobs and complete via the always-reporting `CI` gate job.
+# - Push to `main`: runs the same path-scoped checks (ignoring pure Markdown/agent-doc pushes).
+# - Manual (`workflow_dispatch`): runs every job unconditionally regardless of changed paths.
+# - Fork PRs: uses only read-only `GITHUB_TOKEN` permissions and requires zero repository secrets.
+# - Windows (`x86_64-pc-windows-msvc`): intentionally omitted until upstream
+#   https://github.com/anomalyco/blood/issues/214 (external `ui.desktop` MSVC inline-asm scan
+#   rejecting Clang `<intrin.h>`) is resolved, matching `.github/workflows/release.yml`.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - ".agents/**"
+      - ".claude/**"
+      - "perf-history.json"
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+concurrency:
+  # Pull requests and manual runs cancel superseded runs on the same ref.
+  # Every push to `main` gets its own commit-scoped group and runs to completion.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}${{ github.event_name == 'push' && format('-{0}', github.sha) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' }}
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    name: Detect changed paths
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      blood: ${{ steps.detect.outputs.blood }}
+      macos: ${{ steps.detect.outputs.macos }}
+      website: ${{ steps.detect.outputs.website }}
+
+    steps:
+      - name: Detect changed paths
+        id: detect
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          out() { echo "$1=$2" >> "$GITHUB_OUTPUT"; }
+
+          ALL=false
+          CHANGED=""
+
+          if [ "${EVENT}" = "workflow_dispatch" ]; then
+            echo "Manual dispatch: running all checks."
+            ALL=true
+          elif [ "${EVENT}" = "pull_request" ]; then
+            if ! CHANGED="$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" \
+              --jq '.[].filename, (.[].previous_filename // empty)')"; then
+              echo "::warning::Could not list PR files; falling back to all checks."
+              ALL=true
+            fi
+          elif [ "${EVENT}" = "push" ]; then
+            if ! [[ "${PUSH_BEFORE}" =~ ^[0-9a-f]{40}$ ]] || [[ "${PUSH_BEFORE}" =~ ^0+$ ]]; then
+              echo "No base commit to compare against; running all checks."
+              ALL=true
+            elif ! gh api "repos/${REPO}/compare/${PUSH_BEFORE}...${HEAD_SHA}" > compare.json; then
+              echo "::warning::Could not compare ${PUSH_BEFORE}...${HEAD_SHA}; falling back to all checks."
+              ALL=true
+            elif [ "$(jq 'if has("files") then .files | length else 300 end' compare.json)" -ge 300 ]; then
+              echo "Comparison reached 300-file API cap; running all checks."
+              ALL=true
+            else
+              CHANGED="$(jq -r '.files[] | .filename, (.previous_filename // empty)' compare.json)"
+            fi
+          else
+            ALL=true
+          fi
+
+          if [ "${ALL}" = "true" ]; then
+            BLOOD=true
+            MACOS=true
+            WEBSITE=true
+          else
+            echo "Changed files:"
+            printf '%s\n' "${CHANGED}"
+
+            BLOOD=false
+            MACOS=false
+            WEBSITE=false
+
+            if grep -qE '^(src/|package\.(blood|lock)$|packaging/|assets/brand/|LICENSE$|\.github/workflows/(ci|release)\.yml$)' <<< "${CHANGED}"; then
+              BLOOD=true
+            fi
+            if grep -qE '^(src/|package\.(blood|lock)$|packaging/(macos/|release-version\.)|assets/brand/icon-dark-512\.png$|LICENSE$|\.github/workflows/(ci|release)\.yml$)' <<< "${CHANGED}"; then
+              MACOS=true
+            fi
+            if grep -qE '^(website/|assets/|perf-report\.html$|LICENSE$|\.github/workflows/(pages|ci)\.yml$)' <<< "${CHANGED}"; then
+              WEBSITE=true
+            fi
+            # `macos` consumes `version` outputs, which are gated by `blood`.
+            if [ "${MACOS}" = "true" ]; then
+              BLOOD=true
+            fi
+          fi
+
+          echo "blood=${BLOOD} macos=${MACOS} website=${WEBSITE}"
+          out blood "${BLOOD}"
+          out macos "${MACOS}"
+          out website "${WEBSITE}"
+
+  version:
+    name: Verify manifests & packaging scripts
+    needs: changes
+    if: needs.changes.outputs.blood == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.verify.outputs.version }}
+      toolchain: ${{ steps.verify.outputs.toolchain }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Verify package.blood, src/app/model.blood & packaging scripts
+        id: verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh -n packaging/macos/install.sh
+          bash -n packaging/macos/package.sh
+          node --test packaging/release-version.test.mjs
+          node packaging/release-version.mjs verify \
+            --dry-run-version "" \
+            --github-output "$GITHUB_OUTPUT"
+
+  linux:
+    name: Blood Gate & Build (Linux x86_64)
+    needs: [changes, version]
+    if: needs.changes.outputs.blood == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      PINNED_TOOLCHAIN: ${{ needs.version.outputs.toolchain }}
+      EXPECTED_VERSION: ${{ needs.version.outputs.version }}
+      BLOOD_TOOLCHAIN: ${{ needs.version.outputs.toolchain }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Install Clang 19 & Linux desktop dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxcb1-dev \
+            libxcb-randr0-dev \
+            libharfbuzz-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libdbus-1-dev
+          echo "BLOOD_CC=clang-19" >> "$GITHUB_ENV"
+
+      - name: Cache pinned Blood toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/blood
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ needs.version.outputs.toolchain }}
+
+      - name: Install pinned Blood toolchain (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -x "$HOME/.local/blood/blood" ] || [ ! -s "$HOME/.local/blood/std-store/sysroot.k2" ]; then
+            tmp="$(mktemp -d)"
+            trap 'rm -rf "${tmp}"' EXIT
+            archive="blood-${PINNED_TOOLCHAIN}-linux-x86_64.tar.gz"
+            base="https://github.com/anomalyco/blood/releases/download/v${PINNED_TOOLCHAIN}"
+            curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+            curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+            (
+              cd "${tmp}"
+              grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256
+              sha256sum -c archive.sha256
+            )
+            rm -rf "$HOME/.local/blood"
+            mkdir -p "$HOME/.local/blood"
+            tar -xzf "${tmp}/${archive}" -C "$HOME/.local/blood"
+          fi
+          test -x "$HOME/.local/blood/blood"
+          test -s "$HOME/.local/blood/std-store/sysroot.k2"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          "$HOME/.local/blood/blood" --version
+
+      - name: Cache fetched Blood packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/blood/v1/pkgs
+          key: blood-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ needs.version.outputs.toolchain }}-${{ hashFiles('package.lock') }}
+
+      - name: Fetch locked packages & run Blood gate (check, lint, test)
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          blood check
+          LINT_OUT="$(blood lint 2>&1)"
+          printf '%s\n' "${LINT_OUT}"
+          if ! grep -Fq "ok: 0 lint findings" <<< "${LINT_OUT}"; then
+            echo "::error::blood lint did not report 0 findings"
+            exit 1
+          fi
+          blood test
+
+      - name: Build release binary & run CLI smoke checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          blood build --release -o build/bloodpad
+          chmod 0755 build/bloodpad
+          VER_LINE="$(build/bloodpad --version)"
+          echo "Built binary reports: ${VER_LINE}"
+          REPORTED="$(printf '%s\n' "${VER_LINE}" | awk '{ print $2 }')"
+          if [ "${REPORTED}" != "${EXPECTED_VERSION}" ]; then
+            echo "::error::build/bloodpad reports version '${REPORTED}', expected '${EXPECTED_VERSION}'"
+            exit 1
+          fi
+          build/bloodpad --help >/dev/null
+          build/bloodpad update --help >/dev/null
+          build/bloodpad --list-scenes >/dev/null
+          build/bloodpad --list-grammars >/dev/null
+
+  macos:
+    name: Blood Gate, Build & App Bundle (macOS arm64)
+    needs: [changes, version]
+    if: needs.changes.outputs.macos == 'true'
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      PINNED_TOOLCHAIN: ${{ needs.version.outputs.toolchain }}
+      EXPECTED_VERSION: ${{ needs.version.outputs.version }}
+      BLOOD_TOOLCHAIN: ${{ needs.version.outputs.toolchain }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Cache pinned Blood toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/blood
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ needs.version.outputs.toolchain }}
+
+      - name: Install pinned Blood toolchain (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -x "$HOME/.local/blood/blood" ] || [ ! -s "$HOME/.local/blood/std-store/sysroot.k2" ]; then
+            tmp="$(mktemp -d)"
+            trap 'rm -rf "${tmp}"' EXIT
+            archive="blood-${PINNED_TOOLCHAIN}-macos-arm64.tar.gz"
+            base="https://github.com/anomalyco/blood/releases/download/v${PINNED_TOOLCHAIN}"
+            curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+            curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+            (
+              cd "${tmp}"
+              grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256
+              shasum -a 256 -c archive.sha256
+            )
+            rm -rf "$HOME/.local/blood"
+            mkdir -p "$HOME/.local/blood"
+            tar -xzf "${tmp}/${archive}" -C "$HOME/.local/blood"
+          fi
+          test -x "$HOME/.local/blood/blood"
+          test -s "$HOME/.local/blood/std-store/sysroot.k2"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          "$HOME/.local/blood/blood" --version
+
+      - name: Cache fetched Blood packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/blood/v1/pkgs
+          key: blood-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ needs.version.outputs.toolchain }}-${{ hashFiles('package.lock') }}
+
+      - name: Fetch locked packages & run Blood gate (check, lint, test)
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          blood check
+          LINT_OUT="$(blood lint 2>&1)"
+          printf '%s\n' "${LINT_OUT}"
+          if ! grep -Fq "ok: 0 lint findings" <<< "${LINT_OUT}"; then
+            echo "::error::blood lint did not report 0 findings"
+            exit 1
+          fi
+          blood test
+
+      - name: Build release binary, run CLI smoke checks & verify BloodPad.app bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          blood build --release -o build/bloodpad
+          chmod 0755 build/bloodpad
+          VER_LINE="$(build/bloodpad --version)"
+          echo "Built binary reports: ${VER_LINE}"
+          REPORTED="$(printf '%s\n' "${VER_LINE}" | awk '{ print $2 }')"
+          if [ "${REPORTED}" != "${EXPECTED_VERSION}" ]; then
+            echo "::error::build/bloodpad reports version '${REPORTED}', expected '${EXPECTED_VERSION}'"
+            exit 1
+          fi
+          build/bloodpad --help >/dev/null
+          build/bloodpad update --help >/dev/null
+          build/bloodpad --list-scenes >/dev/null
+          build/bloodpad --list-grammars >/dev/null
+          # Exercises Info.plist validation, AppIcon.icns generation, ad-hoc codesign,
+          # and ditto zip round-trip signature + binary version verification.
+          packaging/macos/package.sh \
+            --target aarch64-apple-darwin \
+            --binary build/bloodpad \
+            --version "${EXPECTED_VERSION}" \
+            --out bundle
+
+  website:
+    name: Verify Website Staging
+    needs: changes
+    if: needs.changes.outputs.website == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Stage static website bundle & verify relative links
+        shell: bash
+        env:
+          BASE_URL: https://example.invalid/bloodpad
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          BASE_URL="${BASE_URL%/}"
+          rm -rf _site
+          mkdir -p _site
+
+          cp -R website/. _site/
+          cp -R assets _site/assets
+          cp perf-report.html _site/perf-report.html
+          cp LICENSE _site/LICENSE
+          touch _site/.nojekyll
+
+          for html in _site/*.html; do
+            name="$(basename "$html")"
+            if [ "$name" = "index.html" ]; then
+              page_url="${BASE_URL}/"
+            else
+              page_url="${BASE_URL}/${name}"
+            fi
+
+            tmp="$(mktemp)"
+            sed \
+              -e "s|content=\"../assets/|content=\"${BASE_URL}/assets/|g" \
+              -e "s|property=\"og:url\" content=\"https://github.com/${REPO}\"|property=\"og:url\" content=\"${page_url}\"|g" \
+              -e "s|href=\"../docs/|href=\"https://github.com/${REPO}/blob/main/docs/|g" \
+              -e "s|href=\"../assets/|href=\"assets/|g" \
+              -e "s|src=\"../assets/|src=\"assets/|g" \
+              -e "s|href=\"../perf-report.html\"|href=\"perf-report.html\"|g" \
+              -e "s|href=\"../LICENSE\"|href=\"LICENSE\"|g" \
+              "$html" > "$tmp"
+            mv "$tmp" "$html"
+          done
+
+          for required_file in _site/index.html _site/docs.html _site/brand.html _site/perf-report.html _site/LICENSE; do
+            test -s "${required_file}"
+          done
+
+          if grep -rn '\.\./' _site/index.html _site/docs.html _site/brand.html; then
+            echo "::error::Unresolved '../' paths remain in staged HTML files."
+            exit 1
+          fi
+
+  # Single stable status check for GitHub branch protection / rulesets.
+  # Always reports even when path-filtered jobs are skipped (e.g. docs-only PRs).
+  required:
+    name: CI
+    needs: [changes, version, linux, macos, website]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+
+    steps:
+      - name: Verify every needed job succeeded or was skipped
+        shell: bash
+        run: |
+          set -euo pipefail
+          for result in \
+            "${{ needs.changes.result }}" \
+            "${{ needs.version.result }}" \
+            "${{ needs.linux.result }}" \
+            "${{ needs.macos.result }}" \
+            "${{ needs.website.result }}"; do
+            case "${result}" in
+              success|skipped) ;;
+              *)
+                echo "::error::A needed CI job ended as '${result}'."
+                exit 1
+                ;;
+            esac
+          done
+          echo "Every needed CI job succeeded or was skipped."
