@@ -133,10 +133,15 @@ jobs:
             target: x86_64-unknown-linux-gnu
             blood_host: linux-x86_64
             archive: tar.gz
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            blood_host: windows-x86_64
-            archive: zip
+          # Temporarily disabled due to upstream Blood compiler bug
+          # (https://github.com/anomalyco/blood/issues/214): external `ui.desktop`
+          # (`win/desktop_win.c`) fails MSVC x86_64 external preprocessed inline-asm scan
+          # because `<shlobj.h>` pulls in Clang's `<intrin.h>` `__asm__` intrinsics.
+          # Re-enable once Blood fixes #214 and update the expected archive set in `assets`.
+          # - os: windows-latest
+          #   target: x86_64-pc-windows-msvc
+          #   blood_host: windows-x86_64
+          #   archive: zip
 
     steps:
       - name: Checkout repository
@@ -314,6 +319,7 @@ jobs:
           BLOOD_TOOLCHAIN: ${{ needs.gate.outputs.toolchain }}
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           blood pkg fetch
           New-Item -ItemType Directory -Force -Path build | Out-Null
           blood build --release -o build\bloodpad.exe
@@ -425,7 +431,8 @@ jobs:
             "release-assets/bloodpad-${RELEASE_TAG}-aarch64-apple-darwin.zip"
             "release-assets/bloodpad-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz"
             "release-assets/bloodpad-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.zst"
-            "release-assets/bloodpad-${RELEASE_TAG}-x86_64-pc-windows-msvc.zip"
+            # Re-enable with Windows matrix entry once https://github.com/anomalyco/blood/issues/214 is fixed:
+            # "release-assets/bloodpad-${RELEASE_TAG}-x86_64-pc-windows-msvc.zip"
           )
           for f in "${EXPECTED[@]}"; do
             if [ ! -s "${f}" ]; then
@@ -434,8 +441,8 @@ jobs:
             fi
           done
           COUNT="$(find release-assets -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.tar.zst' -o -name '*.zip' \) | wc -l)"
-          if [ "${COUNT}" -ne 4 ]; then
-            echo "::error::release-assets holds ${COUNT} archives; expected 4"
+          if [ "${COUNT}" -ne 3 ]; then
+            echo "::error::release-assets holds ${COUNT} archives; expected 3"
             exit 1
           fi
 
