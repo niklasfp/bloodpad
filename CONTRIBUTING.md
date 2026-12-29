@@ -45,14 +45,17 @@ blood test
 
 ### Verification Gate (Required Before Every Commit / PR)
 
-Every pull request must pass all four checks with zero warnings or lint findings:
+Every pull request must pass the Blood verification gate with zero warnings or lint findings, plus the manifest/version sync tests:
 
 ```sh
 blood check
 blood lint          # must report 0 findings
 blood test          # 100% passing
 blood build --release
+node --test packaging/release-version.test.mjs
 ```
+
+GitHub Actions (`.github/workflows/ci.yml`) enforces this automatically on non-draft PRs and pushes to `main` across Linux (`x86_64`) and macOS (`arm64`, including `src/native/macos_menu.c` and `packaging/macos/package.sh` app-bundle verification), validates website staging when `website/` or `assets/` change, and reports a single aggregate `CI` status check for branch protection.
 
 ### Visual Audit for UI Changes
 

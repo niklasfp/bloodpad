@@ -64,7 +64,7 @@ Get-FileHash .\bloodpad-v0.1.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 
 ### Single Source of Truth
 
-`package.blood` (`version: "X.Y.Z"` and `toolchain: "0.0.25"`) is the canonical version source, mirrored by `APP_VERSION` and `BUILD_TOOLCHAIN` in `src/app/model.blood`. Both `node --test packaging/release-version.test.mjs` and the release workflow `gate` job (`node packaging/release-version.mjs verify`) fail if `package.blood` and `src/app/model.blood` drift out of sync.
+`package.blood` (`version: "X.Y.Z"` and `toolchain: "0.0.25"`) is the canonical version source, mirrored by `APP_VERSION` and `BUILD_TOOLCHAIN` in `src/app/model.blood`. Both `node --test packaging/release-version.test.mjs`, the PR CI workflow ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)), and the release workflow `gate` job (`node packaging/release-version.mjs verify`) fail if `package.blood` and `src/app/model.blood` drift out of sync.
 
 ### SemVer Tag Rules
 
