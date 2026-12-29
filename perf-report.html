@@ -70,28 +70,28 @@
       <h1><span class="dot"></span>BloodPad Performance Report</h1>
       <div class="pills">
         <span class="pill">Apple M2 Pro (12 cores, 32 GiB, macOS)</span>
-        <span class="pill">v0.1.0 (4044b00) · blood 0.0.25</span>
+        <span class="pill">v0.1.0 (832f5ea) · blood 0.0.26</span>
         <span class="pill">macOS (Metal GPU) · 12c · 32.00 GiB</span>
-        <span class="pill">100% Pure Blood Suite (2097 ms)</span>
+        <span class="pill">100% Pure Blood Suite (1833 ms)</span>
       </div>
     </div>
     <div class="meta">Re-run &amp; append history:<br/><code>blood run --release -- --perf-report perf-report.html --perf-label "Milestone"</code></div>
   </header>
 
   <div class="kpis">
-    <div class="kpi"><div class="kpi-label">Time to First Render <span class="badge reg">+8.6%</span></div><div class="kpi-val c-em">91.39 ms</div><div class="kpi-sub">Cold GPU init · Warm 19.92 ms</div></div>
-    <div class="kpi"><div class="kpi-label">100 MiB Phys Footprint <span class="badge reg">+34.6%</span></div><div class="kpi-val c-vi">27.56 MiB</div><div class="kpi-sub">27.56% of file size · +1.28 MiB from 50→100 MiB</div></div>
-    <div class="kpi"><div class="kpi-label">Startup / GPU Memory</div><div class="kpi-val c-sky">1.68 MiB</div><div class="kpi-sub">Retina 2× GPU Session 93.03 MiB</div></div>
-    <div class="kpi"><div class="kpi-label">Executable File Size <span class="badge reg">+16.5%</span></div><div class="kpi-val c-am">4.66 MiB</div><div class="kpi-sub">Self-contained native desktop binary</div></div>
-    <div class="kpi"><div class="kpi-label">50 MiB Paged Scroll <span class="badge reg">+20.4%</span></div><div class="kpi-val c-cr">4.01 ms</div><div class="kpi-sub">248 FPS @ Retina 2× · Code 371 FPS</div></div>
+    <div class="kpi"><div class="kpi-label">Time to First Render <span class="badge ok">−5.4%</span></div><div class="kpi-val c-em">79.52 ms</div><div class="kpi-sub">Cold GPU init · Warm 17.01 ms</div></div>
+    <div class="kpi"><div class="kpi-label">100 MiB Phys Footprint <span class="badge ok">−38.8%</span></div><div class="kpi-val c-vi">12.51 MiB</div><div class="kpi-sub">12.51% of file size · +16.00 KiB from 50→100 MiB</div></div>
+    <div class="kpi"><div class="kpi-label">Startup / GPU Memory</div><div class="kpi-val c-sky">1.68 MiB</div><div class="kpi-sub">Retina 2× GPU Session 70.89 MiB</div></div>
+    <div class="kpi"><div class="kpi-label">Executable File Size <span class="badge reg">+42.2%</span></div><div class="kpi-val c-am">5.69 MiB</div><div class="kpi-sub">Self-contained native desktop binary</div></div>
+    <div class="kpi"><div class="kpi-label">50 MiB Paged Scroll <span class="badge flat">+0.8%</span></div><div class="kpi-val c-cr">3.36 ms</div><div class="kpi-sub">297 FPS @ Retina 2× · Code 360 FPS</div></div>
   </div>
 
   <section>
     <h2>1. Performance Time Series &amp; Baseline Trends <span class="badge base">Primary Reference Machine</span></h2>
-    <p class="sec-sub">Same-machine series for <strong>Apple M2 Pro (12 cores, 32 GiB, macOS)</strong> only (3 recorded runs · pinned baseline: <strong>Tier 1 Baseline</strong> <code>f34c4f1</code>). Runs from other hardware are isolated in <code>perf-history.json</code> and never mixed into deltas or trend lines.</p>
+    <p class="sec-sub">Same-machine series for <strong>Apple M2 Pro (12 cores, 32 GiB, macOS)</strong> only (4 recorded runs · pinned baseline: <strong>Tier 1 Baseline</strong> <code>f34c4f1</code>). Runs from other hardware are isolated in <code>perf-history.json</code> and never mixed into deltas or trend lines.</p>
     <div class="ts-grid">
 <div class="ts-card">
-  <div class="ts-hdr"><span class="ts-title">Time to First Render</span><span class="ts-val">91.39 ms <span class="ts-delta" style="color:#fb7185">+8.6%</span></span></div>
+  <div class="ts-hdr"><span class="ts-title">Time to First Render</span><span class="ts-val">79.52 ms <span class="ts-delta" style="color:#34d399">−5.4%</span></span></div>
   <svg viewBox="0 0 480 204" class="ts-svg" role="img" aria-label="Time to First Render">
   <rect x="0" y="0" width="480" height="204" rx="8" fill="#111520"/>
   <line x1="56" y1="166" x2="462" y2="166" stroke="#202636" stroke-width="1"/>
@@ -103,19 +103,22 @@
   <line x1="56" y1="60" x2="462" y2="60" stroke="#34d399" stroke-width="1" stroke-dasharray="3 3" opacity="0.7"/>
   <text x="460" y="56" text-anchor="end" fill="#34d399" font-size="9" font-family="ui-monospace,Menlo,monospace">100 ms target</text>
   <line x1="56" y1="77" x2="462" y2="77" stroke="#10b981" stroke-width="1" stroke-dasharray="4 4" opacity="0.45"/>
-  <polygon points="56,166 56,77 259,81 462,69 462,166" fill="#10b981" opacity="0.10"/>
-  <polyline fill="none" stroke="#10b981" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="56,77 259,81 462,69"/>
+  <polygon points="56,166 56,77 191,81 326,69 462,82 462,166" fill="#10b981" opacity="0.10"/>
+  <polyline fill="none" stroke="#10b981" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="56,77 191,81 326,69 462,82"/>
   <circle cx="56" cy="77" r="7" fill="none" stroke="#10b981" stroke-width="1.2" opacity="0.55"/>
   <circle cx="56" cy="77" r="4" fill="#10b981" stroke="#111520" stroke-width="1.5"/>
-  <circle cx="259" cy="81" r="3" fill="#10b981" stroke="#111520" stroke-width="1.5"/>
-  <circle cx="462" cy="69" r="4" fill="#10b981" stroke="#111520" stroke-width="1.5"/>
-  <polyline fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="56,145 259,145 462,145"/>
+  <circle cx="191" cy="81" r="3" fill="#10b981" stroke="#111520" stroke-width="1.5"/>
+  <circle cx="326" cy="69" r="3" fill="#10b981" stroke="#111520" stroke-width="1.5"/>
+  <circle cx="462" cy="82" r="4" fill="#10b981" stroke="#111520" stroke-width="1.5"/>
+  <polyline fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="56,145 191,145 326,145 462,148"/>
   <circle cx="56" cy="145" r="4" fill="#38bdf8" stroke="#111520" stroke-width="1.5"/>
-  <circle cx="259" cy="145" r="3" fill="#38bdf8" stroke="#111520" stroke-width="1.5"/>
-  <circle cx="462" cy="145" r="4" fill="#38bdf8" stroke="#111520" stroke-width="1.5"/>
+  <circle cx="191" cy="145" r="3" fill="#38bdf8" stroke="#111520" stroke-width="1.5"/>
+  <circle cx="326" cy="145" r="3" fill="#38bdf8" stroke="#111520" stroke-width="1.5"/>
+  <circle cx="462" cy="148" r="4" fill="#38bdf8" stroke="#111520" stroke-width="1.5"/>
   <text x="56" y="186" text-anchor="start" fill="#94a3b8" font-size="9" font-family="ui-monospace,Menlo,monospace">Tier 1 Baseli…</text>
-  <text x="259" y="186" text-anchor="middle" fill="#94a3b8" font-size="9" font-family="ui-monospace,Menlo,monospace">Tier 2 Comple…</text>
-  <text x="462" y="186" text-anchor="end" fill="#94a3b8" font-size="9" font-family="ui-monospace,Menlo,monospace">Tier 3 Comple…</text>
+  <text x="191" y="186" text-anchor="middle" fill="#94a3b8" font-size="9" font-family="ui-monospace,Menlo,monospace">Tier 2 Comple…</text>
+  <text x="326" y="186" text-anchor="middle" fill="#94a3b8" font-size="9" font-family="ui-monospace,Menlo,monospace">Tier 3 Comple…</text>
+  <text x="462" y="186" text-anchor="end" fill="#94a3b8" font-size="9" font-family="ui-monospace,Menlo,monospace">Blood 0.0.26</text>
   <rect x="56" y="12" width="8" height="8" rx="2" fill="#10b981"/>
   <text x="68" y="19.5" fill="#94a3b8" font-size="9.5">Cold TTFR</text>
   <rect x="132" y="12" width="8" height="8" rx="2" fill="#38bdf8"/>
@@ -123,7 +126,7 @@
   </svg>
 </div>
 <div class="ts-card">
-  <div class="ts-hdr"><span class="ts-title">Physical Memory Footprint</span><span class="ts-val">27.56 MiB <span class="ts-delta" style="color:#fb7185">+34.6%</span></span></div>
+  <div class="ts-hdr"><span class="ts-title">Physical Memory Footprint</span><span class="ts-val">12.51 MiB <span class="ts-delta" style="color:#34d399">−38.8%</span></span></div>
   <svg viewBox="0 0 480 204" class="ts-svg" role="img" aria-label="Physical Memory Footprint">
   <rect x="0" y="0" width="480" height="204" rx="8" fill="#111520"/>
   <line x1="56" y1="166" x2="462" y2="166" stroke="#202636" stroke-width="1"/>
@@ -133,19 +136,22 @@
   <line x1="56" y1="38" x2="462" y2="38" stroke="#202636" stroke-width="1"/>
   <text x="50" y="41" text-anchor="end" fill="#6f7c96" font-size="9.5" font-family="ui-monospace,Menlo,monospace">111.63</text>
   <line x1="56" y1="143" x2="462" y2="143" stroke="#a78bfa" stroke-width="1" stroke-dasharray="4 4" opacity="0.45"/>
-  <polygon points="56,166 56,143 259,143 462,135 462,166" fill="#a78bfa" opacity="0.10"/>
-  <polyline fill="none" stroke="#a78bfa" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="56,143 259,143 462,135"/>
+  <polygon points="56,166 56,143 191,143 326,135 462,152 462,166" fill="#a78bfa" opacity="0.10"/>
+  <polyline fill="none" stroke="#a78bfa" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="56,143 191,143 326,135 462,152"/>
   <circle cx="56" cy="143" r="7" fill="none" stroke="#a78bfa" stroke-width="1.2" opacity="0.55"/>
   <circle cx="56" cy="143" r="4" fill="#a78bfa" stroke="#111520" stroke-width="1.5"/>
-  <circle cx="259" cy="143" r="3" fill="#a78bfa" stroke="#111520" stroke-width="1.5"/>
-  <circle cx="462" cy="135" r="4" fill="#a78bfa" stroke="#111520" stroke-width="1.5"/>
-  <polyline fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="56,68 259,69 462,60"/>
+  <circle cx="191" cy="143" r="3" fill="#a78bfa" stroke="#111520" stroke-width="1.5"/>
+  <circle cx="326" cy="135" r="3" fill="#a78bfa" stroke="#111520" stroke-width="1.5"/>
+  <circle cx="462" cy="152" r="4" fill="#a78bfa" stroke="#111520" stroke-width="1.5"/>
+  <polyline fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="56,68 191,69 326,60 462,85"/>
   <circle cx="56" cy="68" r="4" fill="#38bdf8" stroke="#111520" stroke-width="1.5"/>
-  <circle cx="259" cy="69" r="3" fill="#38bdf8" stroke="#111520" stroke-width="1.5"/>
-  <circle cx="462" cy="60" r="4" fill="#38bdf8" stroke="#111520" stroke-width="1.5"/>
+  <circle cx="191" cy="69" r="3" fill="#38bdf8" stroke="#111520" stroke-width="1.5"/>
+  <circle cx="326" cy="60" r="3" fill="#38bdf8" stroke="#111520" stroke-width="1.5"/>
+  <circle cx="462" cy="85" r="4" fill="#38bdf8" stroke="#111520" stroke-width="1.5"/>
   <text x="56" y="186" text-anchor="start" fill="#94a3b8" font-size="9" font-family="ui-monospace,Menlo,monospace">Tier 1 Baseli…</text>
-  <text x="259" y="186" text-anchor="middle" fill="#94a3b8" font-size="9" font-family="ui-monospace,Menlo,monospace">Tier 2 Comple…</text>
-  <text x="462" y="186" text-anchor="end" fill="#94a3b8" font-size="9" font-family="ui-monospace,Menlo,monospace">Tier 3 Comple…</text>
+  <text x="191" y="186" text-anchor="middle" fill="#94a3b8" font-size="9" font-family="ui-monospace,Menlo,monospace">Tier 2 Comple…</text>
+  <text x="326" y="186" text-anchor="middle" fill="#94a3b8" font-size="9" font-family="ui-monospace,Menlo,monospace">Tier 3 Comple…</text>
+  <text x="462" y="186" text-anchor="end" fill="#94a3b8" font-size="9" font-family="ui-monospace,Menlo,monospace">Blood 0.0.26</text>
   <rect x="56" y="12" width="8" height="8" rx="2" fill="#a78bfa"/>
   <text x="68" y="19.5" fill="#94a3b8" font-size="9.5">100 MiB File</text>
   <rect x="150" y="12" width="8" height="8" rx="2" fill="#38bdf8"/>
@@ -153,7 +159,7 @@
   </svg>
 </div>
 <div class="ts-card">
-  <div class="ts-hdr"><span class="ts-title">Retina 2× Avg Frame Time</span><span class="ts-val">4.01 ms <span class="ts-delta" style="color:#fb7185">+20.4%</span></span></div>
+  <div class="ts-hdr"><span class="ts-title">Retina 2× Avg Frame Time</span><span class="ts-val">3.36 ms <span class="ts-delta" style="color:#94a3b8">+0.8%</span></span></div>
   <svg viewBox="0 0 480 204" class="ts-svg" role="img" aria-label="Retina 2× Avg Frame Time">
   <rect x="0" y="0" width="480" height="204" rx="8" fill="#111520"/>
   <line x1="56" y1="166" x2="462" y2="166" stroke="#202636" stroke-width="1"/>
@@ -165,23 +171,27 @@
   <line x1="56" y1="60" x2="462" y2="60" stroke="#34d399" stroke-width="1" stroke-dasharray="3 3" opacity="0.7"/>
   <text x="460" y="56" text-anchor="end" fill="#34d399" font-size="9" font-family="ui-monospace,Menlo,monospace">120 Hz (8.33 ms)</text>
   <line x1="56" y1="124" x2="462" y2="124" stroke="#fb7185" stroke-width="1" stroke-dasharray="4 4" opacity="0.45"/>
-  <polygon points="56,166 56,124 259,124 462,115 462,166" fill="#fb7185" opacity="0.10"/>
-  <polyline fill="none" stroke="#fb7185" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="56,124 259,124 462,115"/>
+  <polygon points="56,166 56,124 191,124 326,115 462,123 462,166" fill="#fb7185" opacity="0.10"/>
+  <polyline fill="none" stroke="#fb7185" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="56,124 191,124 326,115 462,123"/>
   <circle cx="56" cy="124" r="7" fill="none" stroke="#fb7185" stroke-width="1.2" opacity="0.55"/>
   <circle cx="56" cy="124" r="4" fill="#fb7185" stroke="#111520" stroke-width="1.5"/>
-  <circle cx="259" cy="124" r="3" fill="#fb7185" stroke="#111520" stroke-width="1.5"/>
-  <circle cx="462" cy="115" r="4" fill="#fb7185" stroke="#111520" stroke-width="1.5"/>
-  <polyline fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="56,119 259,113 462,132"/>
+  <circle cx="191" cy="124" r="3" fill="#fb7185" stroke="#111520" stroke-width="1.5"/>
+  <circle cx="326" cy="115" r="3" fill="#fb7185" stroke="#111520" stroke-width="1.5"/>
+  <circle cx="462" cy="123" r="4" fill="#fb7185" stroke="#111520" stroke-width="1.5"/>
+  <polyline fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="56,119 191,113 326,132 462,131"/>
   <circle cx="56" cy="119" r="4" fill="#38bdf8" stroke="#111520" stroke-width="1.5"/>
-  <circle cx="259" cy="113" r="3" fill="#38bdf8" stroke="#111520" stroke-width="1.5"/>
-  <circle cx="462" cy="132" r="4" fill="#38bdf8" stroke="#111520" stroke-width="1.5"/>
-  <polyline fill="none" stroke="#a78bfa" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="56,103 259,103 462,86"/>
+  <circle cx="191" cy="113" r="3" fill="#38bdf8" stroke="#111520" stroke-width="1.5"/>
+  <circle cx="326" cy="132" r="3" fill="#38bdf8" stroke="#111520" stroke-width="1.5"/>
+  <circle cx="462" cy="131" r="4" fill="#38bdf8" stroke="#111520" stroke-width="1.5"/>
+  <polyline fill="none" stroke="#a78bfa" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="56,103 191,103 326,86 462,103"/>
   <circle cx="56" cy="103" r="4" fill="#a78bfa" stroke="#111520" stroke-width="1.5"/>
-  <circle cx="259" cy="103" r="3" fill="#a78bfa" stroke="#111520" stroke-width="1.5"/>
-  <circle cx="462" cy="86" r="4" fill="#a78bfa" stroke="#111520" stroke-width="1.5"/>
+  <circle cx="191" cy="103" r="3" fill="#a78bfa" stroke="#111520" stroke-width="1.5"/>
+  <circle cx="326" cy="86" r="3" fill="#a78bfa" stroke="#111520" stroke-width="1.5"/>
+  <circle cx="462" cy="103" r="4" fill="#a78bfa" stroke="#111520" stroke-width="1.5"/>
   <text x="56" y="186" text-anchor="start" fill="#94a3b8" font-size="9" font-family="ui-monospace,Menlo,monospace">Tier 1 Baseli…</text>
-  <text x="259" y="186" text-anchor="middle" fill="#94a3b8" font-size="9" font-family="ui-monospace,Menlo,monospace">Tier 2 Comple…</text>
-  <text x="462" y="186" text-anchor="end" fill="#94a3b8" font-size="9" font-family="ui-monospace,Menlo,monospace">Tier 3 Comple…</text>
+  <text x="191" y="186" text-anchor="middle" fill="#94a3b8" font-size="9" font-family="ui-monospace,Menlo,monospace">Tier 2 Comple…</text>
+  <text x="326" y="186" text-anchor="middle" fill="#94a3b8" font-size="9" font-family="ui-monospace,Menlo,monospace">Tier 3 Comple…</text>
+  <text x="462" y="186" text-anchor="end" fill="#94a3b8" font-size="9" font-family="ui-monospace,Menlo,monospace">Blood 0.0.26</text>
   <rect x="56" y="12" width="8" height="8" rx="2" fill="#fb7185"/>
   <text x="68" y="19.5" fill="#94a3b8" font-size="9.5">50 MiB Scroll</text>
   <rect x="156" y="12" width="8" height="8" rx="2" fill="#38bdf8"/>
@@ -191,29 +201,32 @@
   </svg>
 </div>
 <div class="ts-card">
-  <div class="ts-hdr"><span class="ts-title">Executable &amp;amp; Source Size</span><span class="ts-val">4.66 MiB <span class="ts-delta" style="color:#fb7185">+16.5%</span></span></div>
+  <div class="ts-hdr"><span class="ts-title">Executable &amp;amp; Source Size</span><span class="ts-val">5.69 MiB <span class="ts-delta" style="color:#fb7185">+42.2%</span></span></div>
   <svg viewBox="0 0 480 204" class="ts-svg" role="img" aria-label="Executable &amp;amp; Source Size">
   <rect x="0" y="0" width="480" height="204" rx="8" fill="#111520"/>
   <line x1="56" y1="166" x2="462" y2="166" stroke="#202636" stroke-width="1"/>
   <text x="50" y="169" text-anchor="end" fill="#6f7c96" font-size="9.5" font-family="ui-monospace,Menlo,monospace">0.00</text>
   <line x1="56" y1="103" x2="462" y2="103" stroke="#202636" stroke-width="1"/>
-  <text x="50" y="106" text-anchor="end" fill="#6f7c96" font-size="9.5" font-family="ui-monospace,Menlo,monospace">2.79</text>
+  <text x="50" y="106" text-anchor="end" fill="#6f7c96" font-size="9.5" font-family="ui-monospace,Menlo,monospace">3.41</text>
   <line x1="56" y1="38" x2="462" y2="38" stroke="#202636" stroke-width="1"/>
-  <text x="50" y="41" text-anchor="end" fill="#6f7c96" font-size="9.5" font-family="ui-monospace,Menlo,monospace">5.59</text>
-  <line x1="56" y1="75" x2="462" y2="75" stroke="#f59e0b" stroke-width="1" stroke-dasharray="4 4" opacity="0.45"/>
-  <polygon points="56,166 56,75 259,73 462,60 462,166" fill="#f59e0b" opacity="0.10"/>
-  <polyline fill="none" stroke="#f59e0b" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="56,75 259,73 462,60"/>
-  <circle cx="56" cy="75" r="7" fill="none" stroke="#f59e0b" stroke-width="1.2" opacity="0.55"/>
-  <circle cx="56" cy="75" r="4" fill="#f59e0b" stroke="#111520" stroke-width="1.5"/>
-  <circle cx="259" cy="73" r="3" fill="#f59e0b" stroke="#111520" stroke-width="1.5"/>
+  <text x="50" y="41" text-anchor="end" fill="#6f7c96" font-size="9.5" font-family="ui-monospace,Menlo,monospace">6.83</text>
+  <line x1="56" y1="92" x2="462" y2="92" stroke="#f59e0b" stroke-width="1" stroke-dasharray="4 4" opacity="0.45"/>
+  <polygon points="56,166 56,92 191,90 326,79 462,60 462,166" fill="#f59e0b" opacity="0.10"/>
+  <polyline fill="none" stroke="#f59e0b" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="56,92 191,90 326,79 462,60"/>
+  <circle cx="56" cy="92" r="7" fill="none" stroke="#f59e0b" stroke-width="1.2" opacity="0.55"/>
+  <circle cx="56" cy="92" r="4" fill="#f59e0b" stroke="#111520" stroke-width="1.5"/>
+  <circle cx="191" cy="90" r="3" fill="#f59e0b" stroke="#111520" stroke-width="1.5"/>
+  <circle cx="326" cy="79" r="3" fill="#f59e0b" stroke="#111520" stroke-width="1.5"/>
   <circle cx="462" cy="60" r="4" fill="#f59e0b" stroke="#111520" stroke-width="1.5"/>
-  <polyline fill="none" stroke="#10b981" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="56,142 259,139 462,134"/>
-  <circle cx="56" cy="142" r="4" fill="#10b981" stroke="#111520" stroke-width="1.5"/>
-  <circle cx="259" cy="139" r="3" fill="#10b981" stroke="#111520" stroke-width="1.5"/>
-  <circle cx="462" cy="134" r="4" fill="#10b981" stroke="#111520" stroke-width="1.5"/>
+  <polyline fill="none" stroke="#10b981" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="56,146 191,144 326,140 462,133"/>
+  <circle cx="56" cy="146" r="4" fill="#10b981" stroke="#111520" stroke-width="1.5"/>
+  <circle cx="191" cy="144" r="3" fill="#10b981" stroke="#111520" stroke-width="1.5"/>
+  <circle cx="326" cy="140" r="3" fill="#10b981" stroke="#111520" stroke-width="1.5"/>
+  <circle cx="462" cy="133" r="4" fill="#10b981" stroke="#111520" stroke-width="1.5"/>
   <text x="56" y="186" text-anchor="start" fill="#94a3b8" font-size="9" font-family="ui-monospace,Menlo,monospace">Tier 1 Baseli…</text>
-  <text x="259" y="186" text-anchor="middle" fill="#94a3b8" font-size="9" font-family="ui-monospace,Menlo,monospace">Tier 2 Comple…</text>
-  <text x="462" y="186" text-anchor="end" fill="#94a3b8" font-size="9" font-family="ui-monospace,Menlo,monospace">Tier 3 Comple…</text>
+  <text x="191" y="186" text-anchor="middle" fill="#94a3b8" font-size="9" font-family="ui-monospace,Menlo,monospace">Tier 2 Comple…</text>
+  <text x="326" y="186" text-anchor="middle" fill="#94a3b8" font-size="9" font-family="ui-monospace,Menlo,monospace">Tier 3 Comple…</text>
+  <text x="462" y="186" text-anchor="end" fill="#94a3b8" font-size="9" font-family="ui-monospace,Menlo,monospace">Blood 0.0.26</text>
   <rect x="56" y="12" width="8" height="8" rx="2" fill="#f59e0b"/>
   <text x="68" y="19.5" fill="#94a3b8" font-size="9.5">Release Binary</text>
   <rect x="162" y="12" width="8" height="8" rx="2" fill="#10b981"/>
@@ -222,6 +235,7 @@
 </div>
     </div>
     <div class="tbl-wrap"><table><thead><tr><th>Run / Milestone</th><th>Commit &amp; Date</th><th class="num">Cold TTFR</th><th class="num">100 MiB Mem</th><th class="num">GPU Mem</th><th class="num">Exe Size</th><th class="num">50 MiB Scroll</th><th class="num">Code Frame</th><th class="num">Syntax ln/s</th></tr></thead><tbody>
+      <tr><td><strong>Blood 0.0.26</strong></td><td><code>832f5ea</code><br/><span class="sub">2026-12-29 22:44 UTC</span></td><td class="num"><strong>79.52 ms</strong><br/><span class="delta ok">−5.4%</span></td><td class="num"><strong>12.51 MiB</strong><br/><span class="delta ok">−38.8%</span></td><td class="num">70.89 MiB</td><td class="num">5.69 MiB<br/><span class="delta reg">+42.2%</span></td><td class="num">3.36 ms<br/><span class="delta flat">+0.8%</span></td><td class="num">2.77 ms<br/><span class="delta ok">−25.8%</span></td><td class="num">339,814<br/><span class="delta warn">−1.7%</span></td></tr>
       <tr><td><strong>Tier 3 Complete</strong></td><td><code>4044b00</code><br/><span class="sub">2026-12-28 11:51 UTC</span></td><td class="num"><strong>91.39 ms</strong><br/><span class="delta reg">+8.6%</span></td><td class="num"><strong>27.56 MiB</strong><br/><span class="delta reg">+34.6%</span></td><td class="num">93.03 MiB</td><td class="num">4.66 MiB<br/><span class="delta reg">+16.5%</span></td><td class="num">4.01 ms<br/><span class="delta reg">+20.4%</span></td><td class="num">2.69 ms<br/><span class="delta ok">−28.1%</span></td><td class="num">315,408<br/><span class="delta reg">−8.7%</span></td></tr>
       <tr><td><strong>Tier 2 Complete</strong></td><td><code>3878193</code><br/><span class="sub">2026-12-28 09:45 UTC</span></td><td class="num"><strong>80.11 ms</strong><br/><span class="delta ok">−4.7%</span></td><td class="num"><strong>20.32 MiB</strong><br/><span class="delta flat">−0.6%</span></td><td class="num">84.79 MiB</td><td class="num">4.09 MiB<br/><span class="delta warn">+2.3%</span></td><td class="num">3.33 ms<br/><span class="delta flat">−0.1%</span></td><td class="num">4.21 ms<br/><span class="delta reg">+12.6%</span></td><td class="num">342,574<br/><span class="delta flat">−0.9%</span></td></tr>
       <tr><td><strong>Tier 1 Baseline</strong> <span class="badge base">Baseline</span></td><td><code>f34c4f1</code><br/><span class="sub">2026-12-28 09:12 UTC</span></td><td class="num"><strong>84.15 ms</strong></td><td class="num"><strong>20.46 MiB</strong></td><td class="num">85.68 MiB</td><td class="num">4.00 MiB</td><td class="num">3.33 ms</td><td class="num">3.74 ms</td><td class="num">345,811</td></tr>
@@ -245,24 +259,24 @@
 <text x="64" y="50" text-anchor="end" fill="#94a3b8" font-size="10" font-family="ui-monospace,Menlo,monospace">100 MiB</text>
 <rect x="130" y="187" width="38" height="15" rx="4" fill="#334155"/>
 <text x="149" y="181" text-anchor="middle" fill="#dce2ee" font-size="10.5" font-family="ui-monospace,Menlo,monospace">10M</text>
-<rect x="172" y="167" width="38" height="35" rx="4" fill="#f59e0b"/>
-<text x="191" y="161" text-anchor="middle" fill="#dce2ee" font-size="10.5" font-family="ui-monospace,Menlo,monospace">23.35M</text>
-<rect x="214" y="173" width="38" height="29" rx="4" fill="#10b981"/>
-<text x="233" y="167" text-anchor="middle" fill="#dce2ee" font-size="10.5" font-family="ui-monospace,Menlo,monospace">19.07M</text>
+<rect x="172" y="176" width="38" height="26" rx="4" fill="#f59e0b"/>
+<text x="191" y="170" text-anchor="middle" fill="#dce2ee" font-size="10.5" font-family="ui-monospace,Menlo,monospace">16.60M</text>
+<rect x="214" y="184" width="38" height="18" rx="4" fill="#10b981"/>
+<text x="233" y="178" text-anchor="middle" fill="#dce2ee" font-size="10.5" font-family="ui-monospace,Menlo,monospace">12.10M</text>
 <text x="190" y="228" text-anchor="middle" fill="#cbd5e1" font-size="12" font-weight="600">10 MiB (82,302 lines)</text>
 <rect x="367" y="124" width="38" height="78" rx="4" fill="#334155"/>
 <text x="386" y="118" text-anchor="middle" fill="#dce2ee" font-size="10.5" font-family="ui-monospace,Menlo,monospace">50M</text>
-<rect x="409" y="154" width="38" height="48" rx="4" fill="#f59e0b"/>
-<text x="428" y="148" text-anchor="middle" fill="#dce2ee" font-size="10.5" font-family="ui-monospace,Menlo,monospace">30.56M</text>
-<rect x="451" y="162" width="38" height="40" rx="4" fill="#10b981"/>
-<text x="470" y="156" text-anchor="middle" fill="#dce2ee" font-size="10.5" font-family="ui-monospace,Menlo,monospace">26.28M</text>
+<rect x="409" y="176" width="38" height="26" rx="4" fill="#f59e0b"/>
+<text x="428" y="170" text-anchor="middle" fill="#dce2ee" font-size="10.5" font-family="ui-monospace,Menlo,monospace">17.01M</text>
+<rect x="451" y="182" width="38" height="20" rx="4" fill="#10b981"/>
+<text x="470" y="176" text-anchor="middle" fill="#dce2ee" font-size="10.5" font-family="ui-monospace,Menlo,monospace">12.50M</text>
 <text x="427" y="228" text-anchor="middle" fill="#cbd5e1" font-size="12" font-weight="600">50 MiB (406,007 lines)</text>
 <rect x="604" y="46" width="38" height="156" rx="4" fill="#334155"/>
 <text x="623" y="40" text-anchor="middle" fill="#dce2ee" font-size="10.5" font-family="ui-monospace,Menlo,monospace">100M</text>
-<rect x="646" y="152" width="38" height="50" rx="4" fill="#f59e0b"/>
-<text x="665" y="146" text-anchor="middle" fill="#dce2ee" font-size="10.5" font-family="ui-monospace,Menlo,monospace">31.84M</text>
-<rect x="688" y="159" width="38" height="43" rx="4" fill="#10b981"/>
-<text x="707" y="153" text-anchor="middle" fill="#dce2ee" font-size="10.5" font-family="ui-monospace,Menlo,monospace">27.56M</text>
+<rect x="646" y="176" width="38" height="26" rx="4" fill="#f59e0b"/>
+<text x="665" y="170" text-anchor="middle" fill="#dce2ee" font-size="10.5" font-family="ui-monospace,Menlo,monospace">17.03M</text>
+<rect x="688" y="182" width="38" height="20" rx="4" fill="#10b981"/>
+<text x="707" y="176" text-anchor="middle" fill="#dce2ee" font-size="10.5" font-family="ui-monospace,Menlo,monospace">12.51M</text>
 <text x="664" y="228" text-anchor="middle" fill="#cbd5e1" font-size="12" font-weight="600">100 MiB (810,298 lines)</text>
 <rect x="72" y="236" width="10" height="10" rx="2" fill="#334155"/><text x="87" y="245" fill="#94a3b8" font-size="10.5">File Size on Disk</text>
 <rect x="212" y="236" width="10" height="10" rx="2" fill="#f59e0b"/><text x="227" y="245" fill="#94a3b8" font-size="10.5">Process Max RSS</text>
@@ -270,25 +284,25 @@
 </svg>
     <div class="grid-2" style="margin-bottom:14px">
       <div class="mini"><h3>Process Memory Lifecycle</h3><table><tbody>
-        <tr><td>Process startup baseline (idle)</td><td class="num"><strong>1.68 MiB</strong> <span class="sub">(RSS 4.76 MiB)</span></td></tr>
-        <tr><td>10 MiB paged file (82,302 lines)</td><td class="num"><strong>19.07 MiB</strong> <span class="sub">(RSS 23.35 MiB)</span></td></tr>
-        <tr><td>50 MiB paged file (406,007 lines)</td><td class="num"><strong>26.28 MiB</strong> <span class="sub">(RSS 30.56 MiB)</span></td></tr>
-        <tr><td>100 MiB paged file (810,298 lines)</td><td class="num"><strong>27.56 MiB</strong> <span class="sub">(RSS 31.84 MiB)</span></td></tr>
-        <tr><td>GPU Retina 2× session (2760×1720 px)</td><td class="num"><strong>93.03 MiB</strong> <span class="sub">(RSS 83.76 MiB)</span></td></tr>
+        <tr><td>Process startup baseline (idle)</td><td class="num"><strong>1.68 MiB</strong> <span class="sub">(RSS 4.82 MiB)</span></td></tr>
+        <tr><td>10 MiB paged file (82,302 lines)</td><td class="num"><strong>12.10 MiB</strong> <span class="sub">(RSS 16.60 MiB)</span></td></tr>
+        <tr><td>50 MiB paged file (406,007 lines)</td><td class="num"><strong>12.50 MiB</strong> <span class="sub">(RSS 17.01 MiB)</span></td></tr>
+        <tr><td>100 MiB paged file (810,298 lines)</td><td class="num"><strong>12.51 MiB</strong> <span class="sub">(RSS 17.03 MiB)</span></td></tr>
+        <tr><td>GPU Retina 2× session (2760×1720 px)</td><td class="num"><strong>70.89 MiB</strong> <span class="sub">(RSS 65.46 MiB)</span></td></tr>
       </tbody></table></div>
       <div class="mini"><h3>Memory Architecture Budget</h3><table><tbody>
         <tr><td>Paged-file activation threshold</td><td class="num"><strong>4.00 MiB</strong></td></tr>
         <tr><td>64 KiB LRU page cache ceiling</td><td class="num"><strong>2.00 MiB</strong> <span class="sub">(32 × 64 KiB)</span></td></tr>
         <tr><td>Newline checkpoint index (100 MiB)</td><td class="num"><strong>~12.7 KiB</strong> <span class="sub">(stride 512 lines)</span></td></tr>
         <tr><td>Syntax highlight viewport cache</td><td class="num"><strong>~64 lines</strong> <span class="sub">(rolling window)</span></td></tr>
-        <tr><td>Delta from 50 MiB → 100 MiB file</td><td class="num"><strong>+1.28 MiB</strong> <span class="badge ok">O(1) Flat</span></td></tr>
-        <tr><td>100 MiB RAM-to-File ratio</td><td class="num"><strong>27.56%</strong> <span class="sub">(zero full-file copy)</span></td></tr>
+        <tr><td>Delta from 50 MiB → 100 MiB file</td><td class="num"><strong>+16.00 KiB</strong> <span class="badge ok">O(1) Flat</span></td></tr>
+        <tr><td>100 MiB RAM-to-File ratio</td><td class="num"><strong>12.51%</strong> <span class="sub">(zero full-file copy)</span></td></tr>
       </tbody></table></div>
     </div>
     <div class="tbl-wrap"><table><thead><tr><th>File Size</th><th class="num">Phys Footprint / RSS</th><th class="num">Open &amp; Index</th><th class="num">Jump Mid</th><th class="num">Syntax 40L</th><th class="num">O(1) Edit</th><th class="num">Regex Search</th><th class="num">Atomic Save</th><th class="num">CPU User / Sys</th></tr></thead><tbody>
-      <tr><td><strong>10 MiB</strong><br/><span class="sub">82,302 lines</span></td><td class="num"><strong>19.07 MiB</strong><br/><span class="sub">RSS 23.35 MiB</span></td><td class="num">5 ms<br/><span class="sub">2000 MiB/s</span></td><td class="num">236 µs</td><td class="num">1.60 ms</td><td class="num">79 µs</td><td class="num">30 ms<br/><span class="sub">333 MiB/s</span></td><td class="num">2 ms<br/><span class="sub">5000 MiB/s</span></td><td class="num">40 ms / 7 ms</td></tr>
-      <tr><td><strong>50 MiB</strong><br/><span class="sub">406,007 lines</span></td><td class="num"><strong>26.28 MiB</strong><br/><span class="sub">RSS 30.56 MiB</span></td><td class="num">29 ms<br/><span class="sub">1724 MiB/s</span></td><td class="num">176 µs</td><td class="num">1.84 ms</td><td class="num">30 µs</td><td class="num">71 ms<br/><span class="sub">704 MiB/s</span></td><td class="num">25 ms<br/><span class="sub">2000 MiB/s</span></td><td class="num">99 ms / 22 ms</td></tr>
-      <tr><td><strong>100 MiB</strong><br/><span class="sub">810,298 lines</span></td><td class="num"><strong>27.56 MiB</strong><br/><span class="sub">RSS 31.84 MiB</span></td><td class="num">58 ms<br/><span class="sub">1724 MiB/s</span></td><td class="num">171 µs</td><td class="num">1.52 ms</td><td class="num">190 µs</td><td class="num">71 ms<br/><span class="sub">1408 MiB/s</span></td><td class="num">34 ms<br/><span class="sub">2941 MiB/s</span></td><td class="num">125 ms / 38 ms</td></tr>
+      <tr><td><strong>10 MiB</strong><br/><span class="sub">82,302 lines</span></td><td class="num"><strong>12.10 MiB</strong><br/><span class="sub">RSS 16.60 MiB</span></td><td class="num">6 ms<br/><span class="sub">1666 MiB/s</span></td><td class="num">174 µs</td><td class="num">1.68 ms</td><td class="num">85 µs</td><td class="num">30 ms<br/><span class="sub">333 MiB/s</span></td><td class="num">2 ms<br/><span class="sub">5000 MiB/s</span></td><td class="num">42 ms / 5 ms</td></tr>
+      <tr><td><strong>50 MiB</strong><br/><span class="sub">406,007 lines</span></td><td class="num"><strong>12.50 MiB</strong><br/><span class="sub">RSS 17.01 MiB</span></td><td class="num">27 ms<br/><span class="sub">1851 MiB/s</span></td><td class="num">127 µs</td><td class="num">1.67 ms</td><td class="num">29 µs</td><td class="num">66 ms<br/><span class="sub">757 MiB/s</span></td><td class="num">12 ms<br/><span class="sub">4166 MiB/s</span></td><td class="num">95 ms / 17 ms</td></tr>
+      <tr><td><strong>100 MiB</strong><br/><span class="sub">810,298 lines</span></td><td class="num"><strong>12.51 MiB</strong><br/><span class="sub">RSS 17.03 MiB</span></td><td class="num">55 ms<br/><span class="sub">1818 MiB/s</span></td><td class="num">142 µs</td><td class="num">1.31 ms</td><td class="num">225 µs</td><td class="num">67 ms<br/><span class="sub">1492 MiB/s</span></td><td class="num">24 ms<br/><span class="sub">4166 MiB/s</span></td><td class="num">119 ms / 33 ms</td></tr>
     </tbody></table></div>
   </section>
 
@@ -296,14 +310,13 @@
     <h2>3. Executable, Source, Grammar &amp; Dataset File Sizes</h2>
     <p class="sec-sub">Measured directly on disk via OS executable introspection and <code>std.sys.Fs.lstat</code> during report generation.</p>
     <div class="tbl-wrap"><table><thead><tr><th>Artifact / File</th><th>Category</th><th class="num">Size</th><th class="num">Exact Bytes</th><th>Notes</th></tr></thead><tbody>
-      <tr><td><strong>BloodPad Executable (Native Desktop Binary)</strong></td><td><span class="pill">Executable</span></td><td class="num"><strong>4.66 MiB</strong></td><td class="num">4,891,386</td><td class="sub">Self-contained native binary (Metal/Vulkan/D3D12 + 18 built-in grammars + 13 themes)</td></tr>
-      <tr><td><strong>Pure-Blood Source Code (25 .blood files)</strong></td><td><span class="pill">Source</span></td><td class="num"><strong>1.40 MiB</strong></td><td class="num">1,468,088</td><td class="sub">100% pure Blood application, piece table, highlighter, GUI, GPU themes, tests & report generator</td></tr>
-      <tr><td><strong>Platform FFI Shim (native/macos_menu.c)</strong></td><td><span class="pill">Source</span></td><td class="num"><strong>41.49 KiB</strong></td><td class="num">42,494</td><td class="sub">Native macOS system menu bar, OS font catalog, and OS memory/CPU telemetry</td></tr>
-      <tr><td><strong>Pluggable Syntax Grammars (1 installed file(s))</strong></td><td><span class="pill">Config</span></td><td class="num"><strong>6.00 KiB</strong></td><td class="num">6,148</td><td class="sub">Loaded on demand from ~/.config/bloodpad/grammars — zero binary bloat</td></tr>
-      <tr><td><strong>User Preferences (settings.json)</strong></td><td><span class="pill">Config</span></td><td class="num"><strong>1.19 KiB</strong></td><td class="num">1,224</td><td class="sub">~/.config/bloodpad/settings.json</td></tr>
-      <tr><td><strong>Benchmark Dataset — 10 MiB Log (82,302 lines)</strong></td><td><span class="pill">Dataset</span></td><td class="num"><strong>10.00 MiB</strong></td><td class="num">10,485,880</td><td class="sub">Paged 64 KiB LRU · Phys Footprint 19.07 MiB</td></tr>
-      <tr><td><strong>Benchmark Dataset — 50 MiB Log (406,007 lines)</strong></td><td><span class="pill">Dataset</span></td><td class="num"><strong>50.00 MiB</strong></td><td class="num">52,428,916</td><td class="sub">Paged 64 KiB LRU · Phys Footprint 26.28 MiB · Scroll 248 FPS</td></tr>
-      <tr><td><strong>Benchmark Dataset — 100 MiB Log (810,298 lines)</strong></td><td><span class="pill">Dataset</span></td><td class="num"><strong>100.00 MiB</strong></td><td class="num">104,857,730</td><td class="sub">Paged 64 KiB LRU · Phys Footprint 27.56 MiB (27.56% of file size)</td></tr>
+      <tr><td><strong>BloodPad Executable (Native Desktop Binary)</strong></td><td><span class="pill">Executable</span></td><td class="num"><strong>5.69 MiB</strong></td><td class="num">5,968,621</td><td class="sub">Self-contained native binary (Metal/Vulkan/D3D12 + 18 built-in grammars + 13 themes)</td></tr>
+      <tr><td><strong>Pure-Blood Source Code (45 .blood files)</strong></td><td><span class="pill">Source</span></td><td class="num"><strong>1.77 MiB</strong></td><td class="num">1,863,924</td><td class="sub">100% pure Blood application, piece table, highlighter, GUI, GPU themes, tests & report generator</td></tr>
+      <tr><td><strong>Platform FFI Shim (src/native/macos_menu.c)</strong></td><td><span class="pill">Source</span></td><td class="num"><strong>39.91 KiB</strong></td><td class="num">40,870</td><td class="sub">Native macOS system menu bar, OS font catalog, and OS memory/CPU telemetry</td></tr>
+      <tr><td><strong>User Preferences (settings.json)</strong></td><td><span class="pill">Config</span></td><td class="num"><strong>1.09 KiB</strong></td><td class="num">1,126</td><td class="sub">/Users/niklas/.config/bloodpad/settings.json</td></tr>
+      <tr><td><strong>Benchmark Dataset — 10 MiB Log (82,302 lines)</strong></td><td><span class="pill">Dataset</span></td><td class="num"><strong>10.00 MiB</strong></td><td class="num">10,485,880</td><td class="sub">Paged 64 KiB LRU · Phys Footprint 12.10 MiB</td></tr>
+      <tr><td><strong>Benchmark Dataset — 50 MiB Log (406,007 lines)</strong></td><td><span class="pill">Dataset</span></td><td class="num"><strong>50.00 MiB</strong></td><td class="num">52,428,916</td><td class="sub">Paged 64 KiB LRU · Phys Footprint 12.50 MiB · Scroll 297 FPS</td></tr>
+      <tr><td><strong>Benchmark Dataset — 100 MiB Log (810,298 lines)</strong></td><td><span class="pill">Dataset</span></td><td class="num"><strong>100.00 MiB</strong></td><td class="num">104,857,730</td><td class="sub">Paged 64 KiB LRU · Phys Footprint 12.51 MiB (12.51% of file size)</td></tr>
     </tbody></table></div>
   </section>
 
@@ -313,27 +326,27 @@
 <svg viewBox="0 0 820 164" class="chart-svg" role="img" aria-label="Time to First Render Breakdown">
 <rect x="0" y="0" width="820" height="164" rx="10" fill="#13161f"/>
 <line x1="327" y1="26" x2="327" y2="136" stroke="#262e40" stroke-width="1"/>
-<text x="327" y="19" text-anchor="middle" fill="#6f7c96" font-size="10" font-family="ui-monospace,Menlo,monospace">26.27 ms</text>
+<text x="327" y="19" text-anchor="middle" fill="#6f7c96" font-size="10" font-family="ui-monospace,Menlo,monospace">22.86 ms</text>
 <line x1="454" y1="26" x2="454" y2="136" stroke="#262e40" stroke-width="1"/>
-<text x="454" y="19" text-anchor="middle" fill="#6f7c96" font-size="10" font-family="ui-monospace,Menlo,monospace">52.55 ms</text>
+<text x="454" y="19" text-anchor="middle" fill="#6f7c96" font-size="10" font-family="ui-monospace,Menlo,monospace">45.72 ms</text>
 <line x1="582" y1="26" x2="582" y2="136" stroke="#262e40" stroke-width="1"/>
-<text x="582" y="19" text-anchor="middle" fill="#6f7c96" font-size="10" font-family="ui-monospace,Menlo,monospace">78.82 ms</text>
+<text x="582" y="19" text-anchor="middle" fill="#6f7c96" font-size="10" font-family="ui-monospace,Menlo,monospace">68.58 ms</text>
 <line x1="710" y1="26" x2="710" y2="136" stroke="#262e40" stroke-width="1"/>
-<text x="710" y="19" text-anchor="middle" fill="#6f7c96" font-size="10" font-family="ui-monospace,Menlo,monospace">105.10 ms</text>
+<text x="710" y="19" text-anchor="middle" fill="#6f7c96" font-size="10" font-family="ui-monospace,Menlo,monospace">91.45 ms</text>
 <text x="188" y="56" text-anchor="end" fill="#dce2ee" font-size="12" font-weight="600">Cold Startup → 1st Frame</text>
-<rect x="200" y="40" width="28" height="22" rx="3" fill="#a78bfa"/>
-<rect x="228" y="40" width="2" height="22" rx="2" fill="#f59e0b"/>
-<rect x="230" y="40" width="51" height="22" rx="2" fill="#10b981"/>
-<rect x="281" y="40" width="24" height="22" rx="2" fill="#38bdf8"/>
-<rect x="305" y="40" width="338" height="22" rx="3" fill="#e11d48"/>
-<text x="651" y="56" fill="#cbd5e1" font-size="11" font-family="ui-monospace,Menlo,monospace"><strong>91.39 ms</strong></text>
+<rect x="200" y="40" width="27" height="22" rx="3" fill="#a78bfa"/>
+<rect x="227" y="40" width="2" height="22" rx="2" fill="#f59e0b"/>
+<rect x="229" y="40" width="54" height="22" rx="2" fill="#10b981"/>
+<rect x="283" y="40" width="25" height="22" rx="2" fill="#38bdf8"/>
+<rect x="308" y="40" width="335" height="22" rx="3" fill="#e11d48"/>
+<text x="651" y="56" fill="#cbd5e1" font-size="11" font-family="ui-monospace,Menlo,monospace"><strong>79.52 ms</strong></text>
 <text x="188" y="100" text-anchor="end" fill="#dce2ee" font-size="12" font-weight="600">Warm Window → 1st Frame</text>
-<rect x="200" y="84" width="28" height="22" rx="3" fill="#a78bfa"/>
-<rect x="228" y="84" width="2" height="22" rx="2" fill="#f59e0b"/>
-<rect x="230" y="84" width="2" height="22" rx="2" fill="#10b981"/>
-<rect x="232" y="84" width="7" height="22" rx="2" fill="#38bdf8"/>
-<rect x="239" y="84" width="58" height="22" rx="3" fill="#e11d48"/>
-<text x="305" y="100" fill="#cbd5e1" font-size="11" font-family="ui-monospace,Menlo,monospace"><strong>19.92 ms</strong></text>
+<rect x="200" y="84" width="30" height="22" rx="3" fill="#a78bfa"/>
+<rect x="230" y="84" width="2" height="22" rx="2" fill="#f59e0b"/>
+<rect x="232" y="84" width="2" height="22" rx="2" fill="#10b981"/>
+<rect x="234" y="84" width="7" height="22" rx="2" fill="#38bdf8"/>
+<rect x="241" y="84" width="54" height="22" rx="3" fill="#e11d48"/>
+<text x="303" y="100" fill="#cbd5e1" font-size="11" font-family="ui-monospace,Menlo,monospace"><strong>17.01 ms</strong></text>
 <rect x="200" y="145" width="10" height="10" rx="2" fill="#a78bfa"/><text x="214" y="154" fill="#94a3b8" font-size="10.5">State &amp; Grammars</text>
 <rect x="328" y="145" width="10" height="10" rx="2" fill="#f59e0b"/><text x="342" y="154" fill="#94a3b8" font-size="10.5">Active Font</text>
 <rect x="408" y="145" width="10" height="10" rx="2" fill="#10b981"/><text x="422" y="154" fill="#94a3b8" font-size="10.5">Window &amp; GPU Init</text>
@@ -341,8 +354,8 @@
 <rect x="662" y="145" width="10" height="10" rx="2" fill="#e11d48"/><text x="676" y="154" fill="#94a3b8" font-size="10.5">1st GPU Present</text>
 </svg>
     <div class="tbl-wrap"><table><thead><tr><th>Startup Path</th><th class="num">State &amp; 18 Grammars</th><th class="num">Active Font</th><th class="num">Window &amp; GPU Init</th><th class="num">1st CPU Layout</th><th class="num">1st GPU Present</th><th class="num">Total TTFR</th></tr></thead><tbody>
-      <tr><td><strong>Cold Startup → 1st Frame</strong></td><td class="num">5.92 ms</td><td class="num">0.00 ms</td><td class="num">10.58 ms</td><td class="num">5.04 ms</td><td class="num">69.82 ms<br/><span class="sub">GPU 1.32 ms</span></td><td class="num"><strong>91.39 ms</strong> <span class="badge ok">Instant (&lt;100ms)</span></td></tr>
-      <tr><td><strong>Warm Window → 1st Frame</strong></td><td class="num">5.96 ms</td><td class="num">0.00 ms</td><td class="num">0.40 ms</td><td class="num">1.59 ms</td><td class="num">11.95 ms<br/><span class="sub">GPU 0.85 ms</span></td><td class="num"><strong>19.92 ms</strong> <span class="badge ok">Instant (&lt;100ms)</span></td></tr>
+      <tr><td><strong>Cold Startup → 1st Frame</strong></td><td class="num">4.93 ms</td><td class="num">0.03 ms</td><td class="num">9.77 ms</td><td class="num">4.64 ms</td><td class="num">60.13 ms<br/><span class="sub">GPU 0.72 ms</span></td><td class="num"><strong>79.52 ms</strong> <span class="badge ok">Instant (&lt;100ms)</span></td></tr>
+      <tr><td><strong>Warm Window → 1st Frame</strong></td><td class="num">5.42 ms</td><td class="num">0.00 ms</td><td class="num">0.35 ms</td><td class="num">1.39 ms</td><td class="num">9.83 ms<br/><span class="sub">GPU 0.38 ms</span></td><td class="num"><strong>17.01 ms</strong> <span class="badge ok">Instant (&lt;100ms)</span></td></tr>
     </tbody></table></div>
   </section>
 
@@ -358,48 +371,45 @@
 <line x1="629" y1="28" x2="629" y2="332" stroke="#34d399" stroke-width="1" stroke-dasharray="4 4"/>
 <text x="629" y="20" text-anchor="middle" fill="#34d399" font-size="10" font-family="ui-monospace,Menlo,monospace">120 Hz (8.3 ms)</text>
 <text x="218" y="55" text-anchor="end" fill="#dce2ee" font-size="12" font-weight="600">Obsidian Dark (Code)</text>
-<rect x="230" y="41" width="20" height="20" rx="4" fill="#38bdf8"/>
-<rect x="250" y="41" width="108" height="20" rx="2" fill="#818cf8" opacity="0.75"/>
-<text x="366" y="55" fill="#cbd5e1" font-size="11" font-family="ui-monospace,Menlo,monospace">2.69 ms (371 FPS)</text>
+<rect x="230" y="41" width="18" height="20" rx="4" fill="#38bdf8"/>
+<rect x="248" y="41" width="114" height="20" rx="2" fill="#818cf8" opacity="0.75"/>
+<text x="370" y="55" fill="#cbd5e1" font-size="11" font-family="ui-monospace,Menlo,monospace">2.77 ms (360 FPS)</text>
 <text x="218" y="95" text-anchor="end" fill="#dce2ee" font-size="12" font-weight="600">Blood Crimson (Code)</text>
-<rect x="230" y="81" width="23" height="20" rx="4" fill="#38bdf8"/>
-<rect x="253" y="81" width="103" height="20" rx="2" fill="#818cf8" opacity="0.75"/>
-<text x="364" y="95" fill="#cbd5e1" font-size="11" font-family="ui-monospace,Menlo,monospace">2.67 ms (374 FPS)</text>
+<rect x="230" y="81" width="22" height="20" rx="4" fill="#38bdf8"/>
+<rect x="252" y="81" width="142" height="20" rx="2" fill="#818cf8" opacity="0.75"/>
+<text x="402" y="95" fill="#cbd5e1" font-size="11" font-family="ui-monospace,Menlo,monospace">3.46 ms (288 FPS)</text>
 <text x="218" y="135" text-anchor="end" fill="#dce2ee" font-size="12" font-weight="600">Classic Light (Code)</text>
-<rect x="230" y="121" width="25" height="20" rx="4" fill="#38bdf8"/>
-<rect x="255" y="121" width="1" height="20" rx="3" fill="#e11d48"/>
-<rect x="256" y="121" width="105" height="20" rx="2" fill="#818cf8" opacity="0.75"/>
-<text x="369" y="135" fill="#cbd5e1" font-size="11" font-family="ui-monospace,Menlo,monospace">2.74 ms (364 FPS)</text>
+<rect x="230" y="121" width="15" height="20" rx="4" fill="#38bdf8"/>
+<rect x="245" y="121" width="86" height="20" rx="2" fill="#818cf8" opacity="0.75"/>
+<text x="339" y="135" fill="#cbd5e1" font-size="11" font-family="ui-monospace,Menlo,monospace">2.14 ms (467 FPS)</text>
 <text x="218" y="175" text-anchor="end" fill="#dce2ee" font-size="12" font-weight="600">Boreal Aurora (GPU FX)</text>
-<rect x="230" y="161" width="22" height="20" rx="4" fill="#38bdf8"/>
-<rect x="252" y="161" width="279" height="20" rx="2" fill="#818cf8" opacity="0.75"/>
-<text x="539" y="175" fill="#cbd5e1" font-size="11" font-family="ui-monospace,Menlo,monospace">6.31 ms (158 FPS)</text>
+<rect x="230" y="161" width="17" height="20" rx="4" fill="#38bdf8"/>
+<rect x="247" y="161" width="218" height="20" rx="2" fill="#818cf8" opacity="0.75"/>
+<text x="473" y="175" fill="#cbd5e1" font-size="11" font-family="ui-monospace,Menlo,monospace">4.92 ms (203 FPS)</text>
 <text x="218" y="215" text-anchor="end" fill="#dce2ee" font-size="12" font-weight="600">Plastic Blood (GPU FX)</text>
-<rect x="230" y="201" width="20" height="20" rx="4" fill="#38bdf8"/>
-<rect x="250" y="201" width="266" height="20" rx="2" fill="#818cf8" opacity="0.75"/>
-<text x="524" y="215" fill="#cbd5e1" font-size="11" font-family="ui-monospace,Menlo,monospace">6.00 ms (166 FPS)</text>
+<rect x="230" y="201" width="17" height="20" rx="4" fill="#38bdf8"/>
+<rect x="247" y="201" width="212" height="20" rx="2" fill="#818cf8" opacity="0.75"/>
+<text x="467" y="215" fill="#cbd5e1" font-size="11" font-family="ui-monospace,Menlo,monospace">4.80 ms (208 FPS)</text>
 <text x="218" y="255" text-anchor="end" fill="#dce2ee" font-size="12" font-weight="600">Live Scroll Stress (60f)</text>
-<rect x="230" y="241" width="19" height="20" rx="4" fill="#38bdf8"/>
-<rect x="249" y="241" width="1" height="20" rx="3" fill="#e11d48"/>
-<rect x="250" y="241" width="133" height="20" rx="2" fill="#818cf8" opacity="0.75"/>
-<text x="391" y="255" fill="#cbd5e1" font-size="11" font-family="ui-monospace,Menlo,monospace">3.21 ms (311 FPS)</text>
+<rect x="230" y="241" width="16" height="20" rx="4" fill="#38bdf8"/>
+<rect x="246" y="241" width="116" height="20" rx="2" fill="#818cf8" opacity="0.75"/>
+<text x="370" y="255" fill="#cbd5e1" font-size="11" font-family="ui-monospace,Menlo,monospace">2.80 ms (357 FPS)</text>
 <text x="218" y="295" text-anchor="end" fill="#dce2ee" font-size="12" font-weight="600">50 MiB Paged Scroll (60f)</text>
-<rect x="230" y="281" width="57" height="20" rx="4" fill="#38bdf8"/>
-<rect x="287" y="281" width="1" height="20" rx="3" fill="#e11d48"/>
-<rect x="288" y="281" width="134" height="20" rx="2" fill="#818cf8" opacity="0.75"/>
-<text x="430" y="295" fill="#cbd5e1" font-size="11" font-family="ui-monospace,Menlo,monospace">4.01 ms (248 FPS)</text>
+<rect x="230" y="281" width="36" height="20" rx="4" fill="#38bdf8"/>
+<rect x="266" y="281" width="124" height="20" rx="2" fill="#818cf8" opacity="0.75"/>
+<text x="398" y="295" fill="#cbd5e1" font-size="11" font-family="ui-monospace,Menlo,monospace">3.36 ms (297 FPS)</text>
 <rect x="230" y="337" width="10" height="10" rx="2" fill="#38bdf8"/><text x="245" y="346" fill="#94a3b8" font-size="11">CPU Layout &amp; Encode</text>
 <rect x="390" y="337" width="10" height="10" rx="2" fill="#e11d48"/><text x="405" y="346" fill="#94a3b8" font-size="11">Metal GPU Render</text>
 <rect x="535" y="337" width="10" height="10" rx="2" fill="#818cf8"/><text x="550" y="346" fill="#94a3b8" font-size="11">Present &amp; Sync</text>
 </svg>
     <div class="tbl-wrap"><table><thead><tr><th>Scene</th><th class="num">Cold Total</th><th class="num">Avg CPU Layout</th><th class="num">Avg GPU Render</th><th class="num">Avg Frame</th><th class="num">Max Frame</th><th class="num">FPS</th><th class="num">Tris / Icons / Strokes</th></tr></thead><tbody>
-      <tr><td><strong>Obsidian Dark (Code)</strong></td><td class="num">14.73 ms</td><td class="num">0.42 ms</td><td class="num">0.01 ms</td><td class="num"><strong>2.69 ms</strong></td><td class="num">4.95 ms</td><td class="num"><strong>371</strong> <span class="badge ok">120 Hz+</span></td><td class="num">0 / 6 / 46</td></tr>
-      <tr><td><strong>Blood Crimson (Code)</strong></td><td class="num">11.79 ms</td><td class="num">0.48 ms</td><td class="num">0.01 ms</td><td class="num"><strong>2.67 ms</strong></td><td class="num">4.22 ms</td><td class="num"><strong>374</strong> <span class="badge ok">120 Hz+</span></td><td class="num">0 / 6 / 46</td></tr>
-      <tr><td><strong>Classic Light (Code)</strong></td><td class="num">12.40 ms</td><td class="num">0.53 ms</td><td class="num">0.02 ms</td><td class="num"><strong>2.74 ms</strong></td><td class="num">4.39 ms</td><td class="num"><strong>364</strong> <span class="badge ok">120 Hz+</span></td><td class="num">0 / 6 / 46</td></tr>
-      <tr><td><strong>Boreal Aurora (GPU FX)</strong></td><td class="num">18.10 ms</td><td class="num">0.47 ms</td><td class="num">0.01 ms</td><td class="num"><strong>6.31 ms</strong></td><td class="num">8.09 ms</td><td class="num"><strong>158</strong> <span class="badge ok">120 Hz+</span></td><td class="num">112 / 6 / 88</td></tr>
-      <tr><td><strong>Plastic Blood (GPU FX)</strong></td><td class="num">14.58 ms</td><td class="num">0.43 ms</td><td class="num">0.01 ms</td><td class="num"><strong>6.00 ms</strong></td><td class="num">8.66 ms</td><td class="num"><strong>166</strong> <span class="badge ok">120 Hz+</span></td><td class="num">96 / 6 / 133</td></tr>
-      <tr><td><strong>Live Scroll Stress (60f)</strong></td><td class="num">10.41 ms</td><td class="num">0.40 ms</td><td class="num">0.02 ms</td><td class="num"><strong>3.21 ms</strong></td><td class="num">5.40 ms</td><td class="num"><strong>311</strong> <span class="badge ok">120 Hz+</span></td><td class="num">0 / 6 / 46</td></tr>
-      <tr><td><strong>50 MiB Paged Scroll (60f)</strong></td><td class="num">16.52 ms</td><td class="num">1.19 ms</td><td class="num">0.02 ms</td><td class="num"><strong>4.01 ms</strong></td><td class="num">5.99 ms</td><td class="num"><strong>248</strong> <span class="badge ok">120 Hz+</span></td><td class="num">0 / 7 / 121</td></tr>
+      <tr><td><strong>Obsidian Dark (Code)</strong></td><td class="num">8.85 ms</td><td class="num">0.38 ms</td><td class="num">0.01 ms</td><td class="num"><strong>2.77 ms</strong></td><td class="num">3.45 ms</td><td class="num"><strong>360</strong> <span class="badge ok">120 Hz+</span></td><td class="num">0 / 6 / 46</td></tr>
+      <tr><td><strong>Blood Crimson (Code)</strong></td><td class="num">10.20 ms</td><td class="num">0.46 ms</td><td class="num">0.01 ms</td><td class="num"><strong>3.46 ms</strong></td><td class="num">4.21 ms</td><td class="num"><strong>288</strong> <span class="badge ok">120 Hz+</span></td><td class="num">0 / 6 / 46</td></tr>
+      <tr><td><strong>Classic Light (Code)</strong></td><td class="num">8.82 ms</td><td class="num">0.33 ms</td><td class="num">0.01 ms</td><td class="num"><strong>2.14 ms</strong></td><td class="num">2.71 ms</td><td class="num"><strong>467</strong> <span class="badge ok">120 Hz+</span></td><td class="num">0 / 6 / 46</td></tr>
+      <tr><td><strong>Boreal Aurora (GPU FX)</strong></td><td class="num">10.51 ms</td><td class="num">0.35 ms</td><td class="num">0.01 ms</td><td class="num"><strong>4.92 ms</strong></td><td class="num">5.36 ms</td><td class="num"><strong>203</strong> <span class="badge ok">120 Hz+</span></td><td class="num">112 / 6 / 88</td></tr>
+      <tr><td><strong>Plastic Blood (GPU FX)</strong></td><td class="num">10.65 ms</td><td class="num">0.35 ms</td><td class="num">0.01 ms</td><td class="num"><strong>4.80 ms</strong></td><td class="num">4.91 ms</td><td class="num"><strong>208</strong> <span class="badge ok">120 Hz+</span></td><td class="num">96 / 6 / 133</td></tr>
+      <tr><td><strong>Live Scroll Stress (60f)</strong></td><td class="num">7.47 ms</td><td class="num">0.35 ms</td><td class="num">0.01 ms</td><td class="num"><strong>2.80 ms</strong></td><td class="num">3.28 ms</td><td class="num"><strong>357</strong> <span class="badge ok">120 Hz+</span></td><td class="num">0 / 6 / 46</td></tr>
+      <tr><td><strong>50 MiB Paged Scroll (60f)</strong></td><td class="num">15.16 ms</td><td class="num">0.76 ms</td><td class="num">0.01 ms</td><td class="num"><strong>3.36 ms</strong></td><td class="num">6.60 ms</td><td class="num"><strong>297</strong> <span class="badge ok">120 Hz+</span></td><td class="num">0 / 7 / 121</td></tr>
     </tbody></table></div>
   </section>
 
@@ -408,18 +418,18 @@
     <div class="grid-2">
       <div class="mini"><h3>Syntax Engine &amp; Piece-Table Micro-Benchmarks</h3><table><tbody>
         <tr><td>Lines tokenized</td><td class="num"><strong>7,760</strong> (43,120 spans)</td></tr>
-        <tr><td>Total tokenization time</td><td class="num">24.60 ms (3.17 µs/line)</td></tr>
-        <tr><td>Syntax highlighter throughput</td><td class="num"><strong>315,408 ln/s</strong> · 10.91 MiB/s</td></tr>
-        <tr><td>Piece Table 10k sequential inserts</td><td class="num"><strong>373 µs</strong> (37 ns/op · 2 pieces)</td></tr>
-        <tr><td>Piece Table 1k random inserts</td><td class="num">1477 µs (1926 pieces)</td></tr>
-        <tr><td>Piece Table 2k undo + redo ops</td><td class="num"><strong>5086 µs</strong> (2543 ns/op)</td></tr>
+        <tr><td>Total tokenization time</td><td class="num">22.83 ms (2.94 µs/line)</td></tr>
+        <tr><td>Syntax highlighter throughput</td><td class="num"><strong>339,814 ln/s</strong> · 11.76 MiB/s</td></tr>
+        <tr><td>Piece Table 10k sequential inserts</td><td class="num"><strong>359 µs</strong> (35 ns/op · 2 pieces)</td></tr>
+        <tr><td>Piece Table 1k random inserts</td><td class="num">1381 µs (1926 pieces)</td></tr>
+        <tr><td>Piece Table 2k undo + redo ops</td><td class="num"><strong>4438 µs</strong> (2219 ns/op)</td></tr>
       </tbody></table></div>
       <div class="mini"><h3>GPU Desktop Runtime Summary</h3><table><tbody>
-        <tr><td>GPU Retina 2× session footprint / RSS</td><td class="num"><strong>93.03 MiB</strong> / 83.76 MiB</td></tr>
-        <tr><td>Boreal Aurora GPU FX vs Obsidian</td><td class="num">6.31 ms vs 2.69 ms</td></tr>
-        <tr><td>Plastic Blood GPU FX avg frame</td><td class="num"><strong>6.00 ms</strong></td></tr>
-        <tr><td>50 MiB Paged Scroll avg / max</td><td class="num"><strong>4.01 ms</strong> / 5.99 ms</td></tr>
-        <tr><td>Total suite runtime (100% pure Blood)</td><td class="num"><strong>2097 ms</strong></td></tr>
+        <tr><td>GPU Retina 2× session footprint / RSS</td><td class="num"><strong>70.89 MiB</strong> / 65.46 MiB</td></tr>
+        <tr><td>Boreal Aurora GPU FX vs Obsidian</td><td class="num">4.92 ms vs 2.77 ms</td></tr>
+        <tr><td>Plastic Blood GPU FX avg frame</td><td class="num"><strong>4.80 ms</strong></td></tr>
+        <tr><td>50 MiB Paged Scroll avg / max</td><td class="num"><strong>3.36 ms</strong> / 6.60 ms</td></tr>
+        <tr><td>Total suite runtime (100% pure Blood)</td><td class="num"><strong>1833 ms</strong></td></tr>
       </tbody></table></div>
     </div>
   </section>

@@ -1,5 +1,5 @@
 // src/native/macos_menu.c
-// Native macOS system menu bar (NSApp.mainMenu), Finder file-drop, right-click,
+// Native macOS system menu bar (NSApp.mainMenu), Finder file-drop,
 // OS font catalog, and cross-platform OS memory/CPU telemetry bridge for BloodPad.
 // Uses dynamic Objective-C runtime lookup on macOS, and compiles cleanly to
 // lightweight platform implementations / stubs on Linux and Windows.
@@ -166,56 +166,9 @@ static signed char bp_perform_drag_operation(id self, SEL _cmd, id sender) {
 typedef struct {
     double x;
     double y;
-} bp_point_t;
-
-typedef struct {
-    double x;
-    double y;
     double w;
     double h;
 } bp_rect_t;
-
-#define BP_RCLICK_CAP 16
-static uint64_t g_rclick_q[BP_RCLICK_CAP];
-static uint32_t g_rclick_head = 0u;
-static uint32_t g_rclick_tail = 0u;
-
-static void bp_push_rclick(double x_pt, double y_pt) {
-    if (x_pt < 0.0) x_pt = 0.0;
-    if (y_pt < 0.0) y_pt = 0.0;
-    uint64_t x16 = (uint64_t)(x_pt * 16.0 + 0.5);
-    uint64_t y16 = (uint64_t)(y_pt * 16.0 + 0.5);
-    uint64_t packed = (1ULL << 63) | ((x16 & 0x7FFFFFFFULL) << 32) | (y16 & 0xFFFFFFFFULL);
-    uint32_t next = (g_rclick_head + 1u) % BP_RCLICK_CAP;
-    if (next != g_rclick_tail) {
-        g_rclick_q[g_rclick_head] = packed;
-        g_rclick_head = next;
-    }
-    if (g_post_event && g_host_handle != 0u) {
-        g_post_event(g_host_handle, 1u, 0u, 0, 0);
-    }
-}
-
-static void bp_right_mouse_down(id self, SEL _cmd, id event) {
-    (void)_cmd;
-    if (!self || !event) return;
-#if defined(__aarch64__)
-    id win = bp_msg0(event, "window");
-    id cv = win ? bp_msg0(win, "contentView") : self;
-    if (!cv) cv = self;
-    bp_point_t pt = ((bp_point_t (*)(id, SEL))objc_msgSend)(event, sel_registerName("locationInWindow"));
-    bp_point_t local = ((bp_point_t (*)(id, SEL, bp_point_t, id))objc_msgSend)(
-        cv, sel_registerName("convertPoint:fromView:"), pt, (id)NULL
-    );
-    bp_rect_t bnd = ((bp_rect_t (*)(id, SEL))objc_msgSend)(cv, sel_registerName("bounds"));
-    signed char flipped = ((signed char (*)(id, SEL))objc_msgSend)(cv, sel_registerName("isFlipped"));
-    double y_top = flipped ? local.y : (bnd.h - local.y);
-    bp_push_rclick(local.x, y_top);
-#else
-    (void)self;
-    (void)event;
-#endif
-}
 
 static void bp_attach_drag_target(id obj, id dragged_types) {
     if (!obj || !dragged_types) return;
@@ -242,17 +195,9 @@ static void bp_register_file_drop(id nsapp) {
         id win = ((id (*)(id, SEL, unsigned long))objc_msgSend)(wins, sel_obj_at, i);
         if (!win) continue;
         bp_attach_drag_target(win, types);
-        Class win_cls = object_getClass(win);
-        if (win_cls) {
-            class_replaceMethod(win_cls, sel_registerName("rightMouseDown:"), (IMP)bp_right_mouse_down, "v@:@");
-        }
         id cv = bp_msg0(win, "contentView");
         if (cv) {
             bp_attach_drag_target(cv, types);
-            Class cv_cls = object_getClass(cv);
-            if (cv_cls) {
-                class_replaceMethod(cv_cls, sel_registerName("rightMouseDown:"), (IMP)bp_right_mouse_down, "v@:@");
-            }
         }
     }
 }
@@ -716,13 +661,6 @@ void bloodpad_macos_menu_set_recents(const uint8_t *names_buf, size_t names_len)
     }
 }
 
-uint64_t bloodpad_macos_menu_poll_rclick(void) {
-    if (g_rclick_tail == g_rclick_head) return 0u;
-    uint64_t packed = g_rclick_q[g_rclick_tail];
-    g_rclick_tail = (g_rclick_tail + 1u) % BP_RCLICK_CAP;
-    return packed;
-}
-
 /// Returns packed macOS window chrome metrics from the live `NSWindow`:
 ///   bit 32      : `is_fullscreen` (`NSWindowStyleMaskFullScreen`)
 ///   bits 16..31 : `left_inset_pt` (exact safe inset right of green traffic light, or 12pt in fullscreen)
@@ -786,10 +724,6 @@ uint32_t bloodpad_macos_menu_poll(void) {
 uint64_t bloodpad_macos_menu_poll_drop(uint8_t *out_buf, size_t out_cap) {
     (void)out_buf;
     (void)out_cap;
-    return 0u;
-}
-
-uint64_t bloodpad_macos_menu_poll_rclick(void) {
     return 0u;
 }
 

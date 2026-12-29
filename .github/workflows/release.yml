@@ -27,7 +27,7 @@ jobs:
     timeout-minutes: 25
     outputs:
       # The release tag (`v0.1.0`), version (`0.1.0`), channel (`stable` or `prerelease`), and
-      # pinned Blood toolchain (`0.0.25`). Downstream jobs read all of these from here so dry runs
+      # pinned Blood toolchain (`0.0.26`). Downstream jobs read all of these from here so dry runs
       # and tagged pushes follow the exact same path.
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}

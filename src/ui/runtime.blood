@@ -995,7 +995,7 @@ priv fn apply_live_msg(
         pending_focus = .Some(out_id)
     }
     sync_macos_menu_checks(state)
-    ui.dispatch_commit(mut scene, move sink)
+    ui.dispatch_enqueue(mut scene, move sink)
     scene.invalidate()
 }
 
@@ -1455,8 +1455,10 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
                     scene.invalidate()
                 }
             }
-            // Cross-platform Ctrl+Click opens the context menu cleanly on macOS, Linux, and Windows.
-            if ev.kind == 4u32 && (ev.mods & 8u32) != 0u32 && (state.modal is .None) {
+            // Cross-platform native right-click (macOS/Wayland/X11/Win32 via `ui.engine.BUTTON_SHIFT`)
+            // and Ctrl+Click open the context menu cleanly at exact pointer coordinates.
+            let is_right_btn = ((ev.mods & ui.engine.BUTTON_MASK) >> ui.engine.BUTTON_SHIFT) == 1u32
+            if ev.kind == 4u32 && (is_right_btn || (ev.mods & 8u32) != 0u32) && (state.modal is .None) {
                 if dispatch_context_click(mut state, scene, ptr_x, ptr_y) {
                     scene.invalidate()
                     continue
@@ -1479,7 +1481,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
                     }
                     .On { msg } => {
                         apply_live_msg(mut state, mut sh, mut scene, move msg, code_id, modal_id, goto_input_id, palette_input_id, find_input_id, mut pending_focus, job_ch)
-                        pump = .Draw
+                        pump = rd.after_on(mut scene)
                     }
                 }
             }
@@ -1535,19 +1537,8 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
             }
         }
 
-        // Drain any native macOS system menu bar commands, right-clicks, and Finder file drops immediately.
+        // Drain any native macOS system menu bar commands and Finder file drops immediately.
         if std.os.macos() {
-            loop {
-                let rc = MacMenuSys.poll_rclick()
-                if rc == 0u64 { break }
-                let rx = (((rc >> 32u64) & 0x7FFFFFFFu64).to_f32()) / 16.0
-                let ry = ((rc & 0xFFFFFFFFu64).to_f32()) / 16.0
-                tip_sm.on_pointer_down()
-                state.tooltip_visible = false
-                if dispatch_context_click(mut state, scene, rx, ry) {
-                    scene.invalidate()
-                }
-            }
             loop {
                 let cmd = MacMenuSys.poll()
                 if cmd == 0u32 { break }
@@ -1605,7 +1596,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
                             apply_live_msg(mut state, mut sh, mut scene, move msg, code_id, modal_id, goto_input_id, palette_input_id, find_input_id, mut pending_focus, job_ch)
                             if is_force { scene.invalidate() }
                             dev_scene.invalidate()
-                            dpump = .Draw
+                            dpump = drd.after_on(mut dev_scene)
                         }
                     }
                 }

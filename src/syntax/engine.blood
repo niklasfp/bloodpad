@@ -888,6 +888,7 @@ priv fn scan_rule_list(
     line_bytes: [u8],
     pos: u64,
     depth: u64,
+    mut scratch: regex.Scratch,
     mut best: Candidate,
 ) {
     if depth >= MAX_INCLUDE_DEPTH { return }
@@ -900,7 +901,7 @@ priv fn scan_rule_list(
             .Match { matcher, .. } => {
                 match matcher {
                     .Some(m) => {
-                        match m.find_bytes_at(line_bytes, pos) {
+                        match m.find_bytes_at_scratch(line_bytes, pos, mut scratch) {
                             .Some(sp) => {
                                 if !best.found || sp.lo < best.lo {
                                     best = Candidate {
@@ -921,7 +922,7 @@ priv fn scan_rule_list(
             .BeginEnd { begin_matcher, .. } => {
                 match begin_matcher {
                     .Some(m) => {
-                        match m.find_bytes_at(line_bytes, pos) {
+                        match m.find_bytes_at_scratch(line_bytes, pos, mut scratch) {
                             .Some(sp) => {
                                 if !best.found || sp.lo < best.lo {
                                     best = Candidate {
@@ -941,20 +942,20 @@ priv fn scan_rule_list(
             }
             .Include { target } => {
                 if target == "$$self" || target == "$$base" {
-                    scan_rule_list(g, g.root_patterns.view_of(), line_bytes, pos, depth + 1u64, mut best)
+                    scan_rule_list(g, g.root_patterns.view_of(), line_bytes, pos, depth + 1u64, mut scratch, mut best)
                 } else if target.starts_with("#") && target.len() > 1u64 {
                     let key_v: view str = target[1u64..target.len()]
                     match g.repo.lookup(key_v.to_owned()) {
                         .Some(ref_id) => {
                             let one: Vec<u64> = [ref_id]
-                            scan_rule_list(g, one.view_of(), line_bytes, pos, depth + 1u64, mut best)
+                            scan_rule_list(g, one.view_of(), line_bytes, pos, depth + 1u64, mut scratch, mut best)
                         }
                         .None => {}
                     }
                 }
             }
             .Group { patterns } => {
-                scan_rule_list(g, patterns.view_of(), line_bytes, pos, depth + 1u64, mut best)
+                scan_rule_list(g, patterns.view_of(), line_bytes, pos, depth + 1u64, mut scratch, mut best)
             }
         }
     }
@@ -974,32 +975,30 @@ priv fn push_span(mut out: Vec<TokenSpan>, start: u64, end: u64, scope: str) {
     out.push(TokenSpan { start, end, scope: scope.clone(), role })
 }
 
-/// Tokenizes a sub-slice `[slo, shi)` of `line` using nested capture `patterns` (e.g. VS Code C# `#type` / `#numeric-literal`).
+/// Tokenizes a sub-slice `[slo, shi)` of `line_bytes` using nested capture `patterns` (e.g. VS Code C# `#type` / `#numeric-literal`).
 priv fn tokenize_capture_patterns(
     g: TmGrammar,
     rule_ids: [u64],
-    line: str,
+    line_bytes: [u8],
     slo: u64,
     shi: u64,
     fallback_scope: str,
     depth: u64,
+    mut scratch: regex.Scratch,
     mut out: Vec<TokenSpan>,
 ) {
     if shi <= slo || depth >= 3u64 || rule_ids.len() == 0u64 {
         push_span(mut out, slo, shi, fallback_scope)
         return
     }
-    let slice_v: view str = line[slo..shi]
-    let slice_str = slice_v.to_owned()
-    let slice_bytes = std.bytes.of_str(slice_str)
-    let bv = slice_bytes.view_of()
-    let slen = slice_str.len()
+    let bv = line_bytes[slo..shi]
+    let slen = shi - slo
     let p: u64 = 0u64
     let steps: u64 = 0u64
     while p < slen && steps < 64u64 {
         steps += 1u64
         let best = Candidate { found: false, is_end: false, rule_idx: 0u64, lo: slen, hi: slen }
-        scan_rule_list(g, rule_ids, bv, p, 0u64, mut best)
+        scan_rule_list(g, rule_ids, bv, p, 0u64, mut scratch, mut best)
         if !best.found {
             push_span(mut out, slo + p, slo + slen, fallback_scope)
             return
@@ -1014,7 +1013,7 @@ priv fn tokenize_capture_patterns(
                     let sc = if !name.is_empty() { name } else { fallback_scope }
                     let local_out: Vec<TokenSpan> = []
                     match matcher {
-                        .Some(m) => emit_captured_spans(g, slice_str, m, best.lo, best.hi, sc, captures.view_of(), depth + 1u64, mut local_out)
+                        .Some(m) => emit_captured_spans(g, bv, m, best.lo, best.hi, sc, captures.view_of(), depth + 1u64, mut scratch, mut local_out)
                         .None => push_span(mut local_out, best.lo, best.hi, sc)
                     }
                     for li in 0u64..local_out.len() {
@@ -1025,7 +1024,7 @@ priv fn tokenize_capture_patterns(
                     let sc = if !name.is_empty() { name } else { fallback_scope }
                     let local_out: Vec<TokenSpan> = []
                     match begin_matcher {
-                        .Some(bm) => emit_captured_spans(g, slice_str, bm, best.lo, best.hi, sc, begin_captures.view_of(), depth + 1u64, mut local_out)
+                        .Some(bm) => emit_captured_spans(g, bv, bm, best.lo, best.hi, sc, begin_captures.view_of(), depth + 1u64, mut scratch, mut local_out)
                         .None => push_span(mut local_out, best.lo, best.hi, sc)
                     }
                     for li in 0u64..local_out.len() {
@@ -1045,20 +1044,21 @@ priv fn tokenize_capture_patterns(
 /// Emits capture sub-spans (if configured, including nested `patterns`) for a matched `[lo, hi)` span, falling back to `fallback_scope`.
 priv fn emit_captured_spans(
     g: TmGrammar,
-    line: str,
+    line_bytes: [u8],
     m: regex.Matcher,
     lo: u64,
     hi: u64,
     fallback_scope: str,
     captures: [CaptureScope],
     depth: u64,
+    mut scratch: regex.Scratch,
     mut out: Vec<TokenSpan>,
 ) {
     if captures.len() == 0u64 {
         push_span(mut out, lo, hi, fallback_scope)
         return
     }
-    let cap_opt = m.captures_at(line, lo)
+    let cap_opt = m.captures_bytes_span_scratch(line_bytes, regex.Span { lo, hi }, mut scratch)
     let .Some(caps) = cap_opt else {
         push_span(mut out, lo, hi, fallback_scope)
         return
@@ -1096,7 +1096,7 @@ priv fn emit_captured_spans(
     }
     if sub_lo.len() == 0u64 {
         if grp0_pat_ci is .Some(ci0) {
-            tokenize_capture_patterns(g, captures[ci0].patterns.view_of(), line, lo, hi, base_scope, depth, mut out)
+            tokenize_capture_patterns(g, captures[ci0].patterns.view_of(), line_bytes, lo, hi, base_scope, depth, mut scratch, mut out)
         } else {
             push_span(mut out, lo, hi, base_scope)
         }
@@ -1129,7 +1129,7 @@ priv fn emit_captured_spans(
         }
         let c_sc = if !captures[ci].name.is_empty() { captures[ci].name } else { base_scope }
         if captures[ci].patterns.len() > 0u64 {
-            tokenize_capture_patterns(g, captures[ci].patterns.view_of(), line, slo, shi, c_sc, depth, mut out)
+            tokenize_capture_patterns(g, captures[ci].patterns.view_of(), line_bytes, slo, shi, c_sc, depth, mut scratch, mut out)
         } else {
             push_span(mut out, slo, shi, c_sc)
         }
@@ -1167,10 +1167,14 @@ pub fn tokenize_line(g: TmGrammar, line: str, in_state: LineState) -> (Vec<Token
     } else {
         total_len
     }
-    let sub_v: view str = line[0u64..tok_len]
-    let sub_str = sub_v.to_owned()
-    let line_bytes = std.bytes.of_str(sub_str)
+    let line_bytes = if tok_len < total_len {
+        let sub_v: view str = line[0u64..tok_len]
+        std.bytes.of_str(sub_v.to_owned())
+    } else {
+        std.bytes.of_str(line)
+    }
     let bytes_v = line_bytes.view_of()
+    let scratch = regex.Scratch.new()
 
     let pos: u64 = 0u64
     let steps: u64 = 0u64
@@ -1187,11 +1191,11 @@ pub fn tokenize_line(g: TmGrammar, line: str, in_state: LineState) -> (Vec<Token
                     if has_while {
                         match while_matcher {
                             .Some(wm) => {
-                                match wm.find_bytes_at(bytes_v, pos) {
+                                match wm.find_bytes_at_scratch(bytes_v, pos, mut scratch) {
                                     .Some(sp) => {
                                         if sp.lo == pos {
                                             let sc = if !name.is_empty() { name } else { g.scope_name }
-                                            emit_captured_spans(g, sub_str, wm, sp.lo, sp.hi, sc, while_captures.view_of(), 0u64, mut out)
+                                            emit_captured_spans(g, bytes_v, wm, sp.lo, sp.hi, sc, while_captures.view_of(), 0u64, mut scratch, mut out)
                                             pos = sp.hi
                                         } else {
                                             keep = false
@@ -1221,7 +1225,7 @@ pub fn tokenize_line(g: TmGrammar, line: str, in_state: LineState) -> (Vec<Token
         let best = Candidate { found: false, is_end: false, rule_idx: 0u64, lo: tok_len, hi: tok_len }
 
         if stack.len() == 0u64 {
-            scan_rule_list(g, g.root_patterns.view_of(), bytes_v, pos, 0u64, mut best)
+            scan_rule_list(g, g.root_patterns.view_of(), bytes_v, pos, 0u64, mut scratch, mut best)
         } else {
             let top = stack[stack.len() - 1u64]
             if top.rule_idx < g.rules.len() {
@@ -1230,7 +1234,7 @@ pub fn tokenize_line(g: TmGrammar, line: str, in_state: LineState) -> (Vec<Token
                         // First check `end` pattern of the active BeginEnd frame.
                         match end_matcher {
                             .Some(em) => {
-                                match em.find_bytes_at(bytes_v, pos) {
+                                match em.find_bytes_at_scratch(bytes_v, pos, mut scratch) {
                                     .Some(sp) => {
                                         best = Candidate {
                                             found: true
@@ -1246,7 +1250,7 @@ pub fn tokenize_line(g: TmGrammar, line: str, in_state: LineState) -> (Vec<Token
                             .None => {}
                         }
                         // Inner rules compete for strictly earlier match positions.
-                        scan_rule_list(g, patterns.view_of(), bytes_v, pos, 0u64, mut best)
+                        scan_rule_list(g, patterns.view_of(), bytes_v, pos, 0u64, mut scratch, mut best)
                     }
                     _ => {}
                 }
@@ -1271,7 +1275,7 @@ pub fn tokenize_line(g: TmGrammar, line: str, in_state: LineState) -> (Vec<Token
                     .BeginEnd { name, end_matcher, end_captures, .. } => {
                         let sc = if !name.is_empty() { name.clone() } else { top_sc }
                         match end_matcher {
-                            .Some(em) => emit_captured_spans(g, sub_str, em, best.lo, best.hi, sc, end_captures.view_of(), 0u64, mut out)
+                            .Some(em) => emit_captured_spans(g, bytes_v, em, best.lo, best.hi, sc, end_captures.view_of(), 0u64, mut scratch, mut out)
                             .None => push_span(mut out, best.lo, best.hi, sc)
                         }
                     }
@@ -1288,7 +1292,7 @@ pub fn tokenize_line(g: TmGrammar, line: str, in_state: LineState) -> (Vec<Token
                 .Match { name, matcher, captures, .. } => {
                     let sc = if !name.is_empty() { name.clone() } else { active_scope(g, stack.view_of()) }
                     match matcher {
-                        .Some(m) => emit_captured_spans(g, sub_str, m, best.lo, best.hi, sc, captures.view_of(), 0u64, mut out)
+                        .Some(m) => emit_captured_spans(g, bytes_v, m, best.lo, best.hi, sc, captures.view_of(), 0u64, mut scratch, mut out)
                         .None => push_span(mut out, best.lo, best.hi, sc)
                     }
                     pos = if best.hi > pos { best.hi } else { best.lo + 1u64 }
@@ -1296,7 +1300,7 @@ pub fn tokenize_line(g: TmGrammar, line: str, in_state: LineState) -> (Vec<Token
                 .BeginEnd { name, content_name, begin_matcher, begin_captures, .. } => {
                     let sc = if !name.is_empty() { name.clone() } else { active_scope(g, stack.view_of()) }
                     match begin_matcher {
-                        .Some(bm) => emit_captured_spans(g, sub_str, bm, best.lo, best.hi, sc, begin_captures.view_of(), 0u64, mut out)
+                        .Some(bm) => emit_captured_spans(g, bytes_v, bm, best.lo, best.hi, sc, begin_captures.view_of(), 0u64, mut scratch, mut out)
                         .None => push_span(mut out, best.lo, best.hi, sc)
                     }
                     if stack.len() < MAX_STACK_DEPTH {
@@ -1334,10 +1338,10 @@ pub fn tokenize_line(g: TmGrammar, line: str, in_state: LineState) -> (Vec<Token
                 .BeginEnd { end_src, end_matcher, .. } => {
                     match end_matcher {
                         .Some(em) => {
-                            if em.find_bytes_at(bytes_v, tok_len).is_some() {
+                            if em.find_bytes_at_scratch(bytes_v, tok_len, mut scratch).is_some() {
                                 popped = true
                             } else if end_src == "\\n" || end_src == "\\r?\\n" || end_src == "(?:\\n|$)" {
-                                if em.find_bytes_at(nl_only.view_of(), 0u64).is_some() {
+                                if em.find_bytes_at_scratch(nl_only.view_of(), 0u64, mut scratch).is_some() {
                                     popped = true
                                 }
                             }

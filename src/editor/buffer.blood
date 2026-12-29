@@ -910,7 +910,7 @@ pub fn TextBuffer.line_text_capped(b: TextBuffer, line_idx: u64, max_bytes: u64)
     if e <= s { return "" }
     let len = if e - s > max_bytes { max_bytes } else { e - s }
     let raw = b.read_range_cached(s, len)
-    bytes_to_utf8_lossy(raw.view_of())
+    raw.into_str_lossy()
 }
 
 /// Reads 0-based `line_idx` as a UTF-8 string (default 4096-byte UI cap).
