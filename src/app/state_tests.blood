@@ -683,6 +683,82 @@ test "session restore persists file-backed tabs, dirty untitled scratchpads, car
     }
 }
 
+test "closing all tabs persists 0-tab Home session, prunes stale backups, and restores without reopening last file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_empty_session_")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        let cfg_dir = std.path.join(tmp.path(), "cfg")
+        let ws_dir = std.path.join(tmp.path(), "proj")
+        std.sys.Fs.make_dir_all(ws_dir)?
+        let disk_file = std.path.join(ws_dir, "last.txt")
+        std.sys.write_text(disk_file, "remember me?\n")?
+
+        let st = bloodpad.state.initial_state()
+        let disk_buf = bloodpad.buffer.TextBuffer.open_file(disk_file)?
+        let plain_g = bloodpad.textmate.detect_grammar_index(st.grammars.view_of(), "last.txt")
+        let tab0 = bloodpad.state.make_tab(10u64, "last.txt", disk_file, move disk_buf, plain_g)
+        let dirty_buf = bloodpad.buffer.TextBuffer.from_str("unsaved note\n")
+        dirty_buf.dirty = true
+        let tab1 = bloodpad.state.make_tab(11u64, "scratch.txt", "", move dirty_buf, plain_g)
+        st.tabs = [move tab0, move tab1]
+        st.active_tab = 0u64
+        st.next_tab_id = 12u64
+
+        // Save initial 2-tab session (including dirty backup file for tab 11)
+        let sync = bloodpad.config.SessionSyncState.capture(st, 1_000u64)
+        assert bloodpad.config.save_session_to_dir(st, cfg_dir)
+        let bak_path = std.path.join(std.path.join(cfg_dir, "backup"), "tab_11.bak")
+        assert std.sys.Fs.exists(bak_path)?
+
+        // Close first tab -> 1 tab left -> immediate structural flush
+        bloodpad.state.reduce(mut st, .CloseTab { idx: 0u64 })
+        assert st.tabs.len() == 1u64
+        assert sync.step_in_dir(mut st, cfg_dir, 2_000u64)
+
+        // Close last tab -> 0-tab Home -> immediate structural flush & orphaned .bak cleanup
+        bloodpad.state.reduce(mut st, .CloseTab { idx: 0u64 })
+        assert st.tabs.is_empty()
+        assert sync.step_in_dir(mut st, cfg_dir, 3_000u64)
+        assert !st.session_dirty
+        assert !(std.sys.Fs.exists(bak_path)?)
+
+        // Relaunching into a fresh initial_state() (3 sample tabs) must restore 0-tab Home, not last.txt or sample tabs
+        let fresh = bloodpad.state.initial_state()
+        assert fresh.tabs.len() == 3u64
+        assert bloodpad.config.restore_session_from_dir(mut fresh, cfg_dir)
+        assert fresh.tabs.is_empty()
+        assert fresh.active_tab == 0u64
+        assert fresh.next_tab_id == 12u64
+        assert fresh.workspace.root_path.is_empty()
+
+        // Workspace changes made while on 0-tab Home flush immediately and restore with 0 tabs
+        let ws = bloodpad.folder_tree.open_workspace(ws_dir, false)
+        bloodpad.state.reduce(mut st, .ApplyWorkspaceState { ws: move ws })
+        assert sync.step_in_dir(mut st, cfg_dir, 4_000u64)
+        let fresh_ws = bloodpad.state.initial_state()
+        assert bloodpad.config.restore_session_from_dir(mut fresh_ws, cfg_dir)
+        assert fresh_ws.tabs.is_empty()
+        assert fresh_ws.workspace.open
+        assert fresh_ws.workspace.root_path == ws_dir
+
+        // CloseAllTabs from multi-tab state also flushes 0-tab session cleanly
+        bloodpad.state.reduce(mut st, .CloseWorkspace)
+        assert sync.step_in_dir(mut st, cfg_dir, 5_000u64)
+        bloodpad.state.reduce(mut st, .NewTab)
+        bloodpad.state.reduce(mut st, .NewTab)
+        assert sync.step_in_dir(mut st, cfg_dir, 6_000u64)
+        bloodpad.state.reduce(mut st, .CloseAllTabs)
+        assert st.tabs.is_empty()
+        assert sync.step_in_dir(mut st, cfg_dir, 7_000u64)
+
+        let fresh_all = bloodpad.state.initial_state()
+        assert bloodpad.config.restore_session_from_dir(mut fresh_all, cfg_dir)
+        assert fresh_all.tabs.is_empty()
+        assert fresh_all.workspace.root_path.is_empty()
+    }
+}
+
 test "Tier 3.1: Lua macro recording, playback, run-N/until-EOF, single-step undo, sandbox limits, and read-only guard" {
     // 1. Live recording emits readable, coalesced Lua script
     let st = bloodpad.state.state_with_tab("items.txt", "", bloodpad.buffer.TextBuffer.from_str("alpha\nbeta\ngamma\ndelta\n"))
