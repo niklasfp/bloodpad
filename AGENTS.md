@@ -4,7 +4,7 @@
 
 ## Non-Negotiable Constraints & Conventions
 
-1. **100% Pure Blood (+ `src/native/macos_menu.c` FFI shim):** Do **not** introduce Python, TypeScript, JS/MJS, or shell scripts into the project.
+1. **100% Pure Blood Application (+ `src/native/macos_menu.c` FFI shim); TS/MJS/Shell for Tooling & CI:** Keep the BloodPad application itself (`src/`) 100% pure Blood (+ the thin `src/native/macos_menu.c` shim) with zero Python or non-Blood runtime dependencies. Support, packaging, release, and CI scripts (e.g., under `packaging/` or `.github/workflows/`) are explicitly allowed and should be written in **TypeScript (`.ts`), ES Modules (`.mjs`), or shell (`.sh`)** — avoid Python.
 2. **Desktop GPU Only:** Do not introduce `pkg/tui` or `pkg/terminal`.
 3. **UI Terminology:** Never mention "TextMate" anywhere in user-facing UI except inside `Settings → Syntax & Languages` solely to explain compatibility. Use "Syntax Highlighter" / "Syntax Scope".
 4. **Platform-Idiomatic Menus & Chrome:**
@@ -38,6 +38,7 @@ Single Blood package (`package.blood` at repo root with `src: "src"`, `toolchain
 - `src/perf/` — Built-in pure-Blood performance report & hardware-isolated history (`report.blood`, plus `report_tests.blood`).
 - `src/sync/` — Pure-Blood toolchain & API drift detector and PR-driven upgrade engine (`sync.blood`, plus `sync_tests.blood`; exposed via `--sync-blood`, `--sync-check`, `--sync-apply`, `--sync-verify`, `--sync-pr`).
 - `src/native/` — Thin platform C FFI shim (`macos_menu.c`).
+- `packaging/` — Cross-platform release/packaging metadata & TS/MJS/shell support scripts (`release-version.mjs`, `release-version.test.mjs`, `macos/Info.plist`, `macos/package.sh`, `linux/bloodpad.desktop`).
 
 ## Toolchain & Verification Gate
 

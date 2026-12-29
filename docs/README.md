@@ -12,6 +12,7 @@ Welcome to the documentation for **BloodPad**, a fast, standalone, Notepad++-ins
 | [Themes & Syntax Highlighting](themes-and-syntax.md) | All 13 themes (6 matte + 7 GPU-animated), 18 built-in grammars, and installing VS Code / GitHub Linguist grammars |
 | [Macros & Lua Scripting](macros-and-lua.md) | Recording/replaying macros, saving `.lua` scripts, sandboxed `pkg/lua` VM security model, and complete `editor.*` API reference |
 | [Architecture & Verification](architecture.md) | Pure-Blood package layout, Piece Table & 64 KiB LRU internals, GPU rendering, headless audits, `pkg/verify` formal proofs, and benchmarks |
+| [Releases & Prebuilt Installation](releasing.md) | Installing prebuilt macOS/Linux/Windows releases, SHA-256 checksum verification, SemVer tagging, and dry-run release workflow |
 | [Brand & GitHub Assets](brand-and-github-assets.md) | Official Dark/Light/Adaptive logo & icon kit, GitHub Social Preview & `<picture>` setup, and public-launch checklist |
 
 ## Quick Links

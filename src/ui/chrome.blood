@@ -929,7 +929,7 @@ priv fn draw_home_view(
     v.row("editor_body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
         if s.workspace.open && !s.workspace.root_path.is_empty() {
             draw_workspace_sidebar(mut v, p, s)
-            v.rect("ws_vrule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+            draw_v_splitter(mut v, p, "ws_splitter", 2u8, s.drag_splitter == 2u8, false)
         }
         v.col("home_view", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center, style: wrap_st }) { mut v =>
             let max_w: f32 = if s.viewport_w > 920.0 { 780.0 } else if s.viewport_w > 640.0 { s.viewport_w - 100.0 } else { 540.0 }
@@ -1190,7 +1190,25 @@ priv fn draw_search_results_drawer(
         "${s.search_drawer_total}${cap_s} match(es) in ${s.search_drawer_groups.len()} file(s)"
     }
 
-    v.rect("sr_top_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.border_strong) }) })
+    let sr_drag = s.drag_splitter == 1u8
+    let sr_split_st = v.style(ui.Style {
+        bg: .Some(if sr_drag { p.accent.with_alpha(0.32) } else { p.panel_bg })
+        hover_bg: .Some(p.accent.with_alpha(0.22))
+    })
+    v.col("sr_splitter", ui.Box { w: .Fill, h: .Fixed { pt: 5.0 }, justify: .Center, align: .Center, style: sr_split_st }) { mut v =>
+        v.on_drag { ev =>
+            match ev.kind {
+                .Start => .Some(.SplitterDragStart { target: 1u8 })
+                .Move => .Some(.SplitterDragMove { target: 1u8, delta: ev.dy })
+                .End | .Cancel => .Some(.SplitterDragEnd)
+            }
+        }
+        v.rect("sr_split_line", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: 1.0 }
+            style: v.style(ui.Style { bg: .Some(if sr_drag { p.accent } else { p.border_strong }) })
+        })
+    }
     v.col("search_drawer", ui.Box { w: .Fill, h: .Fixed { pt: s.search_drawer_h }, gap: 0.0, style: drawer_st }) { mut v =>
         v.on_key(.Up, ui.Mods {}, .SearchDrawerMoveSelection { delta: -1 })
         v.on_key(.Down, ui.Mods {}, .SearchDrawerMoveSelection { delta: 1 })
@@ -1209,11 +1227,18 @@ priv fn draw_search_results_drawer(
                 v.text("sr_meta", summary_str, meta_st)
             }
             v.row("sr_hdr_r", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
-                draw_tb_btn(mut v, p, "sr_prev", "chevron.up", "", false, .SearchDrawerMoveSelection { delta: -1 })
-                draw_tb_btn(mut v, p, "sr_next", "chevron.down", "", false, .SearchDrawerMoveSelection { delta: 1 })
-                draw_tb_sep(mut v, p, "sr_sep1")
-                draw_text_pill(mut v, p, "sr_shk", "−", false, .ResizeSearchDrawer { delta_h: -48.0 })
-                draw_text_pill(mut v, p, "sr_exp", "+", false, .ResizeSearchDrawer { delta_h: 48.0 })
+                if s.search_drawer_total > 0u64 {
+                    draw_tb_btn(mut v, p, "sr_prev", "chevron.up", "", false, .SearchDrawerMoveSelection { delta: -1 })
+                    draw_tb_btn(mut v, p, "sr_next", "chevron.down", "", false, .SearchDrawerMoveSelection { delta: 1 })
+                } else {
+                    let dis_st = v.style(ui.Style { pad: ui.Insets.xy(6.0, 4.0) })
+                    v.row("sr_prev", ui.Box { w: .Hug, h: .Hug, align: .Center, style: dis_st }) { mut v =>
+                        sf_icon(mut v, "sr_prev_ic", "chevron.up", 12.0, p.muted.with_alpha(0.38))
+                    }
+                    v.row("sr_next", ui.Box { w: .Hug, h: .Hug, align: .Center, style: dis_st }) { mut v =>
+                        sf_icon(mut v, "sr_next_ic", "chevron.down", 12.0, p.muted.with_alpha(0.38))
+                    }
+                }
                 draw_tb_btn(mut v, p, "sr_close", "xmark", "", false, .CloseSearchDrawer)
             }
         }

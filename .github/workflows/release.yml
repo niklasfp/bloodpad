@@ -1,0 +1,452 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  # A dry run: builds and packages every asset exactly as a tagged release does and keeps them as
+  # the `release-assets` artifact. It creates no Git tag and publishes no GitHub Release.
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to stamp into the dry-run assets, without the leading v (default: the package.blood version)"
+        required: false
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: Verify tag version & Blood gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      # The release tag (`v0.1.0`), version (`0.1.0`), channel (`stable` or `prerelease`), and
+      # pinned Blood toolchain (`0.0.25`). Downstream jobs read all of these from here so dry runs
+      # and tagged pushes follow the exact same path.
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      channel: ${{ steps.version.outputs.channel }}
+      toolchain: ${{ steps.version.outputs.toolchain }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify tag matches package.blood and src/app/model.blood
+        id: version
+        env:
+          DRY_RUN_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          node --test packaging/release-version.test.mjs
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            node packaging/release-version.mjs verify \
+              --dry-run-version "${DRY_RUN_VERSION}" \
+              --github-output "$GITHUB_OUTPUT"
+          else
+            node packaging/release-version.mjs verify \
+              --tag "${GITHUB_REF_NAME}" \
+              --github-output "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Clang 19 for Blood C23 compilation
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19
+          echo "BLOOD_CC=clang-19" >> "$GITHUB_ENV"
+
+      - name: Install pinned Blood toolchain
+        env:
+          PINNED_TOOLCHAIN: ${{ steps.version.outputs.toolchain }}
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "${tmp}"' EXIT
+          archive="blood-${PINNED_TOOLCHAIN}-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${PINNED_TOOLCHAIN}"
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (
+            cd "${tmp}"
+            grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256
+            sha256sum -c archive.sha256
+          )
+          rm -rf "$HOME/.local/blood"
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "${tmp}/${archive}" -C "$HOME/.local/blood"
+          test -x "$HOME/.local/blood/blood"
+          test -s "$HOME/.local/blood/std-store/sysroot.k2"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          "$HOME/.local/blood/blood" --version
+
+      - name: Run Blood verification gate (check, lint, test)
+        env:
+          BLOOD_TOOLCHAIN: ${{ steps.version.outputs.toolchain }}
+        run: |
+          set -euo pipefail
+          blood check
+          blood lint
+          blood test
+
+  build:
+    name: Build BloodPad (${{ matrix.target }})
+    needs: gate
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      RELEASE_TAG: ${{ needs.gate.outputs.tag }}
+      RELEASE_VERSION: ${{ needs.gate.outputs.version }}
+      PINNED_TOOLCHAIN: ${{ needs.gate.outputs.toolchain }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            blood_host: macos-arm64
+            archive: app
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            blood_host: linux-x86_64
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            blood_host: windows-x86_64
+            archive: zip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Linux desktop and packaging dependencies
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 \
+            zstd \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxcb1-dev \
+            libxcb-randr0-dev \
+            libharfbuzz-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libdbus-1-dev
+          echo "BLOOD_CC=clang-19" >> "$GITHUB_ENV"
+
+      - name: Configure Windows MSVC and Clang environment
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if ($vsPath) {
+              $vsDevCmd = Join-Path $vsPath "Common7\Tools\VsDevCmd.bat"
+              if (Test-Path $vsDevCmd) {
+                $envDump = cmd /c "`"$vsDevCmd`" -arch=amd64 -host_arch=amd64 -no_logo && set"
+                foreach ($line in $envDump) {
+                  if ($line -match '^([^=]+)=(.*)$') {
+                    $name = $matches[1]
+                    $val = $matches[2]
+                    if ($name -ieq 'PATH') {
+                      foreach ($p in ($val -split ';')) {
+                        if ($p) { Add-Content -Path $env:GITHUB_PATH -Value $p }
+                      }
+                    } elseif ($name -in @('INCLUDE', 'LIB', 'LIBPATH', 'WindowsSdkDir', 'WindowsSDKVersion', 'VCToolsInstallDir')) {
+                      Add-Content -Path $env:GITHUB_ENV -Value "$name=$val"
+                    }
+                  }
+                }
+              }
+            }
+          }
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path $llvmBin) {
+            Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
+            $env:PATH = "$llvmBin;$env:PATH"
+          }
+          clang --version
+          lld-link --version
+
+      - name: Install pinned Blood toolchain (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "${tmp}"' EXIT
+          archive="blood-${PINNED_TOOLCHAIN}-${{ matrix.blood_host }}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${PINNED_TOOLCHAIN}"
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (
+            cd "${tmp}"
+            grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum -c archive.sha256
+            else
+              shasum -a 256 -c archive.sha256
+            fi
+          )
+          rm -rf "$HOME/.local/blood"
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "${tmp}/${archive}" -C "$HOME/.local/blood"
+          test -x "$HOME/.local/blood/blood"
+          test -s "$HOME/.local/blood/std-store/sysroot.k2"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          "$HOME/.local/blood/blood" --version
+
+      - name: Install pinned Blood toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:PINNED_TOOLCHAIN
+          $archive = "blood-$ver-windows-x86_64.zip"
+          $base = "https://github.com/anomalyco/blood/releases/download/v$ver"
+          $tmp = Join-Path $env:RUNNER_TEMP "blood-dl"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          $zipPath = Join-Path $tmp $archive
+          $sumsPath = Join-Path $tmp "SHA256SUMS.txt"
+          Invoke-WebRequest -Uri "$base/$archive" -OutFile $zipPath
+          Invoke-WebRequest -Uri "$base/SHA256SUMS.txt" -OutFile $sumsPath
+          $sumLine = Select-String -Path $sumsPath -Pattern "  $([regex]::Escape($archive))$" | Select-Object -First 1
+          if (-not $sumLine) {
+            throw "Could not find $archive in Blood SHA256SUMS.txt"
+          }
+          $expected = ($sumLine.Line -split '\s+')[0].ToLowerInvariant()
+          $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            throw "SHA-256 mismatch for $archive: got $actual, expected $expected"
+          }
+          $dest = Join-Path $env:RUNNER_TEMP "blood"
+          if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+          Expand-Archive -Path $zipPath -DestinationPath $dest
+          $bloodExe = Get-ChildItem -Path $dest -Filter "blood.exe" -Recurse | Select-Object -First 1
+          if (-not $bloodExe) {
+            throw "blood.exe not found after extracting $archive"
+          }
+          $bloodDir = $bloodExe.DirectoryName
+          if (-not (Test-Path (Join-Path $bloodDir "std-store\sysroot.k2"))) {
+            throw "Expected std-store\sysroot.k2 beside blood.exe in $bloodDir"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $bloodDir
+          & $bloodExe.FullName --version
+
+      - name: Stamp release version and commit SHA into src/app/model.blood
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          node packaging/release-version.mjs stamp --version "${RELEASE_VERSION}" --sha "${SHORT_SHA}"
+
+      - name: Build and verify release binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          BLOOD_TOOLCHAIN: ${{ needs.gate.outputs.toolchain }}
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          blood build --release -o build/bloodpad
+          chmod 0755 build/bloodpad
+          VER_LINE="$(build/bloodpad --version)"
+          echo "Built binary reports: ${VER_LINE}"
+          REPORTED="$(printf '%s\n' "${VER_LINE}" | awk '{ print $2 }')"
+          if [ "${REPORTED}" != "${RELEASE_VERSION}" ]; then
+            echo "::error::build/bloodpad reports version '${REPORTED}', expected '${RELEASE_VERSION}'"
+            exit 1
+          fi
+
+      - name: Build and verify release binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          BLOOD_TOOLCHAIN: ${{ needs.gate.outputs.toolchain }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+          blood build --release -o build\bloodpad.exe
+          $verLine = (& .\build\bloodpad.exe --version | Select-Object -First 1).Trim()
+          Write-Host "Built binary reports: $verLine"
+          $reported = ($verLine -split '\s+')[1]
+          if ($reported -ne $env:RELEASE_VERSION) {
+            throw "build\bloodpad.exe reports version '$reported', expected '$env:RELEASE_VERSION'"
+          }
+
+      - name: Package BloodPad.app (macOS)
+        if: matrix.archive == 'app'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Uses the same script local macOS builds run, handed the binary built above. Fails if
+          # the binary version, Info.plist version, or ad-hoc signature does not survive the zip.
+          packaging/macos/package.sh \
+            --target "${{ matrix.target }}" \
+            --binary build/bloodpad \
+            --version "${RELEASE_VERSION}" \
+            --out bundle
+          mkdir -p dist
+          mv "bundle/bloodpad-${RELEASE_TAG}-${{ matrix.target }}.zip" dist/
+
+      - name: Package Linux tar.gz and unpacked tar.zst
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="bloodpad-${RELEASE_TAG}-${{ matrix.target }}"
+          mkdir -p "dist/${STAGE}/docs"
+          cp build/bloodpad "dist/${STAGE}/bloodpad"
+          chmod 0755 "dist/${STAGE}/bloodpad"
+          cp LICENSE README.md "dist/${STAGE}/"
+          cp docs/*.md "dist/${STAGE}/docs/"
+          # Desktop entry and icons in the XDG layout (`cp -R share/. ~/.local/share/` installs them).
+          install -Dm644 packaging/linux/bloodpad.desktop "dist/${STAGE}/share/applications/bloodpad.desktop"
+          install -Dm644 assets/brand/icon-dark.svg "dist/${STAGE}/share/icons/hicolor/scalable/apps/bloodpad.svg"
+          install -Dm644 assets/brand/icon-dark-512.png "dist/${STAGE}/share/icons/hicolor/512x512/apps/bloodpad.png"
+          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          rm -rf "dist/${STAGE}"
+
+          # Unpacked layout (`bin/bloodpad` + `share/` + docs) forward-compatible with Linux self-update.
+          ZST_STAGE="dist/${STAGE}-unpacked"
+          mkdir -p "${ZST_STAGE}/bin" "${ZST_STAGE}/docs"
+          cp build/bloodpad "${ZST_STAGE}/bin/bloodpad"
+          chmod 0755 "${ZST_STAGE}/bin/bloodpad"
+          cp LICENSE README.md "${ZST_STAGE}/"
+          cp docs/*.md "${ZST_STAGE}/docs/"
+          install -Dm644 packaging/linux/bloodpad.desktop "${ZST_STAGE}/share/applications/bloodpad.desktop"
+          install -Dm644 assets/brand/icon-dark.svg "${ZST_STAGE}/share/icons/hicolor/scalable/apps/bloodpad.svg"
+          install -Dm644 assets/brand/icon-dark-512.png "${ZST_STAGE}/share/icons/hicolor/512x512/apps/bloodpad.png"
+          tar -C "${ZST_STAGE}" -cf - . | zstd -19 -T0 -o "dist/${STAGE}.tar.zst"
+          rm -rf "${ZST_STAGE}"
+
+      - name: Package Windows portable zip
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = "bloodpad-$env:RELEASE_TAG-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "dist/$stage/docs" | Out-Null
+          Copy-Item "build/bloodpad.exe" "dist/$stage/"
+          Copy-Item "LICENSE", "README.md" "dist/$stage/"
+          Copy-Item "docs/*.md" "dist/$stage/docs/"
+          Compress-Archive -Path "dist/$stage" -DestinationPath "dist/$stage.zip"
+          Remove-Item -Recurse -Force "dist/$stage"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bloodpad-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  assets:
+    name: Collect release assets & checksums
+    needs: [gate, build]
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ needs.gate.outputs.tag }}
+
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          # Only the per-target build artifacts, so a prior `release-assets` artifact is never
+          # pulled back in.
+          pattern: bloodpad-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify expected release archive set
+        run: |
+          set -euo pipefail
+          EXPECTED=(
+            "release-assets/bloodpad-${RELEASE_TAG}-aarch64-apple-darwin.zip"
+            "release-assets/bloodpad-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz"
+            "release-assets/bloodpad-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.zst"
+            "release-assets/bloodpad-${RELEASE_TAG}-x86_64-pc-windows-msvc.zip"
+          )
+          for f in "${EXPECTED[@]}"; do
+            if [ ! -s "${f}" ]; then
+              echo "::error::Missing or empty expected release archive: ${f}"
+              exit 1
+            fi
+          done
+          COUNT="$(find release-assets -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.tar.zst' -o -name '*.zip' \) | wc -l)"
+          if [ "${COUNT}" -ne 4 ]; then
+            echo "::error::release-assets holds ${COUNT} archives; expected 4"
+            exit 1
+          fi
+
+      - name: Generate and verify SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          LC_ALL=C sha256sum -- bloodpad-* > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      # Exactly the files a release gets. A dry run (`workflow_dispatch`) ends here.
+      - name: Upload release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    needs: [gate, assets]
+    # Only a pushed `v*` tag publishes. A dry run has no tag and must never create a release.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ needs.gate.outputs.tag }}
+      RELEASE_CHANNEL: ${{ needs.gate.outputs.channel }}
+
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: release-assets
+
+      # Keep the release in draft state until every asset is attached so users never see an
+      # incomplete public release.
+      - name: Create draft release and attach assets
+        run: |
+          set -euo pipefail
+          CREATE_ARGS=(
+            --draft
+            --verify-tag
+            --title "BloodPad ${RELEASE_TAG}"
+            --generate-notes
+          )
+          if [ "${RELEASE_CHANNEL}" = "prerelease" ]; then
+            CREATE_ARGS+=(--prerelease)
+          fi
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            # Rerun recovery: the draft release already exists from an earlier partial run.
+            gh release upload "${RELEASE_TAG}" release-assets/* --clobber
+          else
+            gh release create "${RELEASE_TAG}" release-assets/* "${CREATE_ARGS[@]}"
+          fi
+
+      - name: Publish release
+        run: gh release edit "${RELEASE_TAG}" --draft=false

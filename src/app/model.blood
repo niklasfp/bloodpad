@@ -1,8 +1,11 @@
 namespace bloodpad.model
 
 /// Application version and build metadata shown in the About dialog and `--version`.
+/// `package.blood` is the single source of truth for `APP_VERSION` (verified by
+/// `packaging/release-version.mjs` and `.github/workflows/release.yml`); tagged release builds
+/// stamp prerelease versions and the commit SHA into these constants before `blood build --release`.
 pub const APP_VERSION: str = "0.1.0"
-pub const BUILD_GIT_SHA: str = "1772b51"
+pub const BUILD_GIT_SHA: str = "dev"
 pub const BUILD_TOOLCHAIN: str = "blood 0.0.25"
 
 /// Active modal dialog overlay.
@@ -283,6 +286,11 @@ pub struct EditorState {
     pub search_glob: str = ""
     pub search_drawer_open: bool = false
     pub search_drawer_h: f32 = 210.0
+    pub workspace_w: f32 = 228.0
+    pub outline_w: f32 = 236.0
+    pub split_ratio: f32 = 0.5
+    pub drag_splitter: u8 = 0u8
+    pub drag_splitter_origin: f32 = 0.0
     pub search_drawer_groups: Vec<bloodpad.search.SearchFileGroup> = []
     pub search_drawer_total: u64 = 0u64
     pub search_drawer_files: u64 = 0u64
@@ -321,6 +329,7 @@ pub struct EditorState {
     pub palette_query: str = ""
     pub palette_selected: u64 = 0u64
     pub devtools_open: bool = false
+    pub dev_viewport_w: f32 = 376.0
     pub dev: DevMetrics = DevMetrics {}
     // Tier 2: Side-by-side Split View (2-Pane Editing)
     pub split_open: bool = false
@@ -552,7 +561,9 @@ pub enum Msg {
     BookmarkAllMatches
     ToggleSearchDrawer
     CloseSearchDrawer
-    ResizeSearchDrawer { delta_h: f32 }
+    SplitterDragStart { target: u8 }
+    SplitterDragMove { target: u8, delta: f32 }
+    SplitterDragEnd
     ToggleSearchGroup { group_idx: u64 }
     SearchDrawerMoveSelection { delta: i64 }
     SearchDrawerActivateSelected

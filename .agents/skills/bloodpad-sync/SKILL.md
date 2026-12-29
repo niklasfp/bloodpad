@@ -19,7 +19,7 @@ Use this skill whenever the user wants to:
 
 1. **Read-only check & opportunity audit first:** Never run `--sync-apply`, `--sync-pr`, `blood update`, or `blood pkg update` automatically during a check or scheduled monitor run. Always run `--sync-blood`, read the release notes & API diff, and present a clear **Drift + Adoption Plan** before making changes.
 2. **Never modify `main` directly:** Every Blood toolchain/lockfile upgrade must happen on a dedicated branch (`chore/sync-blood-v<NEW>`) and be reviewed through a labeled GitHub PR (see `.agents/skills/bloodpad-pr/SKILL.md`).
-3. **100% Pure Blood & Desktop GPU Only:** BloodPad's sync engine lives in `src/sync/sync.blood` (exposed via `--sync-*` CLI flags). Do not add shell/Python/JS scripts, and never propose or wire `pkg/tui`, `pkg/terminal`, `pkg/ui.terminal`, `pkg/vt`, or `pkg/pty`.
+3. **Pure-Blood App & Desktop GPU Only:** BloodPad's application and sync engine (`src/sync/sync.blood`, exposed via `--sync-*` CLI flags) stay pure Blood — never propose or wire `pkg/tui`, `pkg/terminal`, `pkg/ui.terminal`, `pkg/vt`, or `pkg/pty`. Support, packaging, and CI scripts outside `src/` use TypeScript, `.mjs`, or shell (per `AGENTS.md`).
 
 ## 1. Read-Only Drift & Update Check (Default)
 
