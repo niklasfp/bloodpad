@@ -1,0 +1,43 @@
+# AGENTS.md — BloodPad
+
+**BloodPad** is a standalone, Notepad++-inspired cross-platform native GPU desktop code editor written in pure **Blood (`0.0.25`)** (+ thin `native/macos_menu.c` AppKit FFI shim).
+
+## Non-Negotiable Constraints & Conventions
+
+1. **100% Pure Blood (+ `native/macos_menu.c` FFI shim):** Do **not** introduce Python, TypeScript, JS/MJS, or shell scripts into the project.
+2. **Desktop GPU Only:** Do not introduce `pkg/tui` or `pkg/terminal`.
+3. **UI Terminology:** Never mention "TextMate" anywhere in user-facing UI except inside `Settings → Syntax & Languages` solely to explain compatibility. Use "Syntax Highlighter" / "Syntax Scope".
+4. **Platform-Idiomatic Menus & Chrome:**
+   - **macOS:** Native `NSApp.mainMenu` (`native/macos_menu.c`) and a single-row unified titlebar (`ui.SurfaceMode.Standard { unified_toolbar: true, ... }` with an `84pt` left traffic-light safe inset, passive non-truncating `BloodPad` brand, flexible live-resizing tabs, hover tooltips, right-click Tab & Editor context menus). No redundant in-window menu strip or second toolbar row.
+   - **Linux & Windows:** In-window `File | Edit | Selection | Search | View | Language` menu bar with `Ctrl` shortcuts.
+   - Keep `Settings` toggles as native sliding switches (never `"ON"`/`"OFF"` text), keep dialogs transactional (`Esc` reverts/cancels, `Enter` confirms), and avoid macOS `sh.set_glass` vibrancy bleed.
+   - Keep all menus, context menus, and the `⌘K`/`Ctrl+K` Command Palette strictly context-aware (disable/hide doc-only, edit-only, selection-only, paged-incompatible, and boundary actions when inapplicable).
+5. **Known `pkg/ui` Patterns (Preserve These):**
+   - **Autofocus:** Never put `fade_enter: true` on `modal_backdrop`. Trigger focus via the post-step `pending_focus: Option<ui.Id>` → `scene.input_with(mut state, .Focus { id }, draw, on_msg)` handoff in `run_desktop`.
+   - **Field Key Precedence:** Bind `v.on_key` directly after `v.field(...)` for `Enter`, `Escape`, `Up`, `Down`.
+   - **Resize & Repaint:** Always call `scene.invalidate()` on viewport/row/col/resize changes.
+   - **Visual Audit:** Verify UI changes visually via `/tmp/bloodpad-live --snap /tmp/<name>.png --scene <name>` and inspect rendered Retina 2× PNGs. Keep scratch PNGs in `/tmp/`; attach PR visual reviews via GitHub PR Artifacts (`gh pr-artifact publish`).
+   - **Kill Before Rebuild:** Always stop any running `/tmp/bloodpad-live` before overwriting it.
+
+## Blood Skills & Reference Docs
+
+- Read [`.agents/skills/blood/SKILL.md`](.agents/skills/blood/SKILL.md) for Blood syntax, stdlib signatures, and pitfalls.
+- Read [`.agents/skills/blood-ui-audit/SKILL.md`](.agents/skills/blood-ui-audit/SKILL.md) for headless `ui.Scene` / `ui.Tape` tests and offscreen Retina 2× GPU screenshots.
+- Offline CLI guides: `blood guide list` / `blood guide <topic>` (`std`, `packages`, `ffi`, `effects`, `bytes`, `concurrency`, `testing`, `ui`, `perf`, `style`, `naming`).
+
+## Toolchain & Verification Gate
+
+- Prepend `export PATH="$HOME/.blood/bin:$PATH"` if `blood` is not on `PATH`.
+- **Inner loop:** Edit `.blood` files and run `blood test`.
+- **Finish gate (before every commit/PR):**
+  1. `blood check`
+  2. `blood lint` (require `0` findings)
+  3. `blood test` (100% passing)
+  4. `blood build --release -o /tmp/bloodpad-live`
+- **Performance report:** Refresh `perf-report.html` / `perf-history.json` via `/tmp/bloodpad-live --perf-report perf-report.html` on the Apple M2 Pro baseline machine when benchmarking milestones.
+
+## Git Conventions
+
+- Never commit `.blood/`, `.blood-db/`, compiled binaries, or `.env` files.
+- Commit `package.lock` whenever dependencies change.
+- Pre-alpha notice: Blood is `0.x` pre-alpha with no backward-compatibility guarantees before 1.0, and its cryptography/TLS packages are unaudited.
