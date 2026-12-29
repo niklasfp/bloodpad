@@ -23,6 +23,7 @@
 
 - Read [`.agents/skills/blood/SKILL.md`](.agents/skills/blood/SKILL.md) (also symlinked at `.claude/skills`) for Blood syntax, stdlib signatures, and pitfalls.
 - Read [`.agents/skills/blood-ui-audit/SKILL.md`](.agents/skills/blood-ui-audit/SKILL.md) for headless `ui.Scene` / `ui.Tape` tests and offscreen Retina 2× GPU screenshots.
+- Read [`.agents/skills/bloodpad-pr/SKILL.md`](.agents/skills/bloodpad-pr/SKILL.md) before creating or updating any pull request.
 - Offline CLI guides: `blood guide list` / `blood guide <topic>` (`std`, `packages`, `ffi`, `effects`, `bytes`, `concurrency`, `testing`, `ui`, `perf`, `style`, `naming`).
 
 ## Repository Layout (Idiomatic Blood Package)
@@ -48,8 +49,10 @@ Single Blood package (`package.blood` at repo root with `src: "."`, `toolchain: 
   4. `blood build --release -o /tmp/bloodpad-live`
 - **Performance report:** Refresh `perf-report.html` / `perf-history.json` via `/tmp/bloodpad-live --perf-report perf-report.html` on the Apple M2 Pro baseline machine when benchmarking milestones.
 
-## Git Conventions
+## Pull Requests & Git Conventions
 
+- **Always label every PR** with appropriate GitHub labels (e.g., `bug`, `enhancement`, `refactor`, `ui`, `documentation`, `accessibility`, `performance`).
+- **UI PR Screenshots via PR Artifacts Only:** Whenever a PR changes UI (`ui/`, themes, GPU FX, DevTools, chrome, modals, menus, or `native/macos_menu.c`), capture Retina 2× screenshots into `/tmp/` via `/tmp/bloodpad-live --snap /tmp/<name>.png --scene <name>`, visually inspect them, and attach them to the PR using **GitHub PR Artifacts** (`gh pr-artifact publish <PR_NUMBER> /tmp/pr-visual-review.md --name "Visual Review" --attach /tmp/<shot>.png`). **Never commit** PR review screenshots to the repository (see [`.agents/skills/bloodpad-pr/SKILL.md`](.agents/skills/bloodpad-pr/SKILL.md)).
 - Never commit `.blood/`, `.blood-db/`, compiled binaries, or `.env` files.
 - Commit `package.lock` whenever dependencies change.
 - Pre-alpha notice: Blood is `0.x` pre-alpha with no backward-compatibility guarantees before 1.0, and its cryptography/TLS packages are unaudited.
