@@ -1044,7 +1044,7 @@ priv fn draw_modal(
             v.key(.Up, ui.Mods {}, .PaletteMoveSelection { delta: -1 })
             v.key(.Down, ui.Mods {}, .PaletteMoveSelection { delta: 1 })
         }
-        v.on_input { move ev =>
+        v.on_input_masked(ui.InputMask.of(.Key)) { move ev =>
             match ev.kind {
                 .Key { key: .Escape, .. } => .Send(.CancelModal)
                 .Key { key: .Enter, .. } => .Send(.ConfirmModal)

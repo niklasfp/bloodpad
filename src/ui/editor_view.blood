@@ -974,7 +974,12 @@ priv fn draw_editor_pane(
                     }
                 }
             }
-            v.on_input { move ev =>
+            let editor_input_mask = ui.InputMask.pointer()
+                .without(.Leave)
+                .with(.Wheel)
+                .with(.Key)
+                .with(.Text)
+            v.on_input_masked(editor_input_mask) { move ev =>
                 match ev.kind {
                     .Wheel { dx, dy, precise, .. } => {
                         if dy != 0.0 || dx != 0.0 {
@@ -1293,7 +1298,7 @@ priv fn draw_editor_pane(
                         )
                     }
                 }
-                v.on_input { move ev =>
+                v.on_input_masked(ui.InputMask.of(.Wheel).with(.Down)) { move ev =>
                     match ev.kind {
                         .Wheel { dx, dy, precise, .. } => {
                             if dy != 0.0 || dx != 0.0 {

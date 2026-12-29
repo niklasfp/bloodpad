@@ -26,7 +26,7 @@
 
 ## Why BloodPad?
 
-BloodPad pairs instant-open, power-user editing ergonomics with a modern hardware-accelerated GPU desktop UI and a formally verified pure-Blood core (`0.0.25`, plus a thin `src/native/macos_menu.c` AppKit menu shim):
+BloodPad pairs instant-open, power-user editing ergonomics with a modern hardware-accelerated GPU desktop UI and a formally verified pure-Blood core (`0.0.26`, plus a thin `src/native/macos_menu.c` AppKit menu shim):
 
 - **Piece Table + Lazy 64 KiB Paged Large-File Engine:** O(1) edits with typing coalescing (`37 ns/op`) and full undo/redo. Files over `4 MiB` open lazily with a bounded `2 MiB` LRU page cache (`pread`), sparse newline checkpoints, streaming `pkg/regex` search, and streaming atomic save — keeping **100 MiB** files at a flat **`27.6 MiB`** physical memory footprint.
 - **13 Curated Themes (6 Matte + 7 Real-Time GPU Animated):** Matte themes (`Obsidian Dark`, `GitHub Black`, `Blood Crimson`, `Classic Light`, `Monokai Pro`, `Solarized Dark`) hit 0% idle wakeups; GPU themes (`Boreal Aurora`, `Plastic Blood`, `Bioluminescent Abyss`, `Volcanic Forge`, `Sakura Twilight`, `Synthwave Horizon`, `Solar Silk`) run smooth 120 Hz+ Gouraud meshes & feathered lighting.

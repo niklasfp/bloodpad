@@ -277,12 +277,14 @@ priv fn draw_tab_bar(
                     }
                     v.row("close_$ti", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 18.0 }, justify: .Center, align: .Center, style: close_st }) { mut v =>
                         v.on_click(.CloseTab { idx: ti })
+                        v.describe_label("Close ${s.tabs[ti].title}")
                         v.text("x_$ti", "×", close_txt_st)
                     }
                 }
             }
             v.row("new_tab_btn", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, justify: .Center, align: .Center, style: add_st }) { mut v =>
                 v.on_click(.NewTab)
+                v.describe_label("New Tab")
                 sf_icon(mut v, "new_tab_ic", "plus", 12.0, p.ink_soft)
             }
         }
@@ -291,11 +293,15 @@ priv fn draw_tab_bar(
         v.row("tabs_right", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 4.0 }) { mut v =>
             let find_click_msg: bloodpad.model.Msg = if s.find_open { .CloseFind } else { .OpenFind { with_replace: false } }
             draw_tb_btn(mut v, p, "tb_find", "magnifyingglass", "", s.find_open, move find_click_msg)
+            v.describe_label("Find")
             draw_tb_btn(mut v, p, "tb_wrap", "text.word.spacing", "", s.word_wrap, .ToggleWordWrap)
+            v.describe_label("Toggle Word Wrap")
             draw_tb_btn(mut v, p, "tb_map", "sidebar.right", "", s.show_minimap, .ToggleMinimap)
+            v.describe_label("Toggle Minimap")
             if !show_in_window_menu(s) {
                 draw_tb_sep(mut v, p, "sep_hdr_r")
                 draw_tb_btn(mut v, p, "tb_settings_mac", "gearshape.fill", "", s.modal is .Settings, .OpenSettings)
+                v.describe_label("Settings")
             }
         }
     }

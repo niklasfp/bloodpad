@@ -7,7 +7,6 @@ pub extern service MacMenuSys {
     fn install(host_handle: u64) -> u32 = "bloodpad_macos_menu_install"
     fn poll() -> u32 = "bloodpad_macos_menu_poll"
     fn poll_drop(mut out: [u8]) -> u64 = "bloodpad_macos_menu_poll_drop"
-    fn poll_rclick() -> u64 = "bloodpad_macos_menu_poll_rclick"
     fn set_check(tag: u32, checked: u32) = "bloodpad_macos_menu_set_check"
     fn set_enabled(tag: u32, enabled: u32) = "bloodpad_macos_menu_set_enabled"
     fn set_languages(names: [u8]) = "bloodpad_macos_menu_set_languages"
