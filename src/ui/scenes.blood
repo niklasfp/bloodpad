@@ -6,7 +6,7 @@ namespace bloodpad.gui
 // =============================================================================
 
 pub fn list_scenes() -> str {
-    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\ncode-folding\nsplit-view\nsummary-modal\ntier3-sidebars\nmacro-modal\nhome-page\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\nsettings-modal\nsettings-typography\nsettings-updates\nsettings-updates-available\nsettings-updates-staged\nabout-modal\nabout-update-available\nupdate-restart-modal\nfile-menu\nnarrow-1024\n"
+    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\ncode-folding\nsplit-view\nsummary-modal\ntier3-sidebars\nmacro-modal\nhome-page\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\ncommand-palette\ncontext-menu-editor\ncontext-menu-tab\nhover-tooltip\nsettings-modal\nsettings-typography\nsettings-updates\nsettings-updates-available\nsettings-updates-staged\nabout-modal\nabout-update-available\nupdate-restart-modal\nfile-menu\nnarrow-1024\n"
 }
 
 /// Captures one settled Retina 2x offscreen GPU screenshot (with `.Tick` animation settle).
@@ -44,6 +44,7 @@ pub fn render_single_scene(
     defer sh.close()
     let scene = ui.Scene.new<bloodpad.model.Msg>(w, h)
     let state = bloodpad.state.initial_state()
+    state.host_quad_frost = sh.caps.has_cap(.QuadFrost)
     let _ = bloodpad.config.load_pluggable_grammars(mut state)
     load_system_fonts(mut state)
     bloodpad.state.reduce(mut state, .SetViewportSize { w, h })
@@ -270,6 +271,23 @@ pub fn render_single_scene(
         bloodpad.state.reduce(mut state, .OpenCommandPalette)
         bloodpad.state.reduce(mut state, .SetPaletteQuery { text: "theme" })
         bloodpad.state.reduce(mut state, .PaletteMoveSelection { delta: 1 })
+    } else if scene_name == "context-menu-editor" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .BorealAurora })
+        bloodpad.state.reduce(mut state, .ClickPosition { line: 10u64, col: 4u64, extend: false })
+        bloodpad.state.reduce(mut state, .ClickPosition { line: 10u64, col: 20u64, extend: true })
+        bloodpad.state.reduce(mut state, .OpenEditorContextMenu { x: 420.0, y: 260.0 })
+    } else if scene_name == "context-menu-tab" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        bloodpad.state.reduce(mut state, .OpenTabContextMenu { tab_idx: 1u64, x: 260.0, y: 44.0 })
+    } else if scene_name == "hover-tooltip" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        state.tooltip_key = "tab_1"
+        state.tooltip_title = "tm_showcase.ts"
+        state.tooltip_detail = "/Users/dev/bloodpad/examples/tm_showcase.ts"
+        state.tooltip_x = 340.0
+        state.tooltip_y = 54.0
+        state.tooltip_above = false
+        state.tooltip_visible = true
     } else if scene_name == "devtools-window" {
         bloodpad.state.reduce(mut state, .SetTheme { id: .BorealAurora })
         state.dev.ttfr_us = 92_670u64
@@ -326,7 +344,11 @@ pub fn render_single_scene(
     }
 
     if !theme_override.is_empty() {
-        bloodpad.state.reduce(mut state, .SetTheme { id: bloodpad.theme.ThemeId.from_name(theme_override) })
+        // Assign directly so overriding theme does not auto-close open dropdown/context menus.
+        state.theme = bloodpad.theme.ThemeId.from_name(theme_override)
+        if state.status_toast.starts_with("Theme: ") {
+            state.status_toast = "Theme: ${state.theme.label()}"
+        }
     }
 
     let ok = capture_settled_png(mut sh, mut scene, mut state, out_path)
@@ -358,6 +380,7 @@ pub fn run_audit(out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, ui.WindowH
         defer sh.close()
         let scene = ui.Scene.new<bloodpad.model.Msg>(1380.0, 860.0)
         let state = bloodpad.state.initial_state()
+        state.host_quad_frost = sh.caps.has_cap(.QuadFrost)
         let k0 = scene.step_host_with(state, mut sh) { st, mut v => draw(st, mut v) }
         let _ = sh.present_offscreen(mut scene, k0, true)
         let code_id = ui.key("root").child("shell").child("editor_body").child("code_col").child("code_surface")
@@ -395,6 +418,7 @@ priv fn push_render_bench_entry(
     defer sh.close()
     let scene = ui.Scene.new<bloodpad.model.Msg>(w, h)
     let state = bloodpad.state.initial_state()
+    state.host_quad_frost = sh.caps.has_cap(.QuadFrost)
     bloodpad.state.reduce(mut state, .SetViewportSize { w, h })
     bloodpad.state.reduce(mut state, .SetTheme { id: theme })
     if with_modal {

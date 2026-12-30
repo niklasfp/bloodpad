@@ -489,15 +489,18 @@ priv fn draw_menu_overlay(
         blocks_input: true
         pad: ui.Insets { left: left_pad, top: 64.0, right: 0.0, bottom: 0.0 }
     })
+    let menu_surf = bloodpad.theme.resolve_overlay_surface(p, s.host_quad_frost, .Menu)
     let card_st = v.style(ui.Style {
-        bg: .Some(p.modal_bg)
+        bg: .Some(menu_surf.bg)
         border_w: 1.0
-        border: .Some(p.border_strong)
+        border: .Some(menu_surf.border)
         radius: 8.0
         pad: ui.Insets.all(6.0)
         shadow_blur: 20.0
         shadow_dy: 6.0
         shadow_alpha: if p.is_light { 0.18 } else { 0.52 }
+        overlay: true
+        frost: menu_surf.frost
     })
     let sec_lbl_st = v.style(ui.Style {
         font: font_semibold(10.0)

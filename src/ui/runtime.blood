@@ -1148,6 +1148,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
     let sh = ui.Window.open(1380.0, 860.0, "BloodPad", init_theme, mode)
     if !sh.is_open() { return 2u8 }
     defer sh.close()
+    state.host_quad_frost = sh.caps.has_cap(.QuadFrost)
     if std.os.macos() {
         let _ = MacMenuSys.install(sh.host_handle())
         sync_macos_language_menu(state)

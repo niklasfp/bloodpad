@@ -469,3 +469,278 @@ test "Menu context enablement (Home 0-tab, untitled, file-backed, Read-Only, fol
     bloodpad.state.reduce(mut st, .SelectGrammar { idx: 0u64 })
     assert st.tabs[st.active_tab].grammar_idx == 0u64
 }
+
+// =============================================================================
+// 7. Per-Quad GPU Overlay Frost (`ui.HostCap.QuadFrost` & `QUAD_FROST`) Tests
+// =============================================================================
+
+@derive(Copy)
+priv struct FrostEncodeStats {
+    frosted_count: u64
+    overlay_frosted_count: u64
+    min_frost: f32
+    max_frosted_fill_a: f32
+    found_modal_bg_match: bool
+}
+
+priv fn inspect_encoded_frost(
+    mut state: bloodpad.model.EditorState,
+    settle_fade: bool,
+) -> FrostEncodeStats {
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<bloodpad.model.Msg>(4096u64, 1380.0, 860.0)
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    if settle_fade {
+        scene.input_with(mut state, .Tick { now_ns: scene.now_ns + 650_000_000u64 }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        scene.invalidate()
+        let _ = scene.step_with(state, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    }
+    let p = bloodpad.theme.resolve_palette(state.theme)
+    let fb = ui.engine.FrameBuffers.new()
+    fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
+    ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, p.kit_theme, mut fb)
+
+    let frosted_count: u64 = 0u64
+    let overlay_frosted_count: u64 = 0u64
+    let min_frost: f32 = 2.0
+    let max_frosted_fill_a: f32 = 0.0
+    let found_modal_bg_match = false
+    for qi in 0u64..fb.quads.len() {
+        let q = fb.quads[qi]
+        let is_ov = (q.flags & ui.engine.QUAD_OVERLAY) != 0u32
+        let is_fr = (q.flags & ui.engine.QUAD_FROST) != 0u32
+        let fill_a = std.simd.f32x4.lane(std.simd.f16x4.to_f32(q.fill), 3u64)
+        let frost_w = std.simd.f32x4.lane(std.simd.f16x4.to_f32(q.border), 3u64)
+        if is_ov && !is_fr {
+            let da = if fill_a > p.modal_bg.a { fill_a - p.modal_bg.a } else { p.modal_bg.a - fill_a }
+            if da < 0.005 {
+                found_modal_bg_match = true
+            }
+        }
+        if is_fr {
+            frosted_count += 1u64
+            if is_ov { overlay_frosted_count += 1u64 }
+            if frost_w < min_frost { min_frost = frost_w }
+            if fill_a > max_frosted_fill_a { max_frosted_fill_a = fill_a }
+        }
+    }
+    FrostEncodeStats {
+        frosted_count
+        overlay_frosted_count
+        min_frost
+        max_frosted_fill_a
+        found_modal_bg_match
+    }
+}
+
+test "QuadFrost capability gates QUAD_FROST encoding across all overlays and enforces MAX_FROSTED <= 8" {
+    // 1. Command Palette (Boreal Aurora GPU theme)
+    let pal_on = bloodpad.state.initial_state()
+    pal_on.host_quad_frost = true
+    bloodpad.state.reduce(mut pal_on, .SetTheme { id: .BorealAurora })
+    bloodpad.state.reduce(mut pal_on, .OpenCommandPalette)
+    let s_pal = inspect_encoded_frost(mut pal_on, false)
+    assert s_pal.frosted_count == 1u64
+    assert s_pal.overlay_frosted_count == 1u64
+    assert s_pal.frosted_count <= 8u64
+    assert s_pal.min_frost > 0.5
+    assert s_pal.max_frosted_fill_a < 0.996
+
+    // 2. Editor Context Menu (fade_enter: true -> settled frost)
+    let ce_on = bloodpad.state.initial_state()
+    ce_on.host_quad_frost = true
+    bloodpad.state.reduce(mut ce_on, .OpenEditorContextMenu { x: 420.0, y: 260.0 })
+    let s_ce = inspect_encoded_frost(mut ce_on, true)
+    assert s_ce.frosted_count == 1u64
+    assert s_ce.overlay_frosted_count == 1u64
+    assert s_ce.min_frost > 0.5
+    assert s_ce.max_frosted_fill_a < 0.996
+
+    // 3. Tab Context Menu
+    let ct_on = bloodpad.state.initial_state()
+    ct_on.host_quad_frost = true
+    bloodpad.state.reduce(mut ct_on, .OpenTabContextMenu { tab_idx: 1u64, x: 260.0, y: 44.0 })
+    let s_ct = inspect_encoded_frost(mut ct_on, true)
+    assert s_ct.frosted_count == 1u64
+    assert s_ct.overlay_frosted_count == 1u64
+    assert s_ct.min_frost > 0.5
+    assert s_ct.max_frosted_fill_a < 0.996
+
+    // 4. Hover Tooltip
+    let tip_on = bloodpad.state.initial_state()
+    tip_on.host_quad_frost = true
+    tip_on.tooltip_key = "tab_1"
+    tip_on.tooltip_title = "tm_showcase.ts"
+    tip_on.tooltip_detail = "/workspace/tm_showcase.ts"
+    tip_on.tooltip_x = 340.0
+    tip_on.tooltip_y = 54.0
+    tip_on.tooltip_visible = true
+    let s_tip = inspect_encoded_frost(mut tip_on, true)
+    assert s_tip.frosted_count == 1u64
+    assert s_tip.overlay_frosted_count == 1u64
+    assert s_tip.min_frost > 0.5
+    assert s_tip.max_frosted_fill_a < 0.996
+
+    // 5. In-Window Dropdown Menu
+    let fm_on = bloodpad.state.initial_state()
+    fm_on.host_quad_frost = true
+    fm_on.force_in_window_menu = true
+    bloodpad.state.reduce(mut fm_on, .ToggleMenu { id: .File })
+    let s_fm = inspect_encoded_frost(mut fm_on, false)
+    assert s_fm.frosted_count == 1u64
+    assert s_fm.overlay_frosted_count == 1u64
+    assert s_fm.min_frost > 0.5
+    assert s_fm.max_frosted_fill_a < 0.996
+
+    // 6. Settings Modal (and with nested font_combo_drop open — must stay exactly 1 frosted quad!)
+    let set_on = bloodpad.state.initial_state()
+    set_on.host_quad_frost = true
+    bloodpad.state.reduce(mut set_on, .OpenSettings)
+    bloodpad.state.reduce(mut set_on, .SelectSettingsCategory { cat: .Typography })
+    bloodpad.state.reduce(mut set_on, .ToggleFontCombo)
+    assert set_on.font_combo_open
+    let s_set = inspect_encoded_frost(mut set_on, false)
+    assert s_set.frosted_count == 1u64
+    assert s_set.overlay_frosted_count == 1u64
+    assert s_set.min_frost > 0.5
+    assert s_set.max_frosted_fill_a < 0.996
+
+    // 7. Non-QuadFrost fallback (Linux/Windows): ZERO frosted quads across every overlay + exact p.modal_bg alpha
+    let pal_off = bloodpad.state.initial_state()
+    assert !pal_off.host_quad_frost
+    bloodpad.state.reduce(mut pal_off, .OpenCommandPalette)
+    let f_pal = inspect_encoded_frost(mut pal_off, false)
+    assert f_pal.frosted_count == 0u64
+    assert f_pal.found_modal_bg_match
+
+    let ce_off = bloodpad.state.initial_state()
+    bloodpad.state.reduce(mut ce_off, .OpenEditorContextMenu { x: 420.0, y: 260.0 })
+    let f_ce = inspect_encoded_frost(mut ce_off, true)
+    assert f_ce.frosted_count == 0u64
+    assert f_ce.found_modal_bg_match
+
+    let ct_off = bloodpad.state.initial_state()
+    bloodpad.state.reduce(mut ct_off, .OpenTabContextMenu { tab_idx: 1u64, x: 260.0, y: 44.0 })
+    let f_ct = inspect_encoded_frost(mut ct_off, true)
+    assert f_ct.frosted_count == 0u64
+    assert f_ct.found_modal_bg_match
+
+    let tip_off = bloodpad.state.initial_state()
+    tip_off.tooltip_key = "tab_1"
+    tip_off.tooltip_title = "tm_showcase.ts"
+    tip_off.tooltip_detail = "/workspace/tm_showcase.ts"
+    tip_off.tooltip_x = 340.0
+    tip_off.tooltip_y = 54.0
+    tip_off.tooltip_visible = true
+    let f_tip = inspect_encoded_frost(mut tip_off, true)
+    assert f_tip.frosted_count == 0u64
+    assert f_tip.found_modal_bg_match
+
+    let fm_off = bloodpad.state.initial_state()
+    fm_off.force_in_window_menu = true
+    bloodpad.state.reduce(mut fm_off, .ToggleMenu { id: .File })
+    let f_fm = inspect_encoded_frost(mut fm_off, false)
+    assert f_fm.frosted_count == 0u64
+    assert f_fm.found_modal_bg_match
+
+    let set_off = bloodpad.state.initial_state()
+    bloodpad.state.reduce(mut set_off, .OpenSettings)
+    let f_set = inspect_encoded_frost(mut set_off, false)
+    assert f_set.frosted_count == 0u64
+    assert f_set.found_modal_bg_match
+}
+
+test "resolve_overlay_surface and resolve_modal_backdrop calibrate all 13 themes cleanly" {
+    let kinds: [bloodpad.theme.OverlaySurfaceKind; 4] = [.Palette, .Menu, .Tooltip, .Modal]
+    let cur = bloodpad.theme.ThemeId.ObsidianDark
+    for _ti in 0u64..13u64 {
+        let p = bloodpad.theme.resolve_palette(cur)
+        for ki in 0u64..4u64 {
+            let k = kinds[ki]
+            let off = bloodpad.theme.resolve_overlay_surface(p, false, k)
+            assert off.frost == 0.0
+            assert off.bg.a == p.modal_bg.a
+            assert off.bg.r == p.modal_bg.r && off.bg.g == p.modal_bg.g && off.bg.b == p.modal_bg.b
+            assert off.border.a == p.border_strong.a
+
+            let on = bloodpad.theme.resolve_overlay_surface(p, true, k)
+            assert on.frost >= 0.80 && on.frost <= 1.0
+            assert on.bg.a >= 0.70 && on.bg.a <= 0.92 && on.bg.a < 0.996
+            if p.is_light {
+                assert on.bg.a >= 0.82
+            }
+            if cur is .GitHubBlack {
+                assert on.bg.a >= 0.80
+                assert on.border.a >= 0.95
+            }
+        }
+        let bd_off_p = bloodpad.theme.resolve_modal_backdrop(p, false, .Palette)
+        assert bd_off_p.a == p.backdrop.a
+        let bd_off_m = bloodpad.theme.resolve_modal_backdrop(p, false, .Modal)
+        assert bd_off_m.a == p.backdrop.a
+
+        let bd_on_p = bloodpad.theme.resolve_modal_backdrop(p, true, .Palette)
+        let bd_on_m = bloodpad.theme.resolve_modal_backdrop(p, true, .Modal)
+        assert bd_on_p.a <= p.backdrop.a && bd_on_m.a <= p.backdrop.a
+        if p.is_light {
+            assert bd_on_p.a <= 0.221 && bd_on_m.a <= 0.241
+        } else {
+            assert bd_on_p.a <= 0.421 && bd_on_m.a <= 0.481
+        }
+        cur = cur.next()
+    }
+    assert cur is .ObsidianDark
+}
+
+test "Frosted overlays preserve CommandPalette and GoToLine autofocus and backdrop click dismissal" {
+    let state = bloodpad.state.initial_state()
+    state.host_quad_frost = true
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<bloodpad.model.Msg>(4096u64, 1380.0, 860.0)
+    let modal_id = ui.key("root").child("modal_backdrop")
+    let pal_card_id = modal_id.child("palette_card")
+    let pal_input_id = pal_card_id.child("pal_hdr").child("palette_input")
+    let goto_card_id = modal_id.child("goto_card")
+    let goto_input_id = goto_card_id.child("goto_input")
+
+    // CommandPalette autofocus + typing + inside click absorption + outside backdrop dismissal
+    bloodpad.state.reduce(mut state, .OpenCommandPalette)
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    scene.input_with(mut state, .Focus { id: pal_input_id }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert scene.focused() == pal_input_id
+    scene.input_with(mut state, .Commit { text: "theme", composed: false }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert state.palette_query == "theme"
+
+    let .Some(pr) = scene.rect_of(pal_card_id) else {
+        assert false
+        return
+    }
+    // Click inside palette card keeps modal open
+    scene.input_with(mut state, .Down { x: pr.x + pr.w - 10.0, y: pr.y + pr.h - 10.0 }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    scene.input_with(mut state, .Up { x: pr.x + pr.w - 10.0, y: pr.y + pr.h - 10.0 }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert state.modal is .CommandPalette
+    // Click outside palette card on backdrop dismisses modal
+    scene.input_with(mut state, .Down { x: 20.0, y: 20.0 }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    scene.input_with(mut state, .Up { x: 20.0, y: 20.0 }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert state.modal is .None
+
+    // GoToLine autofocus + typing + inside click absorption + outside backdrop dismissal
+    bloodpad.state.reduce(mut state, .OpenGoToLine)
+    assert state.goto_input == "1"
+    scene.invalidate()
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    scene.input_with(mut state, .Focus { id: goto_input_id }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert scene.focused() == goto_input_id
+    scene.input_with(mut state, .Commit { text: "2", composed: false }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert state.goto_input == "12"
+    let .Some(gr) = scene.rect_of(goto_card_id) else {
+        assert false
+        return
+    }
+    scene.input_with(mut state, .Down { x: gr.x + gr.w - 10.0, y: gr.y + 10.0 }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    scene.input_with(mut state, .Up { x: gr.x + gr.w - 10.0, y: gr.y + 10.0 }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert state.modal is .GoToLine
+    scene.input_with(mut state, .Down { x: 20.0, y: 20.0 }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    scene.input_with(mut state, .Up { x: 20.0, y: 20.0 }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert state.modal is .None
+}
