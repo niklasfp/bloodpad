@@ -71,9 +71,10 @@ priv fn is_glob_meta_byte(b: u8) -> bool {
     b == '*' || b == '?' || b == '[' || b == ']' || b == '\\'
 }
 
-/// Scans `s[lo..hi]` and reports `(has_path_sep, has_win_sep)`, preserving `\` when it escapes
-/// a glob metacharacter (`*`, `?`, `[`, `]`, `\`) so patterns like `\[id\].tsx` match literally.
-priv fn analyze_pattern_seps(s: str, lo: u64, hi: u64) -> (bool, bool) {
+/// Scans `s[lo..hi]` and reports `(has_path_sep, has_win_sep)`. On Windows, every `\` is treated
+/// as a path separator; on Unix, `\` before a glob metacharacter (`*`, `?`, `[`, `]`, `\`) is
+/// preserved as a glob escape so patterns like `\[id\].tsx` match literally.
+priv fn analyze_pattern_seps(s: str, lo: u64, hi: u64, is_win: bool) -> (bool, bool) {
     let has_sep = false
     let has_win_sep = false
     let i = lo
@@ -83,7 +84,7 @@ priv fn analyze_pattern_seps(s: str, lo: u64, hi: u64) -> (bool, bool) {
             has_sep = true
             i += 1u64
         } else if b == '\\' {
-            if i + 1u64 < hi && is_glob_meta_byte(s.byte(i + 1u64)) {
+            if !is_win && i + 1u64 < hi && is_glob_meta_byte(s.byte(i + 1u64)) {
                 i += 2u64
             } else {
                 has_sep = true
@@ -97,15 +98,15 @@ priv fn analyze_pattern_seps(s: str, lo: u64, hi: u64) -> (bool, bool) {
     (has_sep, has_win_sep)
 }
 
-/// Normalizes unescaped `\` path separators to `/` for a path-glob slice while preserving `\`
-/// escapes before glob metacharacters (`*`, `?`, `[`, `]`, `\`).
-priv fn normalize_pattern_seps(s: str, lo: u64, hi: u64) -> std.bytes.Bytes {
+/// Normalizes `\` path separators to `/` for a path-glob slice. On Windows, every `\` becomes `/`;
+/// on Unix, `\` escapes before glob metacharacters (`*`, `?`, `[`, `]`, `\`) are preserved verbatim.
+priv fn normalize_pattern_seps(s: str, lo: u64, hi: u64, is_win: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(hi - lo)
     let i = lo
     while i < hi {
         let b = s.byte(i)
         if b == '\\' {
-            if i + 1u64 < hi && is_glob_meta_byte(s.byte(i + 1u64)) {
+            if !is_win && i + 1u64 < hi && is_glob_meta_byte(s.byte(i + 1u64)) {
                 out.push_byte(b)
                 out.push_byte(s.byte(i + 1u64))
                 i += 2u64
@@ -134,14 +135,15 @@ priv fn normalize_path_seps(s: str, lo: u64, hi: u64) -> std.bytes.Bytes {
 /// Matches a file entry's relative path (`rel`, always `/` separated) and basename (`name`)
 /// case-insensitively against a `;`- or `,`-separated glob filter list powered by `pkg/walk`
 /// (`walk.glob_at_plain_bytes`, forward-only linear time, zero exponential backtracking).
-/// Supports `*`, `**`, `?`, `[a-z]` character classes, and `\` escapes for glob metacharacters
-/// (`\*`, `\?`, `\[`, `\]`, `\\`). Segments containing `/` (or unescaped `\` path separators)
-/// match against `rel`; segments without path separators match against `name`. Empty or
-/// whitespace-only lists match everything.
+/// Supports `*`, `**`, `?`, `[a-z]` character classes, and on Unix `\` escapes for glob
+/// metacharacters (`\*`, `\?`, `\[`, `\]`, `\\`); on Windows every `\` acts as a path separator.
+/// Segments containing a path separator match against `rel`; plain segments match against `name`.
+/// Empty or whitespace-only lists match everything.
 pub fn glob_matches_entry(pattern_list: str, rel: [u8], name: [u8]) -> bool {
     let plen = pattern_list.len()
     if plen == 0u64 { return true }
 
+    let is_win = std.os.windows()
     let pat_bytes: [u8] = pattern_list
     let has_any_pattern = false
     let pos: u64 = 0u64
@@ -166,18 +168,18 @@ pub fn glob_matches_entry(pattern_list: str, rel: [u8], name: [u8]) -> bool {
         }
         if seg_lo < seg_hi {
             has_any_pattern = true
-            let (has_sep, has_win_sep) = analyze_pattern_seps(pattern_list, seg_lo, seg_hi)
+            let (has_sep, has_win_sep) = analyze_pattern_seps(pattern_list, seg_lo, seg_hi, is_win)
             if has_sep {
                 let eff_lo = seg_lo
                 if eff_lo < seg_hi {
                     let first = pattern_list.byte(eff_lo)
-                    let is_lead_win_sep = first == '\\' && !(eff_lo + 1u64 < seg_hi && is_glob_meta_byte(pattern_list.byte(eff_lo + 1u64)))
+                    let is_lead_win_sep = first == '\\' && (is_win || !(eff_lo + 1u64 < seg_hi && is_glob_meta_byte(pattern_list.byte(eff_lo + 1u64))))
                     if first == '/' || is_lead_win_sep {
                         eff_lo += 1u64
                     }
                 }
                 if has_win_sep {
-                    let norm = normalize_pattern_seps(pattern_list, eff_lo, seg_hi)
+                    let norm = normalize_pattern_seps(pattern_list, eff_lo, seg_hi, is_win)
                     if walk.glob_at_plain_bytes(norm.view_of(), rel, .Insensitive, .Double) {
                         return true
                     }
@@ -196,9 +198,9 @@ pub fn glob_matches_entry(pattern_list: str, rel: [u8], name: [u8]) -> bool {
     !has_any_pattern
 }
 
-/// Matches `filename` (basename for plain globs, or full normalized path for globs containing `/`
-/// or unescaped `\` separators) case-insensitively against a `;`- or `,`-separated glob filter list
-/// supporting `*`, `**`, `?`, `[a-z]`, and `\` metacharacter escapes (`\*`, `\?`, `\[`, `\]`, `\\`).
+/// Matches `filename` (basename for plain globs, or full normalized path for globs containing path
+/// separators) case-insensitively against a `;`- or `,`-separated glob filter list supporting `*`,
+/// `**`, `?`, `[a-z]`, and on Unix `\` metacharacter escapes (`\*`, `\?`, `\[`, `\]`, `\\`).
 /// An empty or whitespace-only `pattern_list` matches every filename.
 pub fn glob_matches(pattern_list: str, filename: str) -> bool {
     if pattern_list.is_empty() { return true }
@@ -610,30 +612,24 @@ pub fn search_in_files_with_global(
     let files_scanned: u64 = 0u64
     let truncated = false
     let dirs_visited: u64 = 1u64
-    let skipped_dir_depth: Option<u64> = .None
+    let skipped_dir_depth: u64 = 0u64
 
     while w.next_raw() is .Some(entry) {
         if total_hits >= max_hits {
             truncated = true
             break
         }
-        if skipped_dir_depth is .Some(sd) {
-            if entry.depth > sd {
-                if entry.kind is .Dir {
-                    dirs_visited += 1u64
-                    if dirs_visited > MAX_SEARCH_DIRS_VISITED {
-                        truncated = true
-                        break
-                    }
-                }
+        if skipped_dir_depth > 0u64 {
+            if entry.depth > skipped_dir_depth {
                 continue
-            } else {
-                skipped_dir_depth = .None
             }
+            skipped_dir_depth = 0u64
+            w.opts.max_depth = .Some(MAX_SEARCH_DIR_DEPTH + 1u64)
         }
         if entry.kind is .Dir {
             if respect_ignore && !w.ig.has_any_rules() && is_fallback_skipped_dir_bytes(entry.name.view_of()) {
-                skipped_dir_depth = .Some(entry.depth)
+                skipped_dir_depth = entry.depth
+                w.opts.max_depth = .Some(entry.depth + 1u64)
                 continue
             }
             dirs_visited += 1u64

@@ -909,20 +909,12 @@ test "pkg/walk safety limits & consistency: fallback pruning, regular file named
         if !std.os.windows() {
             let fifo_data = std.path.join(fifo_dir, "pipe.blood")
             let fifo_ig = std.path.join(fifo_dir, ".gitignore")
-            let _ = try {
-                let _ = std.sys.Process.run(std.sys.Command { program: "mkfifo", args: [fifo_data], cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 5_000_000_000u64 })?
-                true
-            } catch {
-                std.sys.IoError { .. } => false
-                std.sys.Nonzero { .. } => false
-            }
-            let _ = try {
-                let _ = std.sys.Process.run(std.sys.Command { program: "mkfifo", args: [fifo_ig], cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 5_000_000_000u64 })?
-                true
-            } catch {
-                std.sys.IoError { .. } => false
-                std.sys.Nonzero { .. } => false
-            }
+            let _ = std.sys.Process.run(std.sys.Command { program: "mkfifo", args: [fifo_data.clone()], cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 5_000_000_000u64 })?
+            let _ = std.sys.Process.run(std.sys.Command { program: "mkfifo", args: [fifo_ig.clone()], cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 5_000_000_000u64 })?
+            let st_data = std.sys.Fs.lstat(fifo_data)?
+            let st_ig = std.sys.Fs.lstat(fifo_ig)?
+            assert !(st_data.kind is .File) && !(st_data.kind is .Dir)
+            assert !(st_ig.kind is .File) && !(st_ig.kind is .Dir)
         }
 
         let res = bloodpad.search.search_in_files_with_global(
@@ -981,5 +973,48 @@ test "pkg/walk safety limits & consistency: fallback pruning, regular file named
         assert early.total_hits == 1u64
         assert early.truncated
         assert early.files_scanned == 1u64
+    }
+}
+
+test "pkg/walk fallback pruning stops descent via max_depth without truncating before src/ (> 8192 dirs inside node_modules)" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_walk_prune")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let root = tmp.path()
+        let marker = "prune_survive_77"
+
+        // Root with NO .gitignore + node_modules containing > 8192 nested directories (100 * 83 = 8300)
+        // plus nested file inside node_modules that must never be reached.
+        let nm_root = std.path.join(root, "node_modules")
+        std.sys.Fs.make_dir_all(nm_root)?
+        for ai in 0u64..100u64 {
+            let pkg_dir = std.path.join(nm_root, "a$ai")
+            std.sys.Fs.create_dir(pkg_dir)?
+            for bi in 0u64..83u64 {
+                std.sys.Fs.create_dir(std.path.join(pkg_dir, "b$bi"))?
+            }
+        }
+        std.sys.write_text(std.path.join(nm_root, "a0/b0/should_skip.blood"), "let s = $marker\n")?
+
+        // Deeply nested directory sorted alphabetically AFTER `node_modules/`
+        // proves `w.opts.max_depth` was restored cleanly after leaving `node_modules/`.
+        let deep_src = std.path.join(root, "src/deep/er")
+        std.sys.Fs.make_dir_all(deep_src)?
+        std.sys.write_text(std.path.join(deep_src, "nested.blood"), "let found = $marker\n")?
+
+        let res = bloodpad.search.search_in_files_with_global(
+            root,
+            "",
+            marker,
+            bloodpad.buffer.SearchOptions {},
+            500u64,
+            true,
+            .None,
+        )
+        assert res.error.is_empty()
+        assert !res.truncated
+        assert res.groups.len() == 1u64
+        assert res.total_hits == 1u64
+        assert res.groups[0].title == "src/deep/er/nested.blood"
     }
 }
