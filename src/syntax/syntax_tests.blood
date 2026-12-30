@@ -50,6 +50,29 @@ test "all 18 built-in TextMate JSON grammars parse with zero skipped rules inclu
     assert bloodpad.textmate.scope_at_col(html_sp.view_of(), 12u64, "").starts_with("string")
 }
 
+test "built-in C# grammar tells methods, properties and types apart, and reads raw strings over lines" {
+    let gs = bloodpad.textmate.builtin_grammars()
+    let g_cs = gs[bloodpad.textmate.detect_grammar_index(gs.view_of(), "Program.cs")]
+    let st0 = bloodpad.textmate.LineState.initial()
+
+    let (sp, _) = bloodpad.textmate.tokenize_line(g_cs, "    if (Keys.Find<Item>(new Stack<Item>())?.Count > 0)", st0)
+    assert bloodpad.textmate.scope_at_col(sp.view_of(), 4u64, "") == "keyword.control.cs"
+    assert bloodpad.textmate.scope_at_col(sp.view_of(), 8u64, "") == "entity.name.type.cs"
+    assert bloodpad.textmate.scope_at_col(sp.view_of(), 13u64, "") == "entity.name.function.cs"
+    assert bloodpad.textmate.scope_at_col(sp.view_of(), 18u64, "") == "entity.name.type.cs"
+    assert bloodpad.textmate.scope_at_col(sp.view_of(), 28u64, "") == "entity.name.type.cs"
+    assert bloodpad.textmate.scope_at_col(sp.view_of(), 44u64, "") == "variable.other.property.cs"
+
+    let (ns, _) = bloodpad.textmate.tokenize_line(g_cs, "using System.Text;", st0)
+    assert bloodpad.textmate.scope_at_col(ns.view_of(), 13u64, "") == "entity.name.type.cs"
+
+    let (_, raw1) = bloodpad.textmate.tokenize_line(g_cs, "var s = \"\"\"", st0)
+    let (raw_sp, raw2) = bloodpad.textmate.tokenize_line(g_cs, "if", raw1)
+    assert bloodpad.textmate.scope_at_col(raw_sp.view_of(), 0u64, "") == "string.quoted.triple.cs"
+    let (_, raw3) = bloodpad.textmate.tokenize_line(g_cs, "\"\"\";", raw2)
+    assert raw3.stack.is_empty()
+}
+
 test "TextMate tokenizer handles captures, repository #includes, and multi-line begin/end stacks" {
     let gs = bloodpad.textmate.builtin_grammars()
     let g_blood = gs[bloodpad.textmate.detect_grammar_index(gs.view_of(), "main.blood")]

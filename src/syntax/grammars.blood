@@ -433,10 +433,12 @@ pub fn csharp_tmlanguage_json() -> str {
     { "include": "#comments" },
     { "include": "#preprocessor" },
     { "include": "#strings" },
+    { "include": "#declarations" },
     { "include": "#keywords" },
-    { "include": "#types" },
-    { "include": "#functions" },
     { "include": "#constants" },
+    { "include": "#functions" },
+    { "include": "#properties" },
+    { "include": "#types" },
     { "include": "#numbers" },
     { "include": "#operators" }
   ],
@@ -463,6 +465,7 @@ pub fn csharp_tmlanguage_json() -> str {
     "strings": {
       "patterns": [
         { "name": "string.quoted.double.verbatim.cs", "match": "@\"(?:[^\"]|\"\")*\"" },
+        { "name": "string.quoted.triple.cs", "begin": "\\$*\"\"\"", "end": "\"\"\"" },
         {
           "name": "string.quoted.double.cs",
           "begin": "\\$?\"",
@@ -472,6 +475,48 @@ pub fn csharp_tmlanguage_json() -> str {
           ]
         },
         { "name": "string.quoted.single.cs", "match": "'(?:[^'\\\\]|\\\\.)*'" }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "^\\s*(?:(global)\\s+)?(using)\\s+([^;()]*);",
+          "captures": {
+            "1": { "name": "keyword.control.cs" },
+            "2": { "name": "keyword.control.cs" },
+            "3": { "patterns": [{ "include": "#names" }] }
+          }
+        },
+        {
+          "match": "\\b(namespace|new)\\s+([A-Za-z_][A-Za-z0-9_.]*)",
+          "captures": {
+            "1": { "name": "keyword.control.cs" },
+            "2": { "patterns": [{ "include": "#names" }] }
+          }
+        },
+        {
+          "match": "\\b(class|struct|interface|enum|record)\\s+(?:(class|struct)\\s+)?([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.cs" },
+            "2": { "name": "storage.type.cs" },
+            "3": { "name": "entity.name.type.cs" }
+          }
+        },
+        {
+          "match": "^\\s*\\[\\s*(?:[a-z]+\\s*:\\s*)?([A-Za-z_][A-Za-z0-9_.]*)",
+          "captures": {
+            "1": { "patterns": [{ "include": "#names" }] }
+          }
+        }
+      ]
+    },
+    "names": {
+      "patterns": [
+        { "include": "#keywords" },
+        { "include": "#constants" },
+        { "include": "#types" },
+        { "include": "#numbers" },
+        { "include": "#operators" }
       ]
     },
     "keywords": {
@@ -489,9 +534,22 @@ pub fn csharp_tmlanguage_json() -> str {
     "functions": {
       "patterns": [
         {
-          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*\\(",
+          "match": "(?:(?:(\\?\\.)|\\.)\\s*)?\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(<(?:[A-Za-z0-9_ ,.?\\[\\]]|<[A-Za-z0-9_ ,.?<>\\[\\]]*>)*>)?\\s*\\(",
           "captures": {
-            "1": { "name": "entity.name.function.cs" }
+            "1": { "name": "keyword.operator.cs" },
+            "2": { "name": "entity.name.function.cs" },
+            "3": { "patterns": [{ "include": "#names" }] }
+          }
+        }
+      ]
+    },
+    "properties": {
+      "patterns": [
+        {
+          "match": "(?:(\\?\\.)|\\.)\\s*([A-Z][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.operator.cs" },
+            "2": { "name": "variable.other.property.cs" }
           }
         }
       ]
