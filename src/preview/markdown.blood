@@ -570,10 +570,10 @@ priv fn record_local_image(mut out: Vec<str>, dest: str) {
 priv struct ParseSink {
     pub blocks: Vec<MdBlock>
     pub quote_depth: u64
-    pub quote_buf: Vec<MdBlock>
-    pub quote_start: u64
-    pub quote_end: u64
-    pub quote_line: u64
+    pub quote_stack: Vec<Vec<MdBlock>>
+    pub quote_starts: Vec<u64>
+    pub quote_ends: Vec<u64>
+    pub quote_lines: Vec<u64>
     pub list_depth: u64
     pub list_ordered: Vec<bool>
     pub list_ordinal: Vec<u64>
@@ -583,23 +583,40 @@ priv struct ParseSink {
 }
 
 priv fn sink_push_block(mut sink: ParseSink, move blk: MdBlock) {
-    if sink.quote_depth > 0u64 {
-        sink.quote_buf.push(move blk)
+    let qn = sink.quote_stack.len()
+    if qn > 0u64 {
+        sink.quote_stack[qn - 1u64].push(move blk)
     } else {
         sink.blocks.push(move blk)
     }
 }
 
+priv fn pop_one_quote_frame(mut sink: ParseSink) {
+    if sink.quote_stack.is_empty() {
+        sink.quote_depth = 0u64
+        return
+    }
+    let popped_depth = sink.quote_stack.len()
+    let inner = sink.quote_stack.pop() catch { NotFound => [] }
+    let q_start = sink.quote_starts.pop() catch { NotFound => 0u64 }
+    let q_end = sink.quote_ends.pop() catch { NotFound => 0u64 }
+    let q_line = sink.quote_lines.pop() catch { NotFound => 0u64 }
+    sink.quote_depth = sink.quote_stack.len()
+    if !inner.is_empty() {
+        sink_push_block(mut sink, .BlockQuote {
+            depth: popped_depth
+            blocks: move inner
+            src_start: q_start
+            src_end: q_end
+            src_line: q_line
+        })
+    }
+}
+
 priv fn flush_quote_if_nonempty(mut sink: ParseSink) {
-    if sink.quote_buf.is_empty() { return }
-    let inner = std.mem.replace(mut sink.quote_buf, [])
-    sink.blocks.push(.BlockQuote {
-        depth: if sink.quote_depth > 0u64 { sink.quote_depth } else { 1u64 }
-        blocks: move inner
-        src_start: sink.quote_start
-        src_end: sink.quote_end
-        src_line: sink.quote_line
-    })
+    while !sink.quote_stack.is_empty() {
+        pop_one_quote_frame(mut sink)
+    }
 }
 
 priv fn convert_task(t: md.TaskState) -> MdTaskState {
@@ -663,19 +680,20 @@ priv fn consume_batch(
         let src_end = sp.end
         match evs[i] {
             .Quote { count } => {
-                if sink.quote_depth == 0u64 {
-                    sink.quote_start = src_start
-                    sink.quote_end = src_end
-                    sink.quote_line = offset_to_line_fast(line_starts, src_start)
+                let q_line = offset_to_line_fast(line_starts, src_start)
+                for _qi in 0u64..count {
+                    sink.quote_stack.push([])
+                    sink.quote_starts.push(src_start)
+                    sink.quote_ends.push(src_end)
+                    sink.quote_lines.push(q_line)
                 }
-                sink.quote_depth += count
+                sink.quote_depth = sink.quote_stack.len()
             }
             .EndQuote { count } => {
-                if count >= sink.quote_depth {
-                    sink.quote_depth = 0u64
-                    flush_quote_if_nonempty(mut sink)
-                } else {
-                    sink.quote_depth -= count
+                let rem = count
+                while rem > 0u64 && !sink.quote_stack.is_empty() {
+                    pop_one_quote_frame(mut sink)
+                    rem -= 1u64
                 }
             }
             .Item { kind, position, task } => {
@@ -910,10 +928,10 @@ pub fn parse_markdown_doc(
     let sink = ParseSink {
         blocks: []
         quote_depth: 0u64
-        quote_buf: []
-        quote_start: 0u64
-        quote_end: 0u64
-        quote_line: 0u64
+        quote_stack: []
+        quote_starts: []
+        quote_ends: []
+        quote_lines: []
         list_depth: 0u64
         list_ordered: []
         list_ordinal: []
@@ -1066,14 +1084,13 @@ pub struct MdVisualRow {
     pub img_local: bool = false
 }
 
-/// Cached flat visual-row layout keyed by `(doc_rev, width_bucket, font_scale_x100, inline_sig)`.
-/// Built lazily on document/width/font/image changes and reused with ZERO re-wrapping on scroll frames.
+/// Cached flat visual-row layout keyed by `(doc_rev, width_bucket, inline_sig)`.
+/// Built lazily on document/width/image changes and reused with ZERO re-wrapping on scroll frames.
 pub struct MdLayoutCache {
     pub valid: bool = false
     pub doc_rev: u64 = 18446744073709551615u64
     pub width_bucket: u64 = 0u64
     pub content_w: f32 = 0.0
-    pub font_scale_x100: u64 = 100u64
     pub inline_sig: u64 = 0u64
     pub doc_truncated: bool = false
     pub doc_empty: bool = true
@@ -1094,13 +1111,11 @@ pub fn MdLayoutCache.matches(
     cache: MdLayoutCache,
     doc_rev: u64,
     width_bucket: u64,
-    font_scale_x100: u64,
     inline_sig: u64,
 ) -> bool {
     cache.valid
         && cache.doc_rev == doc_rev
         && cache.width_bucket == width_bucket
-        && cache.font_scale_x100 == font_scale_x100
         && cache.inline_sig == inline_sig
 }
 
@@ -1191,10 +1206,113 @@ pub fn MdLayoutCache.y_for_source_line(cache: MdLayoutCache, line: u64) -> f32 {
     prev_y + (cur_y - prev_y) * frac
 }
 
+/// Returns `true` for zero-width Unicode combining marks and format characters.
+priv fn is_zero_width_scalar(cp: u32) -> bool {
+    (cp >= 0x0300u32 && cp <= 0x036Fu32)
+        || (cp >= 0x1AB0u32 && cp <= 0x1AFFu32)
+        || (cp >= 0x1DC0u32 && cp <= 0x1DFFu32)
+        || (cp >= 0x20D0u32 && cp <= 0x20FFu32)
+        || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32)
+        || (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
+        || (cp >= 0x200Bu32 && cp <= 0x200Du32)
+        || cp == 0xFEFFu32
+}
+
+/// Returns `true` for wide East Asian / CJK / Fullwidth / Emoji Unicode scalars.
+priv fn is_wide_scalar(cp: u32) -> bool {
+    (cp >= 0x1100u32 && cp <= 0x115Fu32)
+        || cp == 0x2329u32
+        || cp == 0x232Au32
+        || (cp >= 0x2E80u32 && cp <= 0x303Eu32)
+        || (cp >= 0x3040u32 && cp <= 0xA4CFu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7A3u32)
+        || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+        || (cp >= 0xFE10u32 && cp <= 0xFE19u32)
+        || (cp >= 0xFE30u32 && cp <= 0xFE6Fu32)
+        || (cp >= 0xFF00u32 && cp <= 0xFF60u32)
+        || (cp >= 0xFFE0u32 && cp <= 0xFFE6u32)
+        || cp >= 0x1F000u32
+}
+
+/// Typography style category for conservative per-scalar width estimation during Markdown layout.
+@derive(Copy, Eq, Hash, Show)
+pub enum MdTextStyle {
+    Sans
+    SansBold
+    Mono
+}
+
+/// Conservative advance-width ratio (in ems) for one Unicode scalar value.
+priv fn scalar_advance_em(cp: u32, style: MdTextStyle) -> f32 {
+    if is_zero_width_scalar(cp) { return 0.0 }
+    if style is .Mono {
+        if cp == 0x09u32 { return 0.64 * 4.0 }
+        if is_wide_scalar(cp) { return 1.15 }
+        return 0.64
+    }
+    let base: f32 = if is_wide_scalar(cp) {
+        1.06
+    } else if cp == 0x20u32 {
+        0.30
+    } else if cp == 0x09u32 {
+        0.30 * 4.0
+    } else if cp == 0x4Du32 || cp == 0x57u32 || cp == 0x40u32 || cp == 0x25u32 {
+        0.90
+    } else if cp == 0x49u32 {
+        0.36
+    } else if cp >= 0x41u32 && cp <= 0x5Au32 {
+        0.74
+    } else if cp == 0x6Du32 || cp == 0x77u32 {
+        0.80
+    } else if cp == 0x69u32 || cp == 0x6Cu32 || cp == 0x31u32
+        || cp == 0x2Eu32 || cp == 0x2Cu32 || cp == 0x3Au32 || cp == 0x3Bu32
+        || cp == 0x27u32 || cp == 0x21u32 || cp == 0x7Cu32
+        || cp == 0x6Au32 || cp == 0x66u32 || cp == 0x74u32 || cp == 0x72u32 {
+        0.35
+    } else if cp == 0x2014u32 || (cp >= 0x2500u32 && cp <= 0x257Fu32) {
+        0.96
+    } else if cp >= 0x0400u32 && cp <= 0x042Fu32 {
+        0.74
+    } else {
+        0.58
+    }
+    let bold_mul: f32 = if style is .SansBold { 1.07 } else { 1.0 }
+    base * bold_mul
+}
+
 /// Conservative width estimate (in logical points) for one inline text fragment during layout wrapping.
-priv fn est_layout_text_w(text: str, font_pt: f32, is_mono: bool, is_bold: bool) -> f32 {
-    let ratio: f32 = if is_mono { 0.64 } else if is_bold { 0.59 } else { 0.55 }
-    (text.len().to_f32()) * font_pt * ratio
+/// Walks UTF-8 scalar codepoints (not raw bytes) with a 1.05 safety margin so wrapped prose never
+/// triggers unintended secondary wraps inside fixed-height rows.
+pub fn est_layout_text_w(text: str, font_pt: f32, style: MdTextStyle) -> f32 {
+    let n = text.len()
+    let pos: u64 = 0u64
+    let ems: f32 = 0.0
+    while pos < n {
+        let dec = std.text.decode_char(text, pos)
+        let step = if dec.len > 0u64 { dec.len } else { 1u64 }
+        let cp: u32 = dec.c
+        ems += scalar_advance_em(cp, style)
+        pos += step
+    }
+    let safety: f32 = if style is .Mono { 1.04 } else { 1.05 }
+    ems * font_pt * safety
+}
+
+/// Horizontal padding (left = right) inside each Markdown preview table cell.
+/// Tightens from 10pt to 6pt on 5+ column tables so narrow split panes stay legible.
+pub fn md_table_cell_pad_x(col_n: u64) -> f32 {
+    if col_n >= 5u64 { 6.0 } else { 10.0 }
+}
+
+/// Exact inner wrap width for one equal-width GFM table cell inside a table of width `avail_w`.
+/// Mirrors `draw_md_table_cell` border/divider/padding geometry exactly.
+pub fn md_table_cell_wrap_w(avail_w: f32, col_n: u64) -> f32 {
+    if col_n == 0u64 { return 24.0 }
+    let borders_w = (col_n + 1u64).to_f32()
+    let cell_outer_w = if avail_w > borders_w { (avail_w - borders_w) / col_n.to_f32() } else { 24.0 }
+    let pad_x = md_table_cell_pad_x(col_n)
+    let inner_w = cell_outer_w - (pad_x * 2.0) - 2.0
+    if inner_w < 24.0 { 24.0 } else { inner_w }
 }
 
 /// Appends one fragment into a wrapped line's run list, coalescing adjacent runs with identical `(kind, href, safe)`.
@@ -1222,15 +1340,11 @@ priv fn push_long_token_chunks(
     safe: bool,
     cap_w: f32,
     font_pt: f32,
-    is_mono: bool,
-    is_bold: bool,
+    style: MdTextStyle,
     pill_extra: f32,
 ) {
-    let ratio: f32 = if is_mono { 0.64 } else if is_bold { 0.59 } else { 0.55 }
-    let char_w = font_pt * ratio
-    let usable_w = if cap_w > pill_extra + 24.0 { cap_w - pill_extra } else { 24.0 }
-    let raw_max = (usable_w / char_w).to_u64()
-    let max_bytes: u64 = if raw_max < 8u64 { 8u64 } else { raw_max }
+    let usable_w = if cap_w > pill_extra + 10.0 { cap_w - pill_extra } else { 10.0 }
+    let safety: f32 = if style is .Mono { 1.04 } else { 1.05 }
     let n = text.len()
     let pos: u64 = 0u64
     while pos < n {
@@ -1238,36 +1352,47 @@ priv fn push_long_token_chunks(
             lines.push(std.mem.replace(mut cur, []))
             cur_w = 0.0
         }
-        let raw_e = if pos + max_bytes < n { pos + max_bytes } else { n }
-        let e = text.floor_char_boundary(raw_e)
-        if e < n && e > pos + 8u64 {
-            // Prefer splitting after a natural punctuation separator in the trailing third.
-            let min_scan = pos + ((e - pos) * 2u64) / 3u64
-            let k = e
-            while k > min_scan {
-                let b = text.byte(k - 1u64)
-                if b == '/' || b == '.' || b == '_' || b == '-' || b == ':' || b == ',' || b == ';' {
-                    e = k
-                    break
-                }
-                k -= 1u64
+        let e = pos
+        let acc_w: f32 = 0.0
+        let last_sep_e: u64 = 0u64
+        let last_sep_w: f32 = 0.0
+        while e < n {
+            let dec = std.text.decode_char(text, e)
+            let step = if dec.len > 0u64 { dec.len } else { 1u64 }
+            let cp: u32 = dec.c
+            let sw = scalar_advance_em(cp, style) * font_pt * safety
+            if e > pos && acc_w + sw > usable_w {
+                break
             }
+            e += step
+            acc_w += sw
+            if acc_w >= usable_w * 0.55 {
+                if cp == 0x2Fu32 || cp == 0x2Eu32 || cp == 0x5Fu32 || cp == 0x2Du32 || cp == 0x3Au32 || cp == 0x2Cu32 || cp == 0x3Bu32 {
+                    last_sep_e = e
+                    last_sep_w = acc_w
+                }
+            }
+        }
+        if e < n && last_sep_e > pos {
+            e = last_sep_e
+            acc_w = last_sep_w
         }
         if e <= pos {
             let dec = std.text.decode_char(text, pos)
             let step = if dec.len > 0u64 { dec.len } else { 1u64 }
             e = if pos + step <= n { pos + step } else { n }
+            let chunk_v0: view str = text[pos..e]
+            acc_w = est_layout_text_w(chunk_v0.to_owned(), font_pt, style)
         }
         let chunk_v: view str = text[pos..e]
         let chunk = chunk_v.to_owned()
-        let cw = est_layout_text_w(chunk, font_pt, is_mono, is_bold) + pill_extra
         push_wrapped_run(mut cur, move MdRun {
             text: move chunk
             kind
             href: href.clone()
             safe
         })
-        cur_w = cw
+        cur_w = acc_w + pill_extra
         pos = e
     }
 }
@@ -1279,21 +1404,35 @@ pub fn wrap_md_runs_bounded(
     max_w: f32,
     font_pt: f32,
     is_heading: bool,
+    min_wrap_w: f32 = 120.0,
 ) -> Vec<Vec<MdRun>> {
-    let cap_w = if max_w < 120.0 { 120.0 } else { max_w }
+    let floor_w = if min_wrap_w < 16.0 { 16.0 } else { min_wrap_w }
+    let cap_w = if max_w < floor_w { floor_w } else { max_w }
     let lines: Vec<Vec<MdRun>> = []
     let cur: Vec<MdRun> = []
     let cur_w: f32 = 0.0
 
     for ri in 0u64..runs.len() {
+        if runs[ri].text.is_empty() { continue }
         let kind = runs[ri].kind
         let safe = runs[ri].safe
         let is_pill = (kind is .Code) || (kind is .ImageAlt)
-        let is_bold = is_heading || (kind is .Strong) || (kind is .StrongEm)
+        let text_style: MdTextStyle = if is_heading || (kind is .Strong) || (kind is .StrongEm) || (kind is .Link) {
+            .SansBold
+        } else {
+            .Sans
+        }
 
         if is_pill {
-            let pill_pt = if font_pt > 2.0 { font_pt - 1.0 } else { 10.5 }
-            let pw = est_layout_text_w(runs[ri].text, pill_pt, true, false) + 14.0
+            let pill_pt = if kind is .ImageAlt {
+                11.0
+            } else if font_pt > 2.0 {
+                font_pt - 1.0
+            } else {
+                10.5
+            }
+            let pill_extra: f32 = if kind is .ImageAlt { 30.0 } else { 14.0 }
+            let pw = est_layout_text_w(runs[ri].text, pill_pt, .Mono) + pill_extra
             if pw > cap_w {
                 push_long_token_chunks(
                     mut lines,
@@ -1305,9 +1444,8 @@ pub fn wrap_md_runs_bounded(
                     safe,
                     cap_w,
                     pill_pt,
-                    true,
-                    false,
-                    14.0,
+                    .Mono,
+                    pill_extra,
                 )
             } else {
                 if cur_w > 0.0 && cur_w + pw > cap_w {
@@ -1325,13 +1463,16 @@ pub fn wrap_md_runs_bounded(
             continue
         }
 
+        let link_pad_extra: f32 = if kind is .Link { 4.5 } else { 0.0 }
         let n = runs[ri].text.len()
         let pos: u64 = 0u64
+        let added_link_pad = false
         while pos < n {
             let b = runs[ri].text.byte(pos)
             if b == '\n' {
                 lines.push(std.mem.replace(mut cur, []))
                 cur_w = 0.0
+                added_link_pad = false
                 pos += 1u64
                 continue
             }
@@ -1352,7 +1493,8 @@ pub fn wrap_md_runs_bounded(
             }
             let word_v: view str = runs[ri].text[safe_s..safe_e]
             let word = word_v.to_owned()
-            let ww = est_layout_text_w(word, font_pt, false, is_bold)
+            let extra = if !added_link_pad { link_pad_extra } else { 0.0 }
+            let ww = est_layout_text_w(word, font_pt, text_style) + extra
             if ww > cap_w {
                 let trimmed = word.trim_start()
                 if !trimmed.is_empty() {
@@ -1366,17 +1508,17 @@ pub fn wrap_md_runs_bounded(
                         safe,
                         cap_w,
                         font_pt,
-                        false,
-                        is_bold,
-                        0.0,
+                        text_style,
+                        link_pad_extra,
                     )
+                    added_link_pad = true
                 }
             } else if cur_w > 0.0 && cur_w + ww > cap_w {
                 lines.push(std.mem.replace(mut cur, []))
                 cur_w = 0.0
                 let trimmed = word.trim_start()
                 if !trimmed.is_empty() {
-                    let tw = est_layout_text_w(trimmed, font_pt, false, is_bold)
+                    let tw = est_layout_text_w(trimmed, font_pt, text_style) + link_pad_extra
                     push_wrapped_run(mut cur, move MdRun {
                         text: move trimmed
                         kind
@@ -1384,6 +1526,7 @@ pub fn wrap_md_runs_bounded(
                         safe
                     })
                     cur_w += tw
+                    added_link_pad = true
                 }
             } else {
                 push_wrapped_run(mut cur, move MdRun {
@@ -1393,6 +1536,7 @@ pub fn wrap_md_runs_bounded(
                     safe
                 })
                 cur_w += ww
+                added_link_pad = true
             }
         }
     }
@@ -1667,28 +1811,26 @@ priv fn flatten_md_block(
                 })
             }
         }
-        .BlockQuote { depth, blocks, .. } => {
-            let next_d: u8 = if quote_depth >= 2u8 {
-                2u8
-            } else if depth > 1u64 {
-                2u8
-            } else {
-                quote_depth + 1u8
-            }
-            let inner_w = if avail_w > 40.0 { avail_w - 32.0 } else { 140.0 }
+        .BlockQuote { blocks, .. } => {
+            let next_d: u8 = if quote_depth >= 4u8 { 4u8 } else { quote_depth + 1u8 }
+            // Match `draw_md_visual_row` blockquote horizontal overhead:
+            // level 1 adds 3.5pt accent bar + 10pt gap + 12pt right pad (~26pt);
+            // each nested level adds one 3.0pt bar + 10pt gap (13pt).
+            let inset_delta: f32 = if quote_depth == 0u8 { 26.0 } else { 13.0 }
+            let inner_w = if avail_w > inset_delta + 120.0 { avail_w - inset_delta } else { 120.0 }
             let start_idx = rows.len()
             for bi in 0u64..blocks.len() {
                 flatten_md_block(mut rows, mut cur_y, blocks[bi], inner_w, next_d, inline_dims)
             }
             let end_idx = rows.len()
-            if end_idx > start_idx {
-                // Add top blockquote card padding on the first row and outer margin below the last row.
+            if quote_depth == 0u8 && end_idx > start_idx {
+                // Apply top/bottom card border + padding ONCE at the outermost blockquote boundary
+                // (prevents nested blockquotes from double-counting top/bottom padding height).
                 rows[start_idx].quote_first = true
-                rows[start_idx].h += 8.0
+                rows[start_idx].h += 9.0
                 let last_i = end_idx - 1u64
                 rows[last_i].quote_last = true
-                rows[last_i].h += 11.0
-                // Re-accumulate y offsets for the blockquote span after adding top/bottom card padding.
+                rows[last_i].h += 12.0
                 let acc_y = rows[start_idx].y
                 for ri in start_idx..end_idx {
                     rows[ri].y = acc_y
@@ -1700,23 +1842,27 @@ priv fn flatten_md_block(
         .Table { headers, aligns, rows: trows, total_rows, src_line, .. } => {
             let col_n = headers.len()
             if col_n == 0u64 { return }
-            let cell_w = if avail_w > 32.0 { (avail_w - 24.0) / col_n.to_f32() } else { 100.0 }
-            let wrap_w = if cell_w > 28.0 { cell_w - 20.0 } else { 80.0 }
+            let wrap_w = md_table_cell_wrap_w(avail_w, col_n)
             let row_lim = if trows.len() > 64u64 { 64u64 } else { trows.len() }
             let eff_rows = if total_rows > trows.len() { total_rows } else { trows.len() }
             let has_trunc = eff_rows > row_lim
 
             // Header row
             let hcells: Vec<MdVisualTableCell> = Vec.with_capacity(col_n)
-            let h_max_lines: u64 = 1u64
+            let h_max_h: f32 = 19.0
             for ci in 0u64..col_n {
-                let wl = wrap_md_runs_bounded(headers[ci].runs.view_of(), wrap_w, 12.0, true)
-                if wl.len() > h_max_lines { h_max_lines = wl.len() }
+                let wl = wrap_md_runs_bounded(headers[ci].runs.view_of(), wrap_w, 12.0, true, 24.0)
+                let cell_h: f32 = 0.0
+                for li in 0u64..wl.len() {
+                    if li > 0u64 { cell_h += 2.0 }
+                    cell_h += if line_has_inline_pill(wl[li].view_of()) { 22.0 } else { 19.0 }
+                }
+                if cell_h > h_max_h { h_max_h = cell_h }
                 hcells.push(MdVisualTableCell { lines: move wl })
             }
             let h_is_only = row_lim == 0u64 && !has_trunc
             let hdr_pb: f32 = if h_is_only { blk_gap } else { 0.0 }
-            let hdr_h = (h_max_lines.to_f32()) * 19.0 + 16.0 + hdr_pb
+            let hdr_h = h_max_h + 18.0 + hdr_pb
             push_visual_row(mut rows, mut cur_y, move MdVisualRow {
                 kind: .TableHeader
                 y: 0.0
@@ -1734,11 +1880,16 @@ priv fn flatten_md_block(
             // Body rows
             for ri in 0u64..row_lim {
                 let bcells: Vec<MdVisualTableCell> = Vec.with_capacity(col_n)
-                let r_max_lines: u64 = 1u64
+                let r_max_h: f32 = 19.0
                 for ci in 0u64..col_n {
                     if ci < trows[ri].len() {
-                        let wl = wrap_md_runs_bounded(trows[ri][ci].runs.view_of(), wrap_w, 12.0, false)
-                        if wl.len() > r_max_lines { r_max_lines = wl.len() }
+                        let wl = wrap_md_runs_bounded(trows[ri][ci].runs.view_of(), wrap_w, 12.0, false, 24.0)
+                        let cell_h: f32 = 0.0
+                        for li in 0u64..wl.len() {
+                            if li > 0u64 { cell_h += 2.0 }
+                            cell_h += if line_has_inline_pill(wl[li].view_of()) { 22.0 } else { 19.0 }
+                        }
+                        if cell_h > r_max_h { r_max_h = cell_h }
                         bcells.push(MdVisualTableCell { lines: move wl })
                     } else {
                         bcells.push(MdVisualTableCell { lines: [] })
@@ -1746,7 +1897,7 @@ priv fn flatten_md_block(
                 }
                 let is_last = ri + 1u64 == row_lim
                 let r_pb: f32 = if is_last && !has_trunc { blk_gap } else { 0.0 }
-                let row_h = (r_max_lines.to_f32()) * 19.0 + 14.0 + r_pb
+                let row_h = r_max_h + 16.0 + r_pb
                 push_visual_row(mut rows, mut cur_y, move MdVisualRow {
                     kind: .TableRow
                     y: 0.0
@@ -1848,7 +1999,6 @@ pub fn build_md_layout(
     doc: MdDoc,
     content_w: f32,
     width_bucket: u64,
-    font_scale_x100: u64,
     inline_sig: u64,
     inline_dims: [MdInlineDim],
     prev_builds: u64,
@@ -1896,7 +2046,6 @@ pub fn build_md_layout(
         doc_rev: doc.rev
         width_bucket
         content_w: eff_w
-        font_scale_x100
         inline_sig
         doc_truncated: doc.truncated
         doc_empty: doc.blocks.is_empty()

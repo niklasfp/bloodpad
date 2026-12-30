@@ -1414,6 +1414,24 @@ pub fn md_preview_scroll_widget_id() -> ui.Id {
     ui.key("root").child("shell").child("editor_body").child("md_preview_pane").child("md_body_row").child("md_preview_scroll")
 }
 
+/// Returns the initial keyboard focus target widget ID on startup (including session restore
+/// directly into Full Markdown preview or Diff View).
+pub fn initial_focus_widget_id(state: bloodpad.model.EditorState) -> ui.Id {
+    let code_id = ui.key("root").child("shell").child("editor_body").child("code_col").child("code_surface")
+    if !(state.modal is .None) || !(state.open_menu is .None) || !(state.ctx_menu is .None) {
+        return code_id
+    }
+    if bloodpad.state.diff_is_active(state) {
+        return diff_view_widget_id()
+    }
+    if state.active_tab < state.tabs.len()
+        && bloodpad.state.is_markdown_tab(state.tabs[state.active_tab], state.grammars.view_of())
+        && (state.tabs[state.active_tab].preview.preview_layout is .Full) {
+        return md_preview_scroll_widget_id()
+    }
+    code_id
+}
+
 /// Resolves the OS mouse pointer cursor for the editor window:
 /// - `ui.PointerCursor.Text` (I-beam) when hovering the editable code region of `code_surface`
 ///   with no modal or dropdown menu covering it.
@@ -1581,7 +1599,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
     let palette_input_id = modal_id.child("palette_card").child("pal_hdr").child("palette_input")
     let quick_open_input_id = modal_id.child("quick_open_card").child("qo_hdr").child("quick_open_input")
     let find_input_id = ui.key("root").child("shell").child("find_dock").child("find_card").child("find_row1").child("find_input")
-    let pending_focus: Option<ui.Id> = .Some(code_id)
+    let pending_focus: Option<ui.Id> = .Some(initial_focus_widget_id(state))
 
     let dev_win: Option<ui.Window> = .None
     let dev_scene = ui.Scene.new<bloodpad.model.Msg>(376.0, 680.0)

@@ -1332,3 +1332,223 @@ test "responsive preview toolbars stay single-line without vertical wrap or over
         assert_pills_single_line_in_header(sc_img, img_hdr, img_hdr.child("media_hdr_r"), img_pills)
     }
 }
+
+test "all-caps MIT disclaimer, 6-column table, and nested blockquote render in Markdown preview with zero clipping" {
+    let md_src = "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY OR INSTRUCTION.\n\n| Feature | Format | Depth | Alpha | Engine | Notes |\n| :--- | :--- | :---: | :---: | ---: | :--- |\n| Raster | PNG/TIFF | `16-bit` | Yes | `pkg/image` | Lossless decode |\n| Vector | SVG 1.1 | `Float` | Yes | `pkg/svg` | Crisp zoom |\n\n> Outer blockquote line\n>> Nested inner blockquote line\n"
+    let st = bloodpad.state.state_with_tab("LICENSE.md", "/tmp/LICENSE.md", bloodpad.buffer.TextBuffer.from_str(md_src))
+    // 900x720 Split view -> ~440pt preview pane, ~380pt content_w, ~50pt per cell in 6-col table!
+    bloodpad.state.reduce(mut st, .SetViewportSize { w: 900.0, h: 720.0 })
+    bloodpad.state.reduce(mut st, .SetPreviewLayout { layout: .Split })
+    assert st.tabs[0].preview.md_layout.valid
+
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<bloodpad.model.Msg>(16384u64, 900.0, 720.0)
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    let scroll_id = bloodpad.gui.md_preview_scroll_widget_id()
+
+    let checked_para_rows: u64 = 0u64
+    let checked_table_cells: u64 = 0u64
+    let outer_bq_x: f32 = -1.0
+    let inner_bq_x: f32 = -1.0
+    let rows_n = st.tabs[0].preview.md_layout.rows.len()
+    for ri in 0u64..rows_n {
+        let row_id = scroll_id.index(ri)
+        let .Some(row_r) = scene.rect_of(row_id) else { continue }
+        let kind = st.tabs[0].preview.md_layout.rows[ri].kind
+        let qd = st.tabs[0].preview.md_layout.rows[ri].quote_depth
+        if (kind is .ParagraphLine) && qd == 0u8 {
+            let pg_id = row_id.child("prose").child("pg")
+            let runs_id = pg_id.child("runs")
+            let .Some(pg_r) = scene.rect_of(pg_id) else {
+                assert false
+                continue
+            }
+            let .Some(runs_r) = scene.rect_of(runs_id) else {
+                assert false
+                continue
+            }
+            // Single-line height (ZERO secondary vertical wrap) & strictly within horizontal/vertical bounds!
+            assert runs_r.h <= 22.0
+            assert runs_r.x + runs_r.w <= pg_r.x + pg_r.w + 0.5
+            assert runs_r.y + runs_r.h <= row_r.y + row_r.h + 0.5
+            checked_para_rows += 1u64
+        } else if (kind is .TableHeader) || (kind is .TableRow) {
+            let col_n = st.tabs[0].preview.md_layout.rows[ri].table_cells.len()
+            let mid_id = if kind is .TableHeader {
+                row_id.child("prose").child("th_w").child("th_mid")
+            } else {
+                row_id.child("prose").child("tr_w").child("tr_mid")
+            }
+            let cell_prefix = if kind is .TableHeader { "hc_" } else { "bc_" }
+            for ci in 0u64..col_n {
+                let cid = mid_id.child("${cell_prefix}$ci")
+                let .Some(cr) = scene.rect_of(cid) else {
+                    assert false
+                    continue
+                }
+                let lines_n = st.tabs[0].preview.md_layout.rows[ri].table_cells[ci].lines.len()
+                for li in 0u64..lines_n {
+                    let lid = cid.child("l_$li")
+                    let .Some(lr) = scene.rect_of(lid) else {
+                        assert false
+                        continue
+                    }
+                    // Every wrapped table-cell line stays single-line and fits inside the cell without clipping!
+                    assert lr.h <= 23.0
+                    assert lr.x + lr.w <= cr.x + cr.w + 0.5
+                    assert lr.y + lr.h <= cr.y + cr.h + 0.5
+                }
+                checked_table_cells += 1u64
+            }
+        } else if (kind is .ParagraphLine) && qd > 0u8 {
+            let bq_in = row_id.child("bq_w").child("bq_in")
+            let .Some(bc_r) = scene.rect_of(bq_in.child("bq_c")) else {
+                assert false
+                continue
+            }
+            if qd == 1u8 {
+                assert scene.rect_of(bq_in.child("bq_bar_0")).is_some()
+                assert scene.rect_of(bq_in.child("bq_bar_1")).is_none()
+                outer_bq_x = bc_r.x
+            } else if qd == 2u8 {
+                assert scene.rect_of(bq_in.child("bq_bar_0")).is_some()
+                assert scene.rect_of(bq_in.child("bq_bar_1")).is_some()
+                inner_bq_x = bc_r.x
+            }
+        }
+    }
+    assert checked_para_rows >= 5u64
+    assert checked_table_cells == 18u64
+    assert outer_bq_x > 0.0 && inner_bq_x > outer_bq_x + 10.0
+
+    // Closing preview frees cached layout rows (N4)
+    bloodpad.state.reduce(mut st, .SetPreviewLayout { layout: .Off })
+    assert !st.tabs[0].preview.md_layout.valid
+    assert st.tabs[0].preview.md_layout.rows.is_empty()
+}
+
+test "unwrapped editor draws full non-ASCII UTF-8 lines across viewport without mid-line byte truncation" {
+    let rule_b = std.bytes.Bytes.with_capacity(512u64)
+    for _i in 0u64..150u64 {
+        rule_b.push_str("─")
+    }
+    rule_b.push_str(" │ END-TABLE")
+    let rule_line = rule_b.to_str()?
+    assert rule_line.len() > 450u64
+
+    // `utf8_advance_cols` advances by scalar columns, NOT raw bytes (B3)
+    let end_rule = bloodpad.gui.utf8_advance_cols(rule_line, 0u64, 170u64, 4u64)
+    assert end_rule == rule_line.len()
+
+    let cyr_b = std.bytes.Bytes.with_capacity(300u64)
+    for _i in 0u64..120u64 {
+        cyr_b.push_str("Д")
+    }
+    cyr_b.push_str(" END")
+    let cyr_line = cyr_b.to_str()?
+    assert bloodpad.gui.utf8_advance_cols(cyr_line, 0u64, 140u64, 4u64) == cyr_line.len()
+
+    let cjk_b = std.bytes.Bytes.with_capacity(300u64)
+    for _i in 0u64..80u64 {
+        cjk_b.push_str("漢")
+    }
+    cjk_b.push_str(" END")
+    let cjk_line = cjk_b.to_str()?
+    assert bloodpad.gui.utf8_advance_cols(cjk_line, 0u64, 120u64, 4u64) == cjk_line.len()
+
+    // Giant 27 KB ASCII line remains strictly bounded!
+    let huge_b = std.bytes.Bytes.with_capacity(27_000u64)
+    for _i in 0u64..27_000u64 {
+        huge_b.push_byte('a')
+    }
+    let huge_line = huge_b.to_str()?
+    assert bloodpad.gui.utf8_advance_cols(huge_line, 0u64, 168u64, 4u64) == 168u64
+
+    // Render unwrapped editor scene and assert full multi-byte line is laid out (not truncated at byte cap)
+    let doc_text = "$rule_line\n$cyr_line\n$cjk_line\n"
+    let st = bloodpad.state.state_with_tab("table.txt", "/tmp/table.txt", bloodpad.buffer.TextBuffer.from_str(doc_text))
+    st.word_wrap = false
+    bloodpad.state.reduce(mut st, .SetViewportSize { w: 1380.0, h: 860.0 })
+    bloodpad.state.reduce(mut st, .SetViewportCols { cols: 140u64 })
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1380.0, 860.0)
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    let toks_id = ui.key("root").child("shell").child("editor_body").child("code_col").child("code_surface").index(0u64).child("c").child("toks")
+    let tr_opt: Option<ui.Rect> = match scene.rect_of(toks_id.child("t_0")) {
+        .Some(r) => .Some(r)
+        .None => scene.rect_of(toks_id.child("plain"))
+    }
+    let .Some(tr) = tr_opt else {
+        assert false
+        return
+    }
+    // 162 glyphs * ~7.5pt > 900pt (old byte-truncated 60 glyphs would be < 460pt)
+    assert tr.w > 850.0
+}
+
+test "Full Markdown preview respects keyboard modifiers and sets initial focus on session restore" {
+    let b = std.bytes.Bytes.with_capacity(16_384u64)
+    b.push_str("# Long Restored Markdown\n\n")
+    for i in 0u64..120u64 {
+        b.push_str("Paragraph line $i with enough body content to fill multiple viewports cleanly.\n\n")
+    }
+    let st = bloodpad.state.state_with_tab("GUIDE.md", "/tmp/GUIDE.md", bloodpad.buffer.TextBuffer.from_str(b.to_str()?))
+    bloodpad.state.reduce(mut st, .SetViewportSize { w: 1200.0, h: 720.0 })
+    bloodpad.state.reduce(mut st, .SetPreviewLayout { layout: .Full })
+
+    // Initial startup focus resolves directly to `md_preview_scroll` when restored in Full preview (S3)
+    let scroll_id = bloodpad.gui.md_preview_scroll_widget_id()
+    assert bloodpad.gui.initial_focus_widget_id(st) == scroll_id
+
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1200.0, 720.0)
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    scene.input_with(mut st, .Focus { id: scroll_id }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+
+    // Ctrl+Down and Opt+Down must NOT be consumed by preview scrolling (S2)
+    scene.input_with(
+        mut st,
+        .Key { key: .Down, mods: ui.Mods { ctrl: true, shift: false, opt: false, cmd: false } },
+        bloodpad.gui.draw,
+        bloodpad.gui.on_msg,
+    )
+    assert st.tabs[0].preview.preview_scroll_y == 0.0
+    scene.input_with(
+        mut st,
+        .Key { key: .Down, mods: ui.Mods { ctrl: false, shift: false, opt: true, cmd: false } },
+        bloodpad.gui.draw,
+        bloodpad.gui.on_msg,
+    )
+    assert st.tabs[0].preview.preview_scroll_y == 0.0
+
+    // Unmodified Down scrolls down cleanly
+    scene.input_with(
+        mut st,
+        .Key { key: .Down, mods: ui.Mods { ctrl: false, shift: false, opt: false, cmd: false } },
+        bloodpad.gui.draw,
+        bloodpad.gui.on_msg,
+    )
+    assert st.tabs[0].preview.preview_scroll_y > 0.0
+
+    // On macOS, Cmd+Down jumps to bottom and Cmd+Up jumps back to top (S2)
+    if std.os.macos() {
+        scene.input_with(
+            mut st,
+            .Key { key: .Down, mods: ui.Mods { ctrl: false, shift: false, opt: false, cmd: true } },
+            bloodpad.gui.draw,
+            bloodpad.gui.on_msg,
+        )
+        assert st.tabs[0].preview.preview_scroll_y > 500.0
+        scene.input_with(
+            mut st,
+            .Key { key: .Up, mods: ui.Mods { ctrl: false, shift: false, opt: false, cmd: true } },
+            bloodpad.gui.draw,
+            bloodpad.gui.on_msg,
+        )
+        assert st.tabs[0].preview.preview_scroll_y == 0.0
+    }
+
+    // Switching to Split preview returns startup focus to `code_surface`
+    bloodpad.state.reduce(mut st, .SetPreviewLayout { layout: .Split })
+    assert bloodpad.gui.initial_focus_widget_id(st) != scroll_id
+}

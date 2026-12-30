@@ -222,10 +222,15 @@ pub fn render_single_scene(
         } else {
             bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
         }
+        let md_body = if scene_name == "markdown-preview-narrow" {
+            "# Narrow Split Audit\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY OR INSTRUCTION.\n\n> Outer blockquote note with **bold** emphasis.\n>> Nested inner blockquote preserving depth indentation.\n>\n> Back to outer blockquote level.\n\n| Feature | Format | Depth | Alpha | Engine | Notes |\n| :--- | :--- | :---: | :---: | ---: | :--- |\n| Raster | PNG/TIFF | `16-bit` | Yes | `pkg/image` | Lossless decode |\n| Vector | SVG 1.1 | `Float` | Yes | `pkg/svg` | Crisp zoom |\n\n日本語テスト文字列と Latin mixed prose wrapping smoothly.\n"
+        } else {
+            sample_audit_markdown()
+        }
         bloodpad.state.reduce(mut state, .OpenFileLoaded {
             title: "RELEASE_NOTES.md"
             path: ""
-            buf: bloodpad.buffer.TextBuffer.from_str(sample_audit_markdown())
+            buf: bloodpad.buffer.TextBuffer.from_str(md_body)
         })
         let md_lay: bloodpad.model.PreviewLayout = if scene_name == "markdown-preview-full" { .Full } else { .Split }
         bloodpad.state.reduce(mut state, .SetPreviewLayout { layout: md_lay })

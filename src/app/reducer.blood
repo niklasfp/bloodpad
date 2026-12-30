@@ -4442,6 +4442,8 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
                     let _ = clear_failed_md_inline_images(mut s.tabs[idx])
                     s.tabs[idx].preview.md_last_sync_line = 18446744073709551615u64
                     sync_active_markdown_preview(mut s)
+                } else {
+                    clear_tab_markdown_cache(mut s.tabs[idx])
                 }
                 let lbl = match layout {
                     .Off => "Markdown Preview: Off"

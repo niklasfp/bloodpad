@@ -184,6 +184,7 @@ priv fn draw_md_table_cell(
     cell: bloodpad.preview.MdVisualTableCell,
     align_x: ui.Align,
     is_header: bool,
+    pad_x: f32,
 ) {
     let base_ink = if is_header { p.ink } else { p.ink_soft }
     let pad_y: f32 = if is_header { 7.0 } else { 6.0 }
@@ -192,7 +193,7 @@ priv fn draw_md_table_cell(
         h: .Fill
         gap: 2.0
         align: align_x
-        style: v.style(ui.Style { pad: ui.Insets.xy(10.0, pad_y), clip_children: true })
+        style: v.style(ui.Style { pad: ui.Insets.xy(pad_x, pad_y), clip_children: true })
     }) { mut v =>
         for li in 0u64..cell.lines.len() {
             draw_md_run_line(mut v, p, "l_$li", cell.lines[li].view_of(), 12.0, base_ink, is_header)
@@ -410,6 +411,7 @@ priv fn draw_md_row_body(
         }
         .TableHeader => {
             let col_n = row.table_cells.len()
+            let cell_pad_x = bloodpad.preview.md_table_cell_pad_x(col_n)
             let bcol = p.border_strong
             let wrap_st = v.style(ui.Style {
                 pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: row.pad_bottom }
@@ -431,7 +433,7 @@ priv fn draw_md_row_body(
                         if ci > 0u64 {
                             v.rect("hs_$ci", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
                         }
-                        draw_md_table_cell(mut v, p, "hc_$ci", row.table_cells[ci], align_x, true)
+                        draw_md_table_cell(mut v, p, "hc_$ci", row.table_cells[ci], align_x, true, cell_pad_x)
                     }
                     v.rect("th_r", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(bcol) }) })
                 }
@@ -440,6 +442,7 @@ priv fn draw_md_row_body(
         }
         .TableRow => {
             let col_n = row.table_cells.len()
+            let cell_pad_x = bloodpad.preview.md_table_cell_pad_x(col_n)
             let bcol = p.border_strong
             let row_bg = if row.zebra { p.toolbar_bg.with_alpha(0.42) } else { p.panel_bg }
             let wrap_st = v.style(ui.Style {
@@ -464,7 +467,7 @@ priv fn draw_md_row_body(
                         if ci > 0u64 {
                             v.rect("cs_$ci", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.hairline.with_alpha(0.55)) }) })
                         }
-                        draw_md_table_cell(mut v, p, "bc_$ci", row.table_cells[ci], align_x, false)
+                        draw_md_table_cell(mut v, p, "bc_$ci", row.table_cells[ci], align_x, false, cell_pad_x)
                     }
                     v.rect("tr_r", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(bcol) }) })
                 }
@@ -619,7 +622,7 @@ priv fn draw_md_visual_row(
         if row.quote_depth > 0u8 {
             let bq_bg = p.accent.with_alpha(if p.is_light { 0.07 } else { 0.10 })
             let bq_border = p.accent.with_alpha(if p.is_light { 0.22 } else { 0.28 })
-            let bar_w: f32 = if row.quote_depth > 1u8 { 4.5 } else { 3.5 }
+            let depth_n = if row.quote_depth > 4u8 { 4u64 } else { row.quote_depth.to_u64() }
             let outer_wrap = v.style(ui.Style {
                 pad: ui.Insets {
                     left: 0.0
@@ -643,11 +646,15 @@ priv fn draw_md_visual_row(
                     v.rect("bq_top", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(bq_border) }) })
                 }
                 v.row("bq_in", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: bq_row_st }) { mut v =>
-                    v.rect("bq_bar", ui.Box {
-                        w: .Fixed { pt: bar_w }
-                        h: .Fill
-                        style: v.style(ui.Style { bg: .Some(p.accent) })
-                    })
+                    for qi in 0u64..depth_n {
+                        let bw: f32 = if qi == 0u64 { 3.5 } else { 3.0 }
+                        let b_alpha: f32 = if qi == 0u64 { 1.0 } else if qi == 1u64 { 0.68 } else if qi == 2u64 { 0.48 } else { 0.34 }
+                        v.rect("bq_bar_$qi", ui.Box {
+                            w: .Fixed { pt: bw }
+                            h: .Fill
+                            style: v.style(ui.Style { bg: .Some(p.accent.with_alpha(b_alpha)) })
+                        })
+                    }
                     v.col("bq_c", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
                         draw_md_row_body(mut v, p, s, tab, row, can_jump)
                     }
@@ -884,14 +891,25 @@ priv fn draw_markdown_preview_pane(
                             }
                         }
                         .Key { key, .. } => {
-                            match key {
-                                .Up => .Send(.PreviewScrollLines { delta: -2, viewport_h })
-                                .Down => .Send(.PreviewScrollLines { delta: 2, viewport_h })
-                                .PageUp => .Send(.PreviewScrollLines { delta: 0 - page_steps, viewport_h })
-                                .PageDown => .Send(.PreviewScrollLines { delta: page_steps, viewport_h })
-                                .Home => .Send(.PreviewScrollLines { delta: -1_000_000, viewport_h })
-                                .End => .Send(.PreviewScrollLines { delta: 1_000_000, viewport_h })
-                                _ => .Pass
+                            let is_mac = std.os.macos()
+                            if is_mac && ev.mods.cmd && !ev.mods.ctrl && !ev.mods.opt && !ev.mods.shift {
+                                match key {
+                                    .Up => .Send(.PreviewScrollLines { delta: -1_000_000, viewport_h })
+                                    .Down => .Send(.PreviewScrollLines { delta: 1_000_000, viewport_h })
+                                    _ => .Pass
+                                }
+                            } else if ev.mods.cmd || ev.mods.ctrl || ev.mods.opt {
+                                .Pass
+                            } else {
+                                match key {
+                                    .Up => .Send(.PreviewScrollLines { delta: -2, viewport_h })
+                                    .Down => .Send(.PreviewScrollLines { delta: 2, viewport_h })
+                                    .PageUp => .Send(.PreviewScrollLines { delta: 0 - page_steps, viewport_h })
+                                    .PageDown => .Send(.PreviewScrollLines { delta: page_steps, viewport_h })
+                                    .Home => .Send(.PreviewScrollLines { delta: -1_000_000, viewport_h })
+                                    .End => .Send(.PreviewScrollLines { delta: 1_000_000, viewport_h })
+                                    _ => .Pass
+                                }
                             }
                         }
                         _ => .Pass

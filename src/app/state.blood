@@ -114,12 +114,14 @@ pub fn reconcile_tab_preview_after_identity_change(
     }
 }
 
-/// Clears cached Markdown AST and flat visual-row layout cache on `tab` (preserving `build_count`).
+/// Clears cached Markdown AST and releases flat visual-row layout rows on `tab` (preserving `build_count`).
 pub fn clear_tab_markdown_cache(mut tab: bloodpad.model.TabDoc) {
+    let prev_builds = tab.preview.md_layout.build_count
     tab.preview.md_doc = .None
     tab.preview.md_doc_rev = 18446744073709551615u64
     tab.preview.md_doc_truncated = false
-    tab.preview.md_layout.invalidate()
+    tab.preview.md_layout = bloodpad.preview.MdLayoutCache.empty()
+    tab.preview.md_layout.build_count = prev_builds
     tab.preview.md_last_sync_line = 18446744073709551615u64
 }
 
@@ -323,13 +325,12 @@ pub fn refresh_markdown_preview_if_needed(
     true
 }
 
-/// Ensures `tab.preview.md_layout` is built and valid for `(md_doc_rev, width_bucket, font_scale_x100, md_inline_sig)`.
+/// Ensures `tab.preview.md_layout` is built and valid for `(md_doc_rev, width_bucket, md_inline_sig)`.
 /// Zero-copy O(1) fast path when already cached; moves `md_doc` out and back without cloning on rebuild.
 pub fn ensure_tab_md_layout(
     mut tab: bloodpad.model.TabDoc,
     content_w: f32,
     width_bucket: u64,
-    font_scale_x100: u64,
     viewport_h: f32,
 ) -> bool {
     if tab.preview.md_doc.is_none() {
@@ -337,7 +338,7 @@ pub fn ensure_tab_md_layout(
     }
     let doc_rev = tab.preview.md_doc_rev
     let sig = tab.preview.md_inline_sig
-    if tab.preview.md_layout.matches(doc_rev, width_bucket, font_scale_x100, sig) {
+    if tab.preview.md_layout.matches(doc_rev, width_bucket, sig) {
         return false
     }
     let dims: Vec<bloodpad.preview.MdInlineDim> = Vec.with_capacity(tab.preview.md_inline_images.len())
@@ -355,7 +356,6 @@ pub fn ensure_tab_md_layout(
             doc,
             content_w,
             width_bucket,
-            font_scale_x100,
             sig,
             dims.view_of(),
             prev_builds,
@@ -383,7 +383,7 @@ pub fn ensure_active_md_layout(mut s: bloodpad.model.EditorState) -> bool {
         return false
     }
     let (_, viewport_h, content_w, width_bucket) = md_preview_pane_metrics(s)
-    ensure_tab_md_layout(mut s.tabs[idx], content_w, width_bucket, 100u64, viewport_h)
+    ensure_tab_md_layout(mut s.tabs[idx], content_w, width_bucket, viewport_h)
 }
 
 /// Syncs Markdown Split Preview's `preview_scroll_y` to the active tab's source `scroll_line`
@@ -395,7 +395,7 @@ pub fn sync_md_preview_live_state(mut s: bloodpad.model.EditorState) {
         return
     }
     let (_, viewport_h, content_w, width_bucket) = md_preview_pane_metrics(s)
-    let _ = ensure_tab_md_layout(mut s.tabs[idx], content_w, width_bucket, 100u64, viewport_h)
+    let _ = ensure_tab_md_layout(mut s.tabs[idx], content_w, width_bucket, viewport_h)
     if (s.tabs[idx].preview.preview_layout is .Split) && s.tabs[idx].preview.preview_sync_scroll && s.tabs[idx].preview.md_layout.valid {
         let sln = s.tabs[idx].scroll_line
         if sln != s.tabs[idx].preview.md_last_sync_line {

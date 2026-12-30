@@ -415,7 +415,7 @@ test "MdLayoutCache wraps 27 KB lines into bounded visual rows with O(log N) vis
     let dims: Vec<bloodpad.preview.MdInlineDim> = [
         bloodpad.preview.MdInlineDim { dest: "logo.png", w: 320u32, h: 180u32 }
     ]
-    let layout = bloodpad.preview.build_md_layout(doc, 480.0, 120u64, 100u64, 1u64, dims.view_of(), 0u64)
+    let layout = bloodpad.preview.build_md_layout(doc, 480.0, 120u64, 1u64, dims.view_of(), 0u64)
 
     assert layout.valid
     assert layout.build_count == 1u64
@@ -465,4 +465,122 @@ test "MdLayoutCache wraps 27 KB lines into bounded visual rows with O(log N) vis
     assert y_top == 0.0
     assert y_mid > y_top
     assert y_end >= y_mid
+}
+
+test "per-scalar width estimator handles ALL-CAPS, CJK, empty pills, and narrow 6-column table cells" {
+    // Wide uppercase glyphs estimate significantly wider than narrow lowercase glyphs (B1)
+    let w_caps = bloodpad.preview.est_layout_text_w("WWWWW MMMMM", 13.0, .Sans)
+    let w_narrow = bloodpad.preview.est_layout_text_w("iiiii lllll", 13.0, .Sans)
+    assert w_caps > w_narrow * 2.0
+
+    // CJK width walks UTF-8 scalars (10 scalars), not raw UTF-8 bytes (30 bytes) (N2)
+    let cjk = "日本語テスト文字列漢"
+    assert cjk.len() == 30u64
+    let w_cjk = bloodpad.preview.est_layout_text_w(cjk, 13.0, .Sans)
+    assert w_cjk > 120.0 && w_cjk < 175.0
+
+    // Empty inline pills are skipped without emitting blank rows (N3)
+    let empty_pills: Vec<bloodpad.preview.MdRun> = [
+        bloodpad.preview.MdRun { text: "", kind: .ImageAlt, href: "x.png", safe: true }
+        bloodpad.preview.MdRun { text: "", kind: .Code, href: "", safe: true }
+    ]
+    let wrapped_empty = bloodpad.preview.wrap_md_runs_bounded(empty_pills.view_of(), 400.0, 13.0, false)
+    assert wrapped_empty.is_empty()
+
+    // All-caps MIT disclaimer wraps cleanly within 380pt with zero dropped words (B1)
+    let mit = "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY OR INSTRUCTION."
+    let mit_runs: Vec<bloodpad.preview.MdRun> = [
+        bloodpad.preview.MdRun { text: move mit, kind: .Plain, href: "", safe: true }
+    ]
+    let mit_lines = bloodpad.preview.wrap_md_runs_bounded(mit_runs.view_of(), 380.0, 13.0, false)
+    assert mit_lines.len() >= 5u64
+    let joined = std.bytes.Bytes.with_capacity(512u64)
+    for li in 0u64..mit_lines.len() {
+        let lw: f32 = 0.0
+        for ri in 0u64..mit_lines[li].len() {
+            lw += bloodpad.preview.est_layout_text_w(mit_lines[li][ri].text, 13.0, .Sans)
+            joined.push_str(mit_lines[li][ri].text)
+        }
+        joined.push_byte(' ')
+        assert lw <= 380.5
+    }
+    let rejoined = joined.to_str()?
+    assert rejoined.contains("MERCHANTABILITY")
+    assert rejoined.contains("NONINFRINGEMENT")
+    assert rejoined.contains("INSTRUCTION.")
+
+    // 6-column table at narrow Split width (~380pt content_w -> ~50pt cell inner width) wraps to real cell width (B2)
+    let cell_wrap_w = bloodpad.preview.md_table_cell_wrap_w(380.0, 6u64)
+    assert cell_wrap_w < 60.0 && cell_wrap_w >= 24.0
+    let grammars = bloodpad.textmate.builtin_grammars()
+    let tbl_md = "| Column One | Column Two | Column Three | Column Four | Column Five | Column Six |\n| :--- | :--- | :---: | :---: | ---: | ---: |\n| Alpha description text | Beta description text | Gamma value | Delta status | Epsilon metric | Zeta instruction |\n"
+    let tbl_buf = bloodpad.buffer.TextBuffer.from_str(tbl_md)
+    let tbl_doc = bloodpad.preview.parse_markdown_doc(tbl_buf, grammars.view_of(), bloodpad.preview.MAX_PREVIEW_MARKDOWN_BYTES)
+    let tbl_layout = bloodpad.preview.build_md_layout(tbl_doc, 380.0, 95u64, 0u64, [], 0u64)
+    let saw_multi_line_cell = false
+    for ri in 0u64..tbl_layout.rows.len() {
+        if tbl_layout.rows[ri].kind is .TableRow {
+            assert tbl_layout.rows[ri].table_cells.len() == 6u64
+            let max_lines: u64 = 1u64
+            for ci in 0u64..6u64 {
+                let ln_n = tbl_layout.rows[ri].table_cells[ci].lines.len()
+                if ln_n > max_lines { max_lines = ln_n }
+            }
+            assert max_lines >= 2u64
+            saw_multi_line_cell = true
+            // Row height must accommodate all wrapped cell lines + vertical padding
+            assert tbl_layout.rows[ri].h >= (max_lines.to_f32()) * 19.0 + 14.0
+        }
+    }
+    assert saw_multi_line_cell
+}
+
+test "nested blockquotes preserve depth indentation without double padding" {
+    let grammars = bloodpad.textmate.builtin_grammars()
+    let src = "> Outer quote text\n>> Inner nested quote\n>>> Deepest quote\n>\n> Back to outer\n\n>> Direct double nested\n"
+    let buf = bloodpad.buffer.TextBuffer.from_str(src)
+    let doc = bloodpad.preview.parse_markdown_doc(buf, grammars.view_of(), bloodpad.preview.MAX_PREVIEW_MARKDOWN_BYTES)
+    let layout = bloodpad.preview.build_md_layout(doc, 480.0, 120u64, 0u64, [], 0u64)
+
+    let saw_d1 = false
+    let saw_d2 = false
+    let saw_d3 = false
+    let saw_back = false
+    let direct_h: f32 = 0.0
+    for ri in 0u64..layout.rows.len() {
+        let r = layout.rows[ri]
+        if r.kind is .ParagraphLine && !r.runs.is_empty() {
+            let txt = r.runs[0].text
+            if txt.contains("Outer quote") {
+                assert r.quote_depth == 1u8
+                assert r.quote_first
+                assert !r.quote_last
+                saw_d1 = true
+            } else if txt.contains("Inner nested") {
+                assert r.quote_depth == 2u8
+                assert !r.quote_first
+                assert !r.quote_last
+                saw_d2 = true
+            } else if txt.contains("Deepest quote") {
+                assert r.quote_depth == 3u8
+                assert !r.quote_first
+                assert !r.quote_last
+                saw_d3 = true
+            } else if txt.contains("Back to outer") {
+                assert r.quote_depth == 1u8
+                assert !r.quote_first
+                assert r.quote_last
+                saw_back = true
+            } else if txt.contains("Direct double") {
+                assert r.quote_depth == 2u8
+                assert r.quote_first
+                assert r.quote_last
+                direct_h = r.h
+            }
+        }
+    }
+    assert saw_d1 && saw_d2 && saw_d3 && saw_back
+    // Single-line paragraph inside quote (`1pt pad_top + 20pt line + 6pt blk_gap = 27pt`)
+    // plus ONE outer top pad/border (`9pt`) + ONE outer bottom pad/border (`12pt`) = `48pt` (never double-counted!)
+    assert direct_h >= 47.0 && direct_h <= 49.0
 }

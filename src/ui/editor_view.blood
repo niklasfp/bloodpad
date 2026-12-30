@@ -10,6 +10,31 @@ priv struct LineMatchSpan {
     pub pen: u64
 }
 
+/// Advances from `start_byte` in `text` by at most `max_cols` UTF-8 scalar columns
+/// (counting tabs as `tab_size` columns and each non-tab Unicode scalar as 1 column)
+/// and returns a valid UTF-8 byte offset. Keeps multi-byte UTF-8 lines (`─`, Cyrillic,
+/// CJK, emoji) spanning the full visible viewport when word wrap is off while still
+/// bounding huge 27 KB lines to the visible viewport.
+pub fn utf8_advance_cols(text: str, start_byte: u64, max_cols: u64, tab_size: u64 = 4u64) -> u64 {
+    let n = text.len()
+    if start_byte >= n { return n }
+    let pos = text.floor_char_boundary(start_byte)
+    let cols: u64 = 0u64
+    let tab_w = if tab_size > 0u64 { tab_size } else { 4u64 }
+    while pos < n && cols < max_cols {
+        let dec = std.text.decode_char(text, pos)
+        let step = if dec.len > 0u64 { dec.len } else { 1u64 }
+        let cp: u32 = dec.c
+        if cp == 0x09u32 {
+            cols += tab_w
+        } else {
+            cols += 1u64
+        }
+        pos += step
+    }
+    if pos > n { n } else { pos }
+}
+
 /// Computes wrap segment bounds `(seg_start, seg_end)` for one line at `wrap_cols` characters.
 priv fn compute_wrap_segments(text: str, wrap_cols: u64) -> Vec<(u64, u64)> {
     let n = text.len()
@@ -591,6 +616,7 @@ priv fn draw_minimap_and_scrollbar(
                     let wn = win_bytes.len()
                     let scan_off: u64 = 0u64
                     let scan_ln: u64 = first_ln
+                    let refills: u64 = 0u64
                     for mi in 0u64..count {
                         let vis_i = map_start + mi
                         let ln = if has_folds { bloodpad.folding.visible_to_logical(vis_i, raw_total, tab.fold_hidden.view_of()) } else { vis_i }
@@ -600,7 +626,25 @@ priv fn draw_minimap_and_scrollbar(
                             }
                             scan_off += 1u64
                         }
-                        if scan_off >= wn { break }
+                        if scan_off >= wn {
+                            // Past the contiguous 256 KiB window (e.g. file contains very long lines):
+                            // jump directly to `ln`'s byte offset and refill a bounded window or sample
+                            // a 128-byte line prefix so the minimap never goes blank.
+                            let next_off = tab.buf.line_start_offset(ln)
+                            if next_off >= tab.buf.total_bytes { break }
+                            let next_rem = tab.buf.total_bytes - next_off
+                            let take: u64 = if refills < 8u64 {
+                                refills += 1u64
+                                if next_rem > 65_536u64 { 65_536u64 } else { next_rem }
+                            } else {
+                                if next_rem > 128u64 { 128u64 } else { next_rem }
+                            }
+                            win_bytes = tab.buf.read_range_cached(next_off, take)
+                            wn = win_bytes.len()
+                            scan_off = 0u64
+                            scan_ln = ln
+                            if wn == 0u64 { break }
+                        }
                         let l_pos = scan_off
                         let indent: u64 = 0u64
                         let pos = l_pos
@@ -1074,7 +1118,7 @@ priv fn draw_editor_pane_for_tab(
                             visual_slot += 1u64
                         }
                     } else {
-                        let seg_end = if scroll_col + unwrap_cap_cols < tlen { scroll_col + unwrap_cap_cols } else { tlen }
+                        let seg_end = utf8_advance_cols(tab.hl_lines[ri].text, scroll_col, unwrap_cap_cols, s.settings.tab_size)
                         draw_code_line(
                             mut v,
                             p,
@@ -1432,6 +1476,7 @@ priv fn draw_editor_pane_for_tab(
                     for sri in 0u64..s_lim {
                         let shl = s.split_hl_lines[sri]
                         let sln = shl.line_idx
+                        let s_seg_end = utf8_advance_cols(shl.text, s_scroll_col, vis_cols + 48u64, s.settings.tab_size)
                         draw_code_line(
                             mut v,
                             p,
@@ -1439,7 +1484,7 @@ priv fn draw_editor_pane_for_tab(
                             sri,
                             shl,
                             s_scroll_col,
-                            shl.text.len(),
+                            s_seg_end,
                             false,
                             s_gutter_w,
                             s_digits,
