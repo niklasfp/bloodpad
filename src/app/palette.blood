@@ -51,7 +51,9 @@ pub fn filter_palette_commands(
     let is_paged = has_doc && s.tabs[s.active_tab].buf.is_paged()
     let has_text = has_doc && s.tabs[s.active_tab].buf.total_bytes > 0u64
     let multi_line = has_doc && s.tabs[s.active_tab].buf.total_lines > 1u64
-    let can_edit = has_doc && !s.tabs[s.active_tab].read_only
+    let is_diff = diff_is_active(s)
+    let can_save = has_doc && !s.tabs[s.active_tab].read_only
+    let can_edit = can_save && !is_diff
     let can_edit_mem = can_edit && !is_paged
     let has_sel = has_doc && (s.tabs[s.active_tab].cursor != s.tabs[s.active_tab].anchor)
     let (cur_ln, _) = if has_doc {
@@ -77,7 +79,7 @@ pub fn filter_palette_commands(
     push_pal(mut all, "File", "Quick Open File…", "${mk}P", false, .OpenQuickOpen)
     push_pal(mut all, "File", "Open Folder as Workspace…", "", false, .RequestOpenWorkspaceFolder)
     if has_doc {
-        if can_edit { push_pal(mut all, "File", "Save", "${mk}S", false, .RequestSave) }
+        if can_save { push_pal(mut all, "File", "Save", "${mk}S", false, .RequestSave) }
         push_pal(mut all, "File", "Save As…", "${sh_k}${mk}S", false, .RequestSaveAs)
         if has_file {
             push_pal(mut all, "File", "Reload File from Disk", "", false, .RequestReload)
@@ -212,6 +214,32 @@ pub fn filter_palette_commands(
     push_pal(mut all, "View", "Toggle Minimap", "", s.show_minimap, .ToggleMinimap)
     push_pal(mut all, "View", "Toggle Whitespace & EOL", "", s.show_whitespace, .ToggleWhitespace)
     push_pal(mut all, "View", "Toggle Line Numbers", "", s.settings.show_line_numbers, .ToggleShowLineNumbers)
+    push_pal(mut all, "View", "Show Git & Change Gutter Indicators", "", s.settings.show_git_gutter, .ToggleGitGutter)
+
+    // Diff & Git integration (`pkg/diff`, `pkg/git`)
+    let can_diff_saved = has_doc && has_file && !is_paged && s.tabs[s.active_tab].buf.total_bytes <= bloodpad.diff_git.DIFF_MAX_BYTES
+    let can_diff_git = can_diff_saved && s.tabs[s.active_tab].git.in_repo && s.tabs[s.active_tab].git.has_head_blob
+    let can_hunk_nav = (is_diff && !s.diff_doc.hunk_row_starts.is_empty()) || (!is_diff && has_doc && !s.tabs[s.active_tab].git.gutter_spans.is_empty())
+    let can_copy_patch = is_diff && !s.diff_doc.is_binary && !s.diff_doc.too_large && s.diff_doc.has_exact_diff
+    if can_diff_saved {
+        push_pal(mut all, "Diff", "Compare with Saved", if std.os.macos() { "⌥⌘D" } else { "Ctrl+Alt+D" }, is_diff && (s.diff_doc.target is .Saved), .RequestCompareSaved)
+    }
+    if can_diff_git {
+        push_pal(mut all, "Git", "Compare with Git HEAD", if std.os.macos() { "⌥⇧⌘D" } else { "Ctrl+Alt+Shift+D" }, is_diff && (s.diff_doc.target is .GitHead), .RequestCompareGitHead)
+    }
+    if can_hunk_nav {
+        push_pal(mut all, "Diff", "Next Change Hunk", "F7", false, .NextDiffHunk)
+        push_pal(mut all, "Diff", "Previous Change Hunk", "Shift+F7", false, .PrevDiffHunk)
+    }
+    if is_diff {
+        push_pal(mut all, "Diff", "Toggle Diff Layout (Side-by-Side / Inline)", "", s.diff_layout is .Inline, .ToggleDiffLayout)
+        push_pal(mut all, "Diff", "Toggle Diff Ignore Whitespace", "", s.diff_ignore_ws, .ToggleDiffIgnoreWs)
+        push_pal(mut all, "Diff", "Toggle Diff Changes Only", "", s.diff_changes_only, .ToggleDiffChangesOnly)
+        if can_copy_patch {
+            push_pal(mut all, "Diff", "Copy Unified Diff Patch", "", false, .CopyUnifiedDiffPatch)
+        }
+        push_pal(mut all, "Diff", "Close Diff View", "Esc", false, .CloseDiffView)
+    }
     push_pal(mut all, "View", "Toggle Highlight Current Line", "", s.settings.highlight_current_line, .ToggleHighlightCurrentLine)
     push_pal(mut all, "View", "Toggle Status Bar", "", s.settings.show_status_bar, .ToggleShowStatusBar)
     push_pal(mut all, "View", "Enable / Disable Code Folding", "", s.settings.code_folding, .ToggleCodeFolding)

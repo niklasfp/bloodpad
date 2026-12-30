@@ -777,3 +777,140 @@ test "Quick Open modal card fits cleanly inside narrow 1024x720 viewport with ze
     assert er.x >= 0.0 && er.y >= 0.0
     assert er.x + er.w <= 1024.5 && er.y + er.h <= 720.5
 }
+
+test "UI: Diff View & Git gutter indicators render cleanly across all 13 themes + macOS menu tags 183..192" {
+    let base_s = "fn a() {\n    let x = 1\n    let y = 2\n}\n"
+    let cur_s = "fn a() {\n    let x = 42\n    let z = 9\n}\n"
+    let st = bloodpad.state.state_with_tab("demo.blood", "/repo/demo.blood", bloodpad.buffer.TextBuffer.from_str(cur_s))
+    bloodpad.state.reduce(mut st, .SetViewportSize { w: 1280.0, h: 800.0 })
+    let ginfo = bloodpad.diff_git.TabGitInfo {
+        probed: true
+        in_repo: true
+        repo_root: "/repo"
+        rel_path: "demo.blood"
+        branch: "main"
+        short_oid: "0b57cd6"
+        has_head_blob: true
+        head_bytes: std.bytes.of_str(base_s)
+    }
+    bloodpad.state.reduce(mut st, .ApplyTabGitInfo { tab_idx: 0u64, info: move ginfo })
+
+    // Verify all Diff & Git macOS menu tags 183..=192 map cleanly
+    for tag in 183u32..=192u32 {
+        assert bloodpad.gui.map_macos_menu_cmd(tag, st).is_some()
+    }
+
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1280.0, 800.0)
+    let themes: [bloodpad.theme.ThemeId; 13] = [
+        .ObsidianDark, .GitHubBlack, .BloodCrimson, .ClassicLight, .MonokaiPro, .SolarizedDark,
+        .BorealAurora, .PlasticBlood, .BioluminescentAbyss, .VolcanicForge, .SakuraTwilight, .SynthwaveHorizon, .SolarSilk,
+    ]
+    for ti in 0u64..13u64 {
+        bloodpad.state.reduce(mut st, .SetTheme { id: themes[ti] })
+        // 1. Editor view with live gutter bars & status bar Git badge
+        scene.invalidate()
+        let _ = scene.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+        assert scene.rect_of(ui.key("root").child("shell").child("status_bar").child("sb_left").child("sb_git")).is_some()
+    }
+
+    // 2. Open Diff View and render both Side-by-Side and Inline layouts across dark, light, and GPU themes
+    bloodpad.state.reduce(mut st, .ApplyDiffBaseLoaded {
+        tab_idx: 0u64
+        target: .GitHead
+        base_label: "Git HEAD (main @ 0b57cd6)"
+        base_bytes: std.bytes.of_str(base_s)
+        error: ""
+    })
+    for ti in 0u64..13u64 {
+        bloodpad.state.reduce(mut st, .SetTheme { id: themes[ti] })
+        scene.invalidate()
+        let _ = scene.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+        assert scene.rect_of(ui.key("root").child("shell").child("editor_body").child("diff_view")).is_some()
+    }
+    bloodpad.state.reduce(mut st, .ToggleDiffLayout)
+    scene.invalidate()
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    assert scene.rect_of(ui.key("root").child("shell").child("editor_body").child("diff_view").child("diff_body_row")).is_some()
+}
+
+test "UI: Diff View intra-line highlights align on tabs and multi-byte UTF-8 across horizontal scroll" {
+    let base_s = "\t\tconst PÄGE_SIZÉ = 64;\n"
+    let cur_s = "\t\tconst PÄGE_SIZÉ = 128;\n"
+    let st = bloodpad.state.state_with_tab("utf8.blood", "/repo/utf8.blood", bloodpad.buffer.TextBuffer.from_str(cur_s))
+    bloodpad.state.reduce(mut st, .SetViewportSize { w: 1280.0, h: 800.0 })
+    bloodpad.state.reduce(mut st, .ApplyDiffBaseLoaded {
+        tab_idx: 0u64
+        target: .Saved
+        base_label: "Saved on Disk"
+        base_bytes: std.bytes.of_str(base_s)
+        error: ""
+    })
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1280.0, 800.0)
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    let row0 = ui.key("root").child("shell").child("editor_body").child("diff_view").child("diff_body_row").child("diff_surface").index(0u64)
+    let r_code = row0.child("dr").child("drc")
+    let r_code_rect = scene.rect_of(r_code)
+    let hi_rect = scene.rect_of(r_code.child("drc_whw").child("drc_whr"))
+    assert r_code_rect.is_some() && hi_rect.is_some()
+    if r_code_rect is .Some(cr) && hi_rect is .Some(hr) {
+        // Highlight for "128" starts at display column 26 (2 tabs=8 + "const PÄGE_SIZÉ = "=18), strictly right of cell start
+        assert hr.x > cr.x + 120.0
+        assert hr.w > 10.0 && hr.w < 60.0
+    }
+    // Horizontally scroll right into the middle of the second tab (col 6) -> renders cleanly with shifted highlight
+    st.diff_scroll_col = 6u64
+    scene.invalidate()
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    let hi_scrolled = scene.rect_of(r_code.child("drc_whw").child("drc_whr"))
+    assert hi_scrolled.is_some()
+    if hi_rect is .Some(h0) && hi_scrolled is .Some(h1) {
+        assert h1.x < h0.x
+    }
+}
+
+test "UI: Save All refreshes open Compare with Saved diff to identical" {
+    provide { std.sys.Host } {
+        let dir = std.path.join(std.sys.temp_dir(), "bloodpad_save_all_diff_${std.perf.now_ns()}")
+        try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => assert false }
+        defer { let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false } }
+
+        let file_p = std.path.join(dir, "sample.blood")
+        let disk_s = "let version = 1\n"
+        try { std.sys.write_text(file_p, disk_s)? } catch { std.sys.IoError { .. } => assert false }
+
+        let buf_res: Result<bloodpad.buffer.TextBuffer, str> = try {
+            Result.Ok(bloodpad.buffer.TextBuffer.open_file(file_p)?)
+        } catch {
+            std.sys.IoError { .. } => Result.Err("open failed")
+        }
+        assert buf_res.is_ok()
+        if move buf_res is .Ok(buf) {
+            let st = bloodpad.state.state_with_tab("sample.blood", file_p, move buf)
+            bloodpad.state.reduce(mut st, .ClickPosition { line: 0u64, col: 15u64, extend: false })
+            bloodpad.state.reduce(mut st, .InsertText { text: "00" })
+            assert st.tabs[0].buf.dirty
+
+            // Open Compare with Saved -> shows +1 / -1 diff
+            bloodpad.state.reduce(mut st, .ApplyDiffBaseLoaded {
+                tab_idx: 0u64
+                target: .Saved
+                base_label: "Saved on Disk"
+                base_bytes: std.bytes.of_str(disk_s)
+                error: ""
+            })
+            assert bloodpad.state.diff_is_active(st)
+            assert st.diff_doc.stats.added == 1u64 && st.diff_doc.stats.deleted == 1u64
+            assert st.diff_doc.has_exact_diff
+
+            // Execute Save All -> writes updated buffer to disk and refreshes open Saved diff to +0 / -0!
+            let saved_n = bloodpad.gui.save_all_modified_tabs(mut st)
+            assert saved_n == 1u64
+            assert !st.tabs[0].buf.dirty
+            assert bloodpad.state.diff_is_active(st)
+            assert st.diff_doc.stats.added == 0u64 && st.diff_doc.stats.deleted == 0u64
+            assert !st.diff_doc.has_exact_diff
+        }
+    }
+}

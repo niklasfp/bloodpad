@@ -70,6 +70,7 @@ priv fn draw_code_line(
     can_fold: bool,
     fold_hidden_n: u64,
     extra_carets: [bloodpad.multicursor.CaretSpan],
+    git_change: bloodpad.diff_git.GutterChangeKind = bloodpad.diff_git.GutterChangeKind.None,
 ) {
     let row_bg = if is_cur_line && s.settings.highlight_current_line { p.current_line_bg } else { ui.Color.clear() }
     let row_st = v.style(ui.Style {
@@ -170,6 +171,35 @@ priv fn draw_code_line(
                         }
                     } else {
                         v.rect("fc_sp", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 1.0 } })
+                    }
+                    if s.settings.show_git_gutter {
+                        if !is_continuation && (git_change is .Added) {
+                            v.col("gg_w", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fill, justify: .Center, align: .End }) { mut v =>
+                                v.rect("gg_bar", ui.Box {
+                                    w: .Fixed { pt: 3.0 }
+                                    h: .Fill
+                                    style: v.style(ui.Style { bg: .Some(p.diff_add_gutter), radius: 1.5 })
+                                })
+                            }
+                        } else if !is_continuation && (git_change is .Modified) {
+                            v.col("gg_w", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fill, justify: .Center, align: .End }) { mut v =>
+                                v.rect("gg_bar", ui.Box {
+                                    w: .Fixed { pt: 3.0 }
+                                    h: .Fill
+                                    style: v.style(ui.Style { bg: .Some(p.diff_mod_gutter), radius: 1.5 })
+                                })
+                            }
+                        } else if !is_continuation && (git_change is .DeletedAbove) {
+                            v.col("gg_w", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fill, justify: .Start, align: .End }) { mut v =>
+                                v.rect("gg_del", ui.Box {
+                                    w: .Fixed { pt: 5.0 }
+                                    h: .Fixed { pt: 3.0 }
+                                    style: v.style(ui.Style { bg: .Some(p.diff_del_gutter), radius: 1.0 })
+                                })
+                            }
+                        } else {
+                            v.rect("gg_sp", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 1.0 } })
+                        }
                     }
                 }
             }
@@ -718,9 +748,23 @@ priv fn draw_editor_pane(
         return
     }
     let tab = s.tabs[s.active_tab]
+    if bloodpad.state.diff_is_active(s) {
+        v.row("editor_body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            if s.workspace.open && !s.workspace.root_path.is_empty() {
+                draw_workspace_sidebar(mut v, p, s)
+                draw_v_splitter(mut v, p, "ws_splitter", 2u8, s.drag_splitter == 2u8, false)
+            }
+            draw_diff_view(mut v, p, s)
+            if s.outline_open {
+                draw_v_splitter(mut v, p, "out_splitter", 3u8, s.drag_splitter == 3u8, false)
+                draw_outline_sidebar(mut v, p, s)
+            }
+        }
+        return
+    }
     let (cur_line, cur_col) = tab.buf.offset_to_line_col(tab.cursor)
     let (sel_lo, sel_hi) = bloodpad.state.selection_range(tab)
-    let gutter_w = if s.settings.show_line_numbers { gutter_width_pt(tab.buf.total_lines, s.font_pt) } else { 0.0 }
+    let gutter_w = if s.settings.show_line_numbers { gutter_width_pt(tab.buf.total_lines, s.font_pt, s.settings.show_git_gutter) } else { 0.0 }
     let row_h = line_height_pt(s.font_pt, s.settings.line_height_pct)
     let char_w = code_char_w(s)
     let line_digits: u64 = if tab.buf.total_lines >= 10_000_000u64 {
@@ -913,6 +957,11 @@ priv fn draw_editor_pane(
                     let can_fold = s.settings.code_folding && bloodpad.folding.fold_range_at_start(tab.fold_ranges.view_of(), ln).is_some()
                     let is_folded_ln = can_fold && bloodpad.folding.is_folded_start(tab.folded_starts.view_of(), ln)
                     let fold_hidden_n = if is_folded_ln { bloodpad.folding.hidden_lines_for_start(tab.fold_ranges.view_of(), ln) } else { 0u64 }
+                    let git_chg = if s.settings.show_git_gutter {
+                        bloodpad.diff_git.gutter_kind_at_line(tab.git.gutter_spans.view_of(), ln)
+                    } else {
+                        bloodpad.diff_git.GutterChangeKind.None
+                    }
 
                     if s.word_wrap {
                         let segs = compute_wrap_segments(hl.text, vis_cols)
@@ -942,6 +991,7 @@ priv fn draw_editor_pane(
                                 can_fold,
                                 fold_hidden_n,
                                 tab.extra_carets.view_of(),
+                                git_chg,
                             )
                             visual_slot += 1u64
                         }
@@ -969,6 +1019,7 @@ priv fn draw_editor_pane(
                             can_fold,
                             fold_hidden_n,
                             tab.extra_carets.view_of(),
+                            git_chg,
                         )
                         visual_slot += 1u64
                     }
@@ -999,8 +1050,18 @@ priv fn draw_editor_pane(
                             (scroll_top + row_click, scroll_col)
                         }
                         if ev.x < gutter_w {
-                            let is_fold_col = s.settings.code_folding && ev.x >= gutter_w - 20.0 && bloodpad.folding.fold_range_at_start(tab.fold_ranges.view_of(), target_line).is_some()
-                            if is_fold_col {
+                            let git_edge_w: f32 = if s.settings.show_git_gutter { 8.0 } else { 0.0 }
+                            let line_has_git_chg = s.settings.show_git_gutter && !(bloodpad.diff_git.gutter_kind_at_line(tab.git.gutter_spans.view_of(), target_line) is .None)
+                            let is_git_bar_col = line_has_git_chg && ev.x >= gutter_w - git_edge_w
+                            let fold_right = gutter_w - git_edge_w
+                            let is_fold_col = s.settings.code_folding && ev.x >= fold_right - 18.0 && ev.x < fold_right && bloodpad.folding.fold_range_at_start(tab.fold_ranges.view_of(), target_line).is_some()
+                            if is_git_bar_col {
+                                if tab.git.in_repo && tab.git.has_head_blob {
+                                    .Send(.RequestCompareGitHead)
+                                } else {
+                                    .Send(.RequestCompareSaved)
+                                }
+                            } else if is_fold_col {
                                 .Send(.ToggleFoldAtLine { line: target_line })
                             } else {
                                 .Send(.ToggleBookmark { line: target_line })
@@ -1155,6 +1216,8 @@ priv fn draw_editor_pane(
                                     if primary { .Send(.ToggleBookmarkAtCursor) }
                                     else if sh { .Send(.PrevBookmark) }
                                     else { .Send(.NextBookmark) }
+                                } else if n == 7u8 {
+                                    if sh { .Send(.PrevDiffHunk) } else { .Send(.NextDiffHunk) }
                                 } else {
                                     .Pass
                                 }
@@ -1180,7 +1243,15 @@ priv fn draw_editor_pane(
                                         else if ch == 'c' { .Send(.RequestCopy) }
                                         else if ch == 'x' { .Send(.RequestCut) }
                                         else if ch == 'v' { .Send(.RequestPaste) }
-                                        else if ch == 'd' { if sh { .Send(.DuplicateLine) } else { .Send(.SelectNextOccurrence) } }
+                                        else if ch == 'd' {
+                                            if opt {
+                                                if sh { .Send(.RequestCompareGitHead) } else { .Send(.RequestCompareSaved) }
+                                            } else if sh {
+                                                .Send(.DuplicateLine)
+                                            } else {
+                                                .Send(.SelectNextOccurrence)
+                                            }
+                                        }
                                         else if ch == '\\' { .Send(.ToggleSplitView) }
                                         else if ch == '/' { .Send(.ToggleLineComment) }
                                         else if ch == 'k' && sh { .Send(.DeleteLine) }
@@ -1235,7 +1306,7 @@ priv fn draw_editor_pane(
             let (s_cur_line, s_cur_col) = stab.buf.offset_to_line_col(s.split_cursor)
             let s_sel_lo = if s.split_anchor <= s.split_cursor { s.split_anchor } else { s.split_cursor }
             let s_sel_hi = if s.split_anchor >= s.split_cursor { s.split_anchor } else { s.split_cursor }
-            let s_gutter_w = if s.settings.show_line_numbers { gutter_width_pt(stab.buf.total_lines, s.font_pt) } else { 0.0 }
+            let s_gutter_w = if s.settings.show_line_numbers { gutter_width_pt(stab.buf.total_lines, s.font_pt, s.settings.show_git_gutter) } else { 0.0 }
             let s_digits: u64 = if stab.buf.total_lines >= 100_000u64 { 6u64 } else if stab.buf.total_lines >= 10_000u64 { 5u64 } else if stab.buf.total_lines >= 1_000u64 { 4u64 } else { 3u64 }
             let s_scroll_col = if s.word_wrap { 0u64 } else { s.split_scroll_col }
             let split_hdr_st = v.style(ui.Style {

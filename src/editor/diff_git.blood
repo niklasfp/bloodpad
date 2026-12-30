@@ -1,0 +1,1025 @@
+/// Pure-Blood in-editor Diff & Git integration engine (`pkg/diff`, `pkg/git`).
+/// Separates deterministic in-memory diff/alignment/gutter logic from `std.sys.Fs`-backed
+/// Git repository discovery and on-disk saved file loading.
+namespace bloodpad.diff_git
+
+/// Maximum file/buffer byte size for in-editor diffing and live gutter indicators (2 MiB).
+pub const DIFF_MAX_BYTES: u64 = 2_097_152u64
+
+/// Safety ceiling on materialized diff display rows (covers all files within the 2 MiB cap).
+pub const MAX_DIFF_ROWS: u64 = 2_100_000u64
+
+/// Standard unified context lines around each change hunk.
+pub const DIFF_CONTEXT_LINES: u64 = 3u64
+
+/// Comparison baseline target for the in-editor Diff View.
+@derive(Copy, Eq, Show)
+pub enum DiffTarget {
+    Saved
+    GitHead
+}
+
+/// Visual layout mode for the in-editor Diff View.
+@derive(Copy, Eq, Show)
+pub enum DiffLayout {
+    SideBySide
+    Inline
+}
+
+/// Semantic kind of one rendered diff row.
+@derive(Copy, Eq, Show)
+pub enum DiffRowKind {
+    Equal
+    Added
+    Deleted
+    Modified
+    HunkSeparator
+}
+
+/// Per-line change marker rendered along the right edge of the editor gutter.
+@derive(Copy, Eq, Show)
+pub enum GutterChangeKind {
+    None
+    Added
+    Modified
+    DeletedAbove
+}
+
+/// Compact sorted inclusive line range `[start_line..=end_line]` of one gutter indicator run.
+@derive(Copy, Eq, Show)
+pub struct GutterSpan {
+    pub start_line: u64
+    pub end_line: u64
+    pub kind: GutterChangeKind
+}
+
+/// One materialized row rendered by the in-editor Diff View (Side-by-Side or Inline Unified).
+pub struct DiffDisplayRow {
+    pub kind: DiffRowKind
+    pub old_line: Option<u64>
+    pub new_line: Option<u64>
+    pub old_text: str
+    pub new_text: str
+    pub old_diff_lo: u64
+    pub old_diff_hi: u64
+    pub new_diff_lo: u64
+    pub new_diff_hi: u64
+    pub hunk_idx: Option<u64>
+    pub separator_text: str = ""
+}
+
+/// Rendering and comparison options for building an in-editor `DiffDocument`.
+@derive(Copy, Eq, Show)
+pub struct DiffViewOptions {
+    pub layout: DiffLayout = DiffLayout.SideBySide
+    pub ignore_ws: bool = false
+    pub changes_only: bool = false
+}
+
+/// Complete computed diff document kept in memory while the Diff View is open.
+pub struct DiffDocument {
+    pub target: DiffTarget = DiffTarget.Saved
+    pub base_label: str = ""
+    pub current_label: str = ""
+    pub base_bytes: Vec<u8> = []
+    pub stats: diff.Stats = diff.Stats { added: 0u64, deleted: 0u64, equal: 0u64 }
+    pub rows: Vec<DiffDisplayRow> = []
+    pub hunk_row_starts: Vec<u64> = []
+    pub total_hunks: u64 = 0u64
+    pub active_hunk: u64 = 0u64
+    pub has_exact_diff: bool = false
+    pub truncated: bool = false
+    pub is_binary: bool = false
+    pub too_large: bool = false
+    pub error: str = ""
+}
+
+pub fn DiffDocument.empty() -> DiffDocument {
+    DiffDocument {}
+}
+
+/// Cached Git metadata, HEAD/saved baseline bytes, and live gutter change spans for one tab.
+pub struct TabGitInfo {
+    pub probed: bool = false
+    pub in_repo: bool = false
+    pub repo_root: str = ""
+    pub git_dir: str = ""
+    pub common_dir: str = ""
+    pub head_ref_path: str = ""
+    pub head_stamp: bloodpad.watch.FileStatStamp = bloodpad.watch.FileStatStamp {}
+    pub ref_stamp: bloodpad.watch.FileStatStamp = bloodpad.watch.FileStatStamp {}
+    pub rel_path: str = ""
+    pub branch: str = ""
+    pub short_oid: str = ""
+    pub detached: bool = false
+    pub unborn: bool = false
+    pub has_head_blob: bool = false
+    pub is_untracked: bool = false
+    pub head_is_binary: bool = false
+    pub head_too_large: bool = false
+    pub head_bytes: Vec<u8> = []
+    pub saved_bytes: Vec<u8> = []
+    pub has_saved_bytes: bool = false
+    pub gutter_rev: u64 = 18446744073709551615u64
+    pub gutter_spans: Vec<GutterSpan> = []
+    pub gutter_added: u64 = 0u64
+    pub gutter_deleted: u64 = 0u64
+}
+
+pub fn TabGitInfo.empty() -> TabGitInfo {
+    TabGitInfo {}
+}
+
+/// Formats a descriptive Diff View baseline label for a Git `TabGitInfo`.
+pub fn diff_base_label_for_git(info: TabGitInfo) -> str {
+    if info.detached {
+        if !info.short_oid.is_empty() {
+            "Git HEAD (${info.short_oid})"
+        } else {
+            "Git HEAD (detached)"
+        }
+    } else if !info.branch.is_empty() && !info.short_oid.is_empty() {
+        "Git HEAD (${info.branch} @ ${info.short_oid})"
+    } else if !info.branch.is_empty() {
+        "Git HEAD (${info.branch})"
+    } else {
+        "Git HEAD"
+    }
+}
+
+/// Extracts line `idx` from `bytes` using `starts` line-offset table, stripping trailing `\r`/`\n`.
+priv fn line_text_at(bytes: [u8], starts: [u64], idx: u64) -> str {
+    if idx + 1u64 >= starts.len { return "" }
+    let lo = starts[idx]
+    let hi = starts[idx + 1u64]
+    if hi <= lo || lo > bytes.len || hi > bytes.len { return "" }
+    let end = hi
+    if end > lo && bytes[end - 1u64] == '\n' {
+        end -= 1u64
+    }
+    if end > lo && bytes[end - 1u64] == '\r' {
+        end -= 1u64
+    }
+    if end <= lo { return "" }
+    bloodpad.buffer.bytes_to_utf8_lossy(bytes[lo..end])
+}
+
+/// Computes UTF-8 char-boundary-safe intra-line changed byte bounds `(old_lo, old_hi, new_lo, new_hi)`
+/// by trimming maximal common prefix and common suffix bytes.
+pub fn intraline_diff_bounds(old_s: str, new_s: str) -> (u64, u64, u64, u64) {
+    let old_len = old_s.len()
+    let new_len = new_s.len()
+    if old_len == 0u64 && new_len == 0u64 {
+        return (0u64, 0u64, 0u64, 0u64)
+    }
+    let min_len = if old_len < new_len { old_len } else { new_len }
+    let pref: u64 = 0u64
+    while pref < min_len && old_s.byte(pref) == new_s.byte(pref) {
+        pref += 1u64
+    }
+    // Snap common prefix down to a valid UTF-8 scalar boundary in both strings.
+    pref = old_s.floor_char_boundary(pref)
+    let pref2 = new_s.floor_char_boundary(pref)
+    if pref2 < pref { pref = pref2 }
+
+    let suf: u64 = 0u64
+    while (old_len - suf) > pref && (new_len - suf) > pref && old_s.byte(old_len - 1u64 - suf) == new_s.byte(new_len - 1u64 - suf) {
+        suf += 1u64
+    }
+    let old_hi = old_len - suf
+    let new_hi = new_len - suf
+    // Snap end bounds upward (shrinking suffix) so multi-byte UTF-8 codepoints stay intact.
+    while old_hi < old_len && !old_s.is_char_boundary(old_hi) {
+        old_hi += 1u64
+    }
+    while new_hi < new_len && !new_s.is_char_boundary(new_hi) {
+        new_hi += 1u64
+    }
+    // If both spans cover the entire line and strings are completely different, still keep exact bounds.
+    (pref, old_hi, pref, new_hi)
+}
+
+/// Converts a UTF-8 byte offset in `text` to its visual monospace display column,
+/// expanding each `\t` to `tab_w` cells (matching Diff View tab expansion) and counting
+/// each Unicode scalar as one cell.
+pub fn display_col_for_byte(text: str, byte_off: u64, tab_w: u64 = 4u64) -> u64 {
+    let n = text.len()
+    let lim = if byte_off < n { byte_off } else { n }
+    let tw = if tab_w == 0u64 { 4u64 } else { tab_w }
+    let col: u64 = 0u64
+    for i in 0u64..lim {
+        let b = text.byte(i)
+        if b == '\t' {
+            col += tw
+        } else if (b & 0xC0u8) != 0x80u8 {
+            col += 1u64
+        }
+    }
+    col
+}
+
+/// Maps a visual monospace display column `target_col` to `(byte_off, lead_spaces)` in `text`.
+/// `byte_off` is always a valid UTF-8 char boundary; `lead_spaces` is non-zero when `target_col`
+/// lands partway through an expanded `\t` character.
+pub fn byte_off_for_display_col(text: str, target_col: u64, tab_w: u64 = 4u64) -> (u64, u64) {
+    if target_col == 0u64 { return (0u64, 0u64) }
+    let n = text.len()
+    let tw = if tab_w == 0u64 { 4u64 } else { tab_w }
+    let col: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if col >= target_col {
+            return (i, 0u64)
+        }
+        let b = text.byte(i)
+        if b == '\t' {
+            if col + tw > target_col {
+                return (i + 1u64, col + tw - target_col)
+            }
+            col += tw
+            i += 1u64
+        } else {
+            col += 1u64
+            i += 1u64
+            while i < n && (text.byte(i) & 0xC0u8) == 0x80u8 {
+                i += 1u64
+            }
+        }
+    }
+    (n, 0u64)
+}
+
+/// Counts line entries in `bytes` consistent with `pkg/diff`.
+priv fn count_diff_lines(bytes: [u8]) -> u64 {
+    if bytes.len == 0u64 { return 0u64 }
+    let nl: u64 = 0u64
+    for i in 0u64..bytes.len {
+        if bytes[i] == '\n' { nl += 1u64 }
+    }
+    if bytes[bytes.len - 1u64] == '\n' { nl } else { nl + 1u64 }
+}
+
+/// Pushes a `GutterSpan` while preserving strict non-overlapping ascending `start_line` order.
+priv fn push_gutter_span(mut spans: Vec<GutterSpan>, start_line: u64, end_line: u64, kind: GutterChangeKind) {
+    if kind is .None || end_line < start_line { return }
+    let n = spans.len()
+    if n > 0u64 {
+        let last = spans[n - 1u64]
+        if start_line <= last.end_line {
+            if last.kind == kind {
+                if end_line > last.end_line {
+                    spans[n - 1u64].end_line = end_line
+                }
+                return
+            }
+            if kind is .DeletedAbove {
+                return
+            }
+            if last.kind is .DeletedAbove && last.start_line == start_line {
+                spans[n - 1u64] = GutterSpan { start_line, end_line, kind }
+                return
+            }
+            let adj_start = last.end_line + 1u64
+            if adj_start > end_line { return }
+            spans.push(GutterSpan { start_line: adj_start, end_line, kind })
+            return
+        }
+        if last.kind == kind && !(kind is .DeletedAbove) && start_line == last.end_line + 1u64 {
+            spans[n - 1u64].end_line = end_line
+            return
+        }
+    }
+    spans.push(GutterSpan { start_line, end_line, kind })
+}
+
+/// Computes compact sorted live gutter spans and `(added, deleted)` line counts purely in memory.
+pub fn compute_gutter_spans(base: [u8], current: [u8]) -> (Vec<GutterSpan>, u64, u64) {
+    let spans: Vec<GutterSpan> = []
+    if base.len > DIFF_MAX_BYTES || current.len > DIFF_MAX_BYTES {
+        return (move spans, 0u64, 0u64)
+    }
+    if diff.is_binary(base) || diff.is_binary(current) {
+        return (move spans, 0u64, 0u64)
+    }
+    if base.len == current.len && std.bytes.common_prefix_len(base, current) == base.len {
+        return (move spans, 0u64, 0u64)
+    }
+
+    let edits = diff.diff_lines(base, current)
+    let cur_lines = count_diff_lines(current)
+    let added: u64 = 0u64
+    let deleted: u64 = 0u64
+    let ei: u64 = 0u64
+    let en = edits.len()
+
+    while ei < en {
+        let ed = edits[ei]
+        match ed.op {
+            .Equal => {
+                ei += 1u64
+            }
+            .Delete => {
+                if ei + 1u64 < en && (edits[ei + 1u64].op is .Insert) {
+                    let ins = edits[ei + 1u64]
+                    let pair_n = if ed.a_len < ins.b_len { ed.a_len } else { ins.b_len }
+                    if pair_n > 0u64 {
+                        push_gutter_span(mut spans, ins.b_start, ins.b_start + pair_n - 1u64, .Modified)
+                    }
+                    if ins.b_len > pair_n {
+                        push_gutter_span(mut spans, ins.b_start + pair_n, ins.b_start + ins.b_len - 1u64, .Added)
+                    }
+                    deleted += ed.a_len
+                    added += ins.b_len
+                    ei += 2u64
+                } else {
+                    deleted += ed.a_len
+                    let mark_line = if cur_lines > 0u64 && ed.b_start >= cur_lines {
+                        cur_lines - 1u64
+                    } else {
+                        ed.b_start
+                    }
+                    push_gutter_span(mut spans, mark_line, mark_line, .DeletedAbove)
+                    ei += 1u64
+                }
+            }
+            .Insert => {
+                if ed.b_len > 0u64 {
+                    push_gutter_span(mut spans, ed.b_start, ed.b_start + ed.b_len - 1u64, .Added)
+                    added += ed.b_len
+                }
+                ei += 1u64
+            }
+        }
+    }
+    (move spans, added, deleted)
+}
+
+/// O(log H) lookup of the gutter indicator kind at 0-based `line`.
+pub fn gutter_kind_at_line(spans: [GutterSpan], line: u64) -> GutterChangeKind {
+    let n = spans.len
+    if n == 0u64 { return .None }
+    let lo: u64 = 0u64
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let sp = spans[mid]
+        if line < sp.start_line {
+            hi = mid
+        } else if line > sp.end_line {
+            lo = mid + 1u64
+        } else {
+            return sp.kind
+        }
+    }
+    .None
+}
+
+/// Finds the next or previous gutter change block's start line relative to `cur_line` (wrapping around).
+pub fn next_gutter_hunk_line(spans: [GutterSpan], cur_line: u64, forward: bool) -> Option<u64> {
+    let n = spans.len
+    if n == 0u64 { return .None }
+    if forward {
+        for i in 0u64..n {
+            if spans[i].start_line > cur_line {
+                return .Some(spans[i].start_line)
+            }
+        }
+        .Some(spans[0].start_line)
+    } else {
+        let i = n
+        while i > 0u64 {
+            i -= 1u64
+            if spans[i].start_line < cur_line {
+                return .Some(spans[i].start_line)
+            }
+        }
+        .Some(spans[n - 1u64].start_line)
+    }
+}
+
+/// Appends formatted rows for a slice of `diff.Edit`s into `rows` and updates `hunk_row_starts`.
+/// Returns `true` if `MAX_DIFF_ROWS` was hit and any rows were truncated.
+priv fn emit_edits_into_rows(
+    edits: [diff.Edit],
+    base: [u8],
+    current: [u8],
+    left_starts: [u64],
+    right_starts: [u64],
+    layout: DiffLayout,
+    mut rows: Vec<DiffDisplayRow>,
+    mut hunk_row_starts: Vec<u64>,
+    mut total_hunks: u64,
+) -> bool {
+    let ei: u64 = 0u64
+    let en = edits.len
+    let truncated = false
+    while ei < en {
+        let ed = edits[ei]
+        match ed.op {
+            .Equal => {
+                for k in 0u64..ed.a_len {
+                    if rows.len() >= MAX_DIFF_ROWS {
+                        truncated = true
+                        break
+                    }
+                    let al = ed.a_start + k
+                    let bl = ed.b_start + k
+                    let txt_a = line_text_at(base, left_starts, al)
+                    // Always populate `new_text` from `current` so Inline layout displays live
+                    // buffer text even when Ignore Whitespace treats differing spaces as Equal.
+                    let txt_b = line_text_at(current, right_starts, bl)
+                    rows.push(DiffDisplayRow {
+                        kind: .Equal
+                        old_line: .Some(al)
+                        new_line: .Some(bl)
+                        old_text: move txt_a
+                        new_text: move txt_b
+                        old_diff_lo: 0u64
+                        old_diff_hi: 0u64
+                        new_diff_lo: 0u64
+                        new_diff_hi: 0u64
+                        hunk_idx: .None
+                    })
+                }
+                ei += 1u64
+            }
+            .Delete => {
+                total_hunks += 1u64
+                let hunk_i = hunk_row_starts.len()
+                let can_record = rows.len() < MAX_DIFF_ROWS
+                if can_record {
+                    hunk_row_starts.push(rows.len())
+                } else {
+                    truncated = true
+                }
+                if ei + 1u64 < en && (edits[ei + 1u64].op is .Insert) {
+                    let ins = edits[ei + 1u64]
+                    let pair_n = if ed.a_len < ins.b_len { ed.a_len } else { ins.b_len }
+                    match layout {
+                        .SideBySide => {
+                            for k in 0u64..pair_n {
+                                if rows.len() >= MAX_DIFF_ROWS {
+                                    truncated = true
+                                    break
+                                }
+                                let al = ed.a_start + k
+                                let bl = ins.b_start + k
+                                let ot = line_text_at(base, left_starts, al)
+                                let nt = line_text_at(current, right_starts, bl)
+                                let (olo, ohi, nlo, nhi) = intraline_diff_bounds(ot, nt)
+                                rows.push(DiffDisplayRow {
+                                    kind: .Modified
+                                    old_line: .Some(al)
+                                    new_line: .Some(bl)
+                                    old_text: move ot
+                                    new_text: move nt
+                                    old_diff_lo: olo
+                                    old_diff_hi: ohi
+                                    new_diff_lo: nlo
+                                    new_diff_hi: nhi
+                                    hunk_idx: .Some(hunk_i)
+                                })
+                            }
+                            for k in pair_n..ed.a_len {
+                                if rows.len() >= MAX_DIFF_ROWS {
+                                    truncated = true
+                                    break
+                                }
+                                let al = ed.a_start + k
+                                let ot = line_text_at(base, left_starts, al)
+                                rows.push(DiffDisplayRow {
+                                    kind: .Deleted
+                                    old_line: .Some(al)
+                                    new_line: .None
+                                    old_text: move ot
+                                    new_text: ""
+                                    old_diff_lo: 0u64
+                                    old_diff_hi: 0u64
+                                    new_diff_lo: 0u64
+                                    new_diff_hi: 0u64
+                                    hunk_idx: .Some(hunk_i)
+                                })
+                            }
+                            for k in pair_n..ins.b_len {
+                                if rows.len() >= MAX_DIFF_ROWS {
+                                    truncated = true
+                                    break
+                                }
+                                let bl = ins.b_start + k
+                                let nt = line_text_at(current, right_starts, bl)
+                                rows.push(DiffDisplayRow {
+                                    kind: .Added
+                                    old_line: .None
+                                    new_line: .Some(bl)
+                                    old_text: ""
+                                    new_text: move nt
+                                    old_diff_lo: 0u64
+                                    old_diff_hi: 0u64
+                                    new_diff_lo: 0u64
+                                    new_diff_hi: 0u64
+                                    hunk_idx: .Some(hunk_i)
+                                })
+                            }
+                        }
+                        .Inline => {
+                            for k in 0u64..ed.a_len {
+                                if rows.len() >= MAX_DIFF_ROWS {
+                                    truncated = true
+                                    break
+                                }
+                                let al = ed.a_start + k
+                                let ot = line_text_at(base, left_starts, al)
+                                let (olo, ohi): (u64, u64) = if k < pair_n {
+                                    let nt = line_text_at(current, right_starts, ins.b_start + k)
+                                    let (a0, a1, _, _) = intraline_diff_bounds(ot, nt)
+                                    (a0, a1)
+                                } else {
+                                    (0u64, 0u64)
+                                }
+                                rows.push(DiffDisplayRow {
+                                    kind: .Deleted
+                                    old_line: .Some(al)
+                                    new_line: .None
+                                    old_text: move ot
+                                    new_text: ""
+                                    old_diff_lo: olo
+                                    old_diff_hi: ohi
+                                    new_diff_lo: 0u64
+                                    new_diff_hi: 0u64
+                                    hunk_idx: .Some(hunk_i)
+                                })
+                            }
+                            for k in 0u64..ins.b_len {
+                                if rows.len() >= MAX_DIFF_ROWS {
+                                    truncated = true
+                                    break
+                                }
+                                let bl = ins.b_start + k
+                                let nt = line_text_at(current, right_starts, bl)
+                                let (nlo, nhi): (u64, u64) = if k < pair_n {
+                                    let ot = line_text_at(base, left_starts, ed.a_start + k)
+                                    let (_, _, b0, b1) = intraline_diff_bounds(ot, nt)
+                                    (b0, b1)
+                                } else {
+                                    (0u64, 0u64)
+                                }
+                                rows.push(DiffDisplayRow {
+                                    kind: .Added
+                                    old_line: .None
+                                    new_line: .Some(bl)
+                                    old_text: ""
+                                    new_text: move nt
+                                    old_diff_lo: 0u64
+                                    old_diff_hi: 0u64
+                                    new_diff_lo: nlo
+                                    new_diff_hi: nhi
+                                    hunk_idx: .Some(hunk_i)
+                                })
+                            }
+                        }
+                    }
+                    ei += 2u64
+                } else {
+                    for k in 0u64..ed.a_len {
+                        if rows.len() >= MAX_DIFF_ROWS {
+                            truncated = true
+                            break
+                        }
+                        let al = ed.a_start + k
+                        let ot = line_text_at(base, left_starts, al)
+                        rows.push(DiffDisplayRow {
+                            kind: .Deleted
+                            old_line: .Some(al)
+                            new_line: .None
+                            old_text: move ot
+                            new_text: ""
+                            old_diff_lo: 0u64
+                            old_diff_hi: 0u64
+                            new_diff_lo: 0u64
+                            new_diff_hi: 0u64
+                            hunk_idx: .Some(hunk_i)
+                        })
+                    }
+                    ei += 1u64
+                }
+            }
+            .Insert => {
+                total_hunks += 1u64
+                let hunk_i = hunk_row_starts.len()
+                if rows.len() < MAX_DIFF_ROWS {
+                    hunk_row_starts.push(rows.len())
+                } else {
+                    truncated = true
+                }
+                for k in 0u64..ed.b_len {
+                    if rows.len() >= MAX_DIFF_ROWS {
+                        truncated = true
+                        break
+                    }
+                    let bl = ed.b_start + k
+                    let nt = line_text_at(current, right_starts, bl)
+                    rows.push(DiffDisplayRow {
+                        kind: .Added
+                        old_line: .None
+                        new_line: .Some(bl)
+                        old_text: ""
+                        new_text: move nt
+                        old_diff_lo: 0u64
+                        old_diff_hi: 0u64
+                        new_diff_lo: 0u64
+                        new_diff_hi: 0u64
+                        hunk_idx: .Some(hunk_i)
+                    })
+                }
+                ei += 1u64
+            }
+        }
+    }
+    truncated
+}
+
+/// Builds a complete in-memory `DiffDocument` for Side-by-Side or Inline Unified rendering.
+pub fn build_diff_document(
+    base: [u8],
+    current: [u8],
+    target: DiffTarget,
+    base_label: str,
+    current_label: str,
+    view_opts: DiffViewOptions,
+) -> DiffDocument {
+    let saved_base: Vec<u8> = Vec.with_capacity(if base.len <= DIFF_MAX_BYTES { base.len } else { 0u64 })
+    if base.len <= DIFF_MAX_BYTES {
+        for bi in 0u64..base.len {
+            saved_base.push(base[bi])
+        }
+    }
+    if base.len > DIFF_MAX_BYTES || current.len > DIFF_MAX_BYTES {
+        return DiffDocument {
+            target
+            base_label: base_label.clone()
+            current_label: current_label.clone()
+            base_bytes: []
+            too_large: true
+            error: "Diff is disabled for files over 2 MiB / Paged 64K mode"
+        }
+    }
+    if diff.is_binary(base) || diff.is_binary(current) {
+        return DiffDocument {
+            target
+            base_label: base_label.clone()
+            current_label: current_label.clone()
+            base_bytes: move saved_base
+            is_binary: true
+            error: "Binary file — line diff not available"
+        }
+    }
+
+    let has_exact_diff = base.len != current.len || std.bytes.common_prefix_len(base, current) != base.len
+    let opts = diff.Options {
+        space: if view_opts.ignore_ws { .All } else { .Exact }
+    }
+    let comp = diff.compare(base, current, opts, DIFF_CONTEXT_LINES)
+    let st = diff.stats(comp.edits.view_of())
+    let rows: Vec<DiffDisplayRow> = []
+    let hunk_row_starts: Vec<u64> = []
+    let total_hunks: u64 = 0u64
+    let truncated = false
+
+    if view_opts.changes_only {
+        let hunks = diff.group_hunks(comp.edits.view_of(), DIFF_CONTEXT_LINES)
+        for hi in 0u64..hunks.len() {
+            let h = hunks[hi]
+            if rows.len() < MAX_DIFF_ROWS {
+                let sep_txt = "@@ -${h.a_start},${h.a_count} +${h.b_start},${h.b_count} @@"
+                rows.push(DiffDisplayRow {
+                    kind: .HunkSeparator
+                    old_line: .None
+                    new_line: .None
+                    old_text: ""
+                    new_text: ""
+                    old_diff_lo: 0u64
+                    old_diff_hi: 0u64
+                    new_diff_lo: 0u64
+                    new_diff_hi: 0u64
+                    hunk_idx: .Some(hunk_row_starts.len())
+                    separator_text: move sep_txt
+                })
+            } else {
+                truncated = true
+            }
+            if emit_edits_into_rows(
+                h.edits.view_of(),
+                base,
+                current,
+                comp.left.view_of(),
+                comp.right.view_of(),
+                view_opts.layout,
+                mut rows,
+                mut hunk_row_starts,
+                mut total_hunks,
+            ) {
+                truncated = true
+            }
+        }
+    } else {
+        truncated = emit_edits_into_rows(
+            comp.edits.view_of(),
+            base,
+            current,
+            comp.left.view_of(),
+            comp.right.view_of(),
+            view_opts.layout,
+            mut rows,
+            mut hunk_row_starts,
+            mut total_hunks,
+        )
+    }
+
+    DiffDocument {
+        target
+        base_label: base_label.clone()
+        current_label: current_label.clone()
+        base_bytes: move saved_base
+        stats: st
+        rows: move rows
+        hunk_row_starts: move hunk_row_starts
+        total_hunks
+        active_hunk: 0u64
+        has_exact_diff
+        truncated
+        is_binary: false
+        too_large: false
+        error: ""
+    }
+}
+
+/// Formats a standard unified diff patch (`diff -u` compatible) using `pkg/diff`.
+pub fn export_unified_patch(base: [u8], current: [u8], old_label: str, new_label: str) -> str {
+    let raw = diff.format_unified(base, current, old_label, new_label, DIFF_CONTEXT_LINES)
+    bloodpad.buffer.bytes_to_utf8_lossy(raw.view_of())
+}
+
+// =============================================================================
+// Pure-Blood Host Filesystem & Git Repository Probing (`needs { std.sys.Fs }`)
+// =============================================================================
+
+/// Normalizes a repo prefix + filename into a POSIX `/`-separated relative tree path.
+pub fn normalize_posix_rel_path(prefix: str, basename: str) -> str {
+    let combined = if prefix.is_empty() {
+        basename.clone()
+    } else {
+        "${prefix}${basename}"
+    }
+    let out = std.bytes.Bytes.with_capacity(combined.len())
+    let started = false
+    for i in 0u64..combined.len() {
+        let raw_b = combined.byte(i)
+        let b = if raw_b == '\\' { '/' } else { raw_b }
+        if !started && b == '/' { continue }
+        started = true
+        out.push_byte(b)
+    }
+    bloodpad.buffer.bytes_to_utf8_lossy(out.view_of())
+}
+
+priv fn git_discover_res(dir: str) -> Result<git.Repo, str> needs { std.sys.Fs } {
+    try {
+        Result.Ok(git.discover(dir)?)
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err("io:$kind")
+        e => Result.Err("git:$e")
+    }
+}
+
+priv fn git_head_branch_res(repo: git.Repo) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    try {
+        Result.Ok(git.refs.head_branch(repo)?)
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err("io:$kind")
+        e => Result.Err("git:$e")
+    }
+}
+
+priv fn git_resolve_head_res(repo: git.Repo) -> Result<Option<git.Oid>, str> needs { std.sys.Fs } {
+    try {
+        Result.Ok(git.refs.resolve_head(repo)?)
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err("io:$kind")
+        e => Result.Err("git:$e")
+    }
+}
+
+priv fn git_head_sym_target_res(repo: git.Repo) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    try {
+        let r = git.refs.read_head(repo)?
+        match r.target {
+            .Symbolic { target } => Result.Ok(.Some(move target))
+            .Direct { .. } => Result.Ok(.None)
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err("io:$kind")
+        e => Result.Err("git:$e")
+    }
+}
+
+/// Outcome of reading a file's `HEAD` blob from the pure-Blood Git object store.
+priv enum HeadBlobOutcome {
+    Found { bytes: Vec<u8> }
+    NotInHead
+    NotRegularFile
+    TooLarge
+    Failed { detail: str }
+}
+
+priv fn git_read_head_blob(
+    repo: git.Repo,
+    head_oid: git.Oid,
+    rel_path: str,
+) -> HeadBlobOutcome needs { std.sys.Fs } {
+    try {
+        let store = git.object.Store.open(repo)?
+        let tree_oid = store.peel_to_tree(head_oid)?
+        let entry = store.read_tree_path(tree_oid, rel_path)?
+        if !entry.is_file() {
+            return .NotRegularFile
+        }
+        let blob = store.read_blob(entry.oid)?
+        if blob.len() > DIFF_MAX_BYTES {
+            return .TooLarge
+        }
+        .Found { bytes: move blob }
+    } catch {
+        std.sys.IoError { kind, .. } => .Failed { detail: "io:$kind" }
+        git.Error.PathNotFound => .NotInHead
+        git.Error.ObjectTooLarge { .. } => .TooLarge
+        e => .Failed { detail: "git:$e" }
+    }
+}
+
+/// Loads the current on-disk saved file bytes decoded into UTF-8 (guarding size & binary).
+pub fn load_saved_file_utf8(
+    file_path: str,
+    enc: bloodpad.encoding.TextEncoding,
+) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    if file_path.is_empty() {
+        return Result.Err("Tab is not backed by a file on disk")
+    }
+    let st = bloodpad.watch.stat_file(file_path)
+    if !st.exists {
+        return Result.Err("Saved file not found on disk: $file_path")
+    }
+    if st.size > DIFF_MAX_BYTES {
+        return Result.Err("Diff is disabled for files over 2 MiB / Paged 64K mode")
+    }
+    let raw_res: Result<Vec<u8>, str> = try {
+        Result.Ok(std.sys.Fs.read(file_path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err("Could not read saved file ($kind)")
+    }
+    match move raw_res {
+        .Err(e) => Result.Err(e)
+        .Ok(raw) => {
+            if raw.len() > DIFF_MAX_BYTES {
+                return Result.Err("Diff is disabled for files over 2 MiB / Paged 64K mode")
+            }
+            let is_utf16 = (enc is .Utf16Le) || (enc is .Utf16Be)
+            if !is_utf16 && diff.is_binary(raw.view_of()) {
+                return Result.Ok(move raw)
+            }
+            let decoded = bloodpad.encoding.decode_to_utf8(raw.view_of(), enc)
+            Result.Ok(move decoded)
+        }
+    }
+}
+
+/// Probes Git repository status, branch/OID, `HEAD` blob, and saved-file fallback bytes for `file_path`.
+/// Always passes `std.path.parent(file_path)` to `git.discover` so `repo.prefix` resolves cleanly
+/// even across macOS symlinks (`/tmp` -> `/private/tmp`) and Windows backslashes.
+pub fn probe_tab_git_info(
+    file_path: str,
+    enc: bloodpad.encoding.TextEncoding,
+) -> TabGitInfo needs { std.sys.Fs } {
+    let info = TabGitInfo.empty()
+    info.probed = true
+    if file_path.is_empty() {
+        return move info
+    }
+
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(file_path)?)
+    } catch {
+        NotFound => .None
+    }
+    let parent_dir = match parent_opt {
+        .Some(d) => if d.is_empty() { "." } else { move d }
+        .None => "."
+    }
+    let base_name = bloodpad.state.basename_of(file_path)
+
+    // Always try to discover the Git repo from the file's parent directory.
+    match git_discover_res(parent_dir) {
+        .Err(_) => {
+            // Not in a Git repository: cache decoded saved file bytes for non-Git dirty gutter fallback.
+            if load_saved_file_utf8(file_path, enc) is .Ok(sb) {
+                if !diff.is_binary(sb.view_of()) {
+                    info.saved_bytes = move sb
+                    info.has_saved_bytes = true
+                }
+            }
+            return move info
+        }
+        .Ok(repo) => {
+            if repo.bare {
+                return move info
+            }
+            info.in_repo = true
+            info.repo_root = repo.root.clone()
+            info.git_dir = repo.git_dir.clone()
+            info.common_dir = repo.common_dir.clone()
+            info.rel_path = normalize_posix_rel_path(repo.prefix, base_name)
+            let head_path = std.path.join(repo.git_dir, "HEAD")
+            info.head_stamp = bloodpad.watch.stat_file(head_path)
+
+            if git_head_sym_target_res(repo) is .Ok(.Some(sym_ref)) {
+                let ref_full = std.path.join(repo.common_dir, sym_ref)
+                info.ref_stamp = bloodpad.watch.stat_file(ref_full)
+                info.head_ref_path = move ref_full
+            }
+
+            let branch_opt: Option<str> = match git_head_branch_res(repo) {
+                .Ok(b) => move b
+                .Err(_) => .None
+            }
+            match branch_opt {
+                .Some(b) => {
+                    info.branch = move b
+                    info.detached = false
+                }
+                .None => {
+                    info.detached = true
+                }
+            }
+
+            let head_oid_opt: Option<git.Oid> = match git_resolve_head_res(repo) {
+                .Ok(o) => o
+                .Err(_) => .None
+            }
+            match head_oid_opt {
+                .None => {
+                    // Fresh `git init` with no commits yet (unborn HEAD).
+                    info.unborn = true
+                    info.has_head_blob = false
+                    info.is_untracked = true
+                }
+                .Some(oid) => {
+                    info.short_oid = oid.short_hex(7u64)
+                    match git_read_head_blob(repo, oid, info.rel_path) {
+                        .Found { bytes } => {
+                            let is_utf16 = (enc is .Utf16Le) || (enc is .Utf16Be)
+                            if !is_utf16 && diff.is_binary(bytes.view_of()) {
+                                info.head_is_binary = true
+                                info.has_head_blob = true
+                                info.head_bytes = move bytes
+                            } else {
+                                let decoded = bloodpad.encoding.decode_to_utf8(bytes.view_of(), enc)
+                                info.head_is_binary = diff.is_binary(decoded.view_of())
+                                info.has_head_blob = true
+                                info.head_bytes = move decoded
+                            }
+                        }
+                        .NotInHead => {
+                            info.is_untracked = true
+                            info.has_head_blob = false
+                        }
+                        .TooLarge => {
+                            info.head_too_large = true
+                            info.has_head_blob = false
+                        }
+                        .NotRegularFile | .Failed { .. } => {
+                            info.has_head_blob = false
+                        }
+                    }
+                }
+            }
+            move info
+        }
+    }
+}
+
+/// Lightweight stat check on `.git/HEAD` and its resolved ref file so external commits or branch
+/// switches refresh the status bar badge & gutter without re-reading packfiles every second.
+pub fn check_tab_git_head_changed(info: TabGitInfo) -> bool needs { std.sys.Fs } {
+    if !info.in_repo || info.git_dir.is_empty() { return false }
+    let head_path = std.path.join(info.git_dir, "HEAD")
+    let cur_head = bloodpad.watch.stat_file(head_path)
+    if cur_head.exists != info.head_stamp.exists || bloodpad.watch.stamp_changed(info.head_stamp, cur_head) {
+        return true
+    }
+    if !info.head_ref_path.is_empty() {
+        let cur_ref = bloodpad.watch.stat_file(info.head_ref_path)
+        if cur_ref.exists != info.ref_stamp.exists || bloodpad.watch.stamp_changed(info.ref_stamp, cur_ref) {
+            return true
+        }
+    }
+    false
+}

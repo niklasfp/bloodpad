@@ -1,0 +1,302 @@
+/// Unit & local Git integration tests for `bloodpad.diff_git` (`pkg/diff`, `pkg/git`).
+namespace bloodpad.diff_git_tests
+
+test "compute_gutter_spans: inserts, deletes, modified pairs, empty/identical, CRLF, and binary guard" {
+    let base = std.bytes.of_str("line1\nline2\nline3\nline4\nline5\n")
+    let cur = std.bytes.of_str("line1\nline2_mod\nline3\nline5\nline6_new\nline7_new\n")
+
+    let (spans, added, deleted) = bloodpad.diff_git.compute_gutter_spans(base.view_of(), cur.view_of())
+    assert added == 3u64
+    assert deleted == 2u64
+    assert bloodpad.diff_git.gutter_kind_at_line(spans.view_of(), 0u64) is .None
+    assert bloodpad.diff_git.gutter_kind_at_line(spans.view_of(), 1u64) is .Modified
+    assert bloodpad.diff_git.gutter_kind_at_line(spans.view_of(), 2u64) is .None
+    // Line 4 (`line4`) was deleted before `line5` (now at line 3)
+    assert bloodpad.diff_git.gutter_kind_at_line(spans.view_of(), 3u64) is .DeletedAbove
+    assert bloodpad.diff_git.gutter_kind_at_line(spans.view_of(), 4u64) is .Added
+    assert bloodpad.diff_git.gutter_kind_at_line(spans.view_of(), 5u64) is .Added
+
+    // Forward & backward hunk navigation wraps cleanly
+    assert bloodpad.diff_git.next_gutter_hunk_line(spans.view_of(), 0u64, true) == .Some(1u64)
+    assert bloodpad.diff_git.next_gutter_hunk_line(spans.view_of(), 1u64, true) == .Some(3u64)
+    assert bloodpad.diff_git.next_gutter_hunk_line(spans.view_of(), 3u64, true) == .Some(4u64)
+    assert bloodpad.diff_git.next_gutter_hunk_line(spans.view_of(), 5u64, true) == .Some(1u64)
+    assert bloodpad.diff_git.next_gutter_hunk_line(spans.view_of(), 4u64, false) == .Some(3u64)
+    assert bloodpad.diff_git.next_gutter_hunk_line(spans.view_of(), 1u64, false) == .Some(4u64)
+
+    // Identical & empty inputs produce zero spans
+    let (id_sp, id_a, id_d) = bloodpad.diff_git.compute_gutter_spans(base.view_of(), base.view_of())
+    assert id_sp.is_empty() && id_a == 0u64 && id_d == 0u64
+    let empty_b: Vec<u8> = []
+    let (em_sp, em_a, em_d) = bloodpad.diff_git.compute_gutter_spans(empty_b.view_of(), empty_b.view_of())
+    assert em_sp.is_empty() && em_a == 0u64 && em_d == 0u64
+
+    // Binary guard skips NUL-containing buffers cleanly
+    let bin_b: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x00u8, 0x0Au8]
+    let (bi_sp, bi_a, bi_d) = bloodpad.diff_git.compute_gutter_spans(base.view_of(), bin_b.view_of())
+    assert bi_sp.is_empty() && bi_a == 0u64 && bi_d == 0u64
+}
+
+test "intraline_diff_bounds: ASCII and multi-byte UTF-8 safety" {
+    let (olo, ohi, nlo, nhi) = bloodpad.diff_git.intraline_diff_bounds("let x = 100u64", "let x = 256u64")
+    assert olo == 8u64 && ohi == 11u64
+    assert nlo == 8u64 && nhi == 11u64
+
+    // Multi-byte UTF-8 (accents, arrows, emoji) must always land on valid char boundaries
+    let u_old = "const msg = \"café → old 🚀\""
+    let u_new = "const msg = \"café → new 🎉\""
+    let (u_olo, u_ohi, u_nlo, u_nhi) = bloodpad.diff_git.intraline_diff_bounds(u_old, u_new)
+    assert u_old.is_char_boundary(u_olo) && u_old.is_char_boundary(u_ohi)
+    assert u_new.is_char_boundary(u_nlo) && u_new.is_char_boundary(u_nhi)
+    assert u_ohi > u_olo && u_nhi > u_nlo
+    let old_slice: view str = u_old[u_olo..u_ohi]
+    let new_slice: view str = u_new[u_nlo..u_nhi]
+    assert old_slice.to_owned().contains("old")
+    assert new_slice.to_owned().contains("new")
+}
+
+test "build_diff_document: Side-by-Side, Inline, Ignore WS, Changes Only, Binary & Unified Patch round-trip" {
+    let base_s = "alpha\n  beta  \ngamma\ndelta\nepsilon\nzeta\neta\ntheta\niota\nkappa\n"
+    let cur_s = "alpha\n    beta\ngamma_v2\ndelta\nepsilon\nzeta\neta\ntheta\niota\nkappa\nlambda\n"
+    let base = std.bytes.of_str(base_s)
+    let cur = std.bytes.of_str(cur_s)
+
+    // 1. Side-by-Side exact whitespace
+    let sbs = bloodpad.diff_git.build_diff_document(
+        base.view_of(),
+        cur.view_of(),
+        .Saved,
+        "Saved on Disk",
+        "demo.txt",
+        bloodpad.diff_git.DiffViewOptions { layout: .SideBySide, ignore_ws: false, changes_only: false },
+    )
+    assert !sbs.is_binary && !sbs.too_large
+    assert sbs.stats.added == 3u64 && sbs.stats.deleted == 2u64
+    assert sbs.hunk_row_starts.len() == 2u64
+    assert sbs.rows[1].kind is .Modified
+    assert sbs.rows[2].kind is .Modified
+    assert sbs.rows[2].new_diff_hi > sbs.rows[2].new_diff_lo
+
+    // 2. Ignore Whitespace collapses the whitespace-only edit on line 1 (`beta`)
+    let sbs_ws = bloodpad.diff_git.build_diff_document(
+        base.view_of(),
+        cur.view_of(),
+        .Saved,
+        "Saved on Disk",
+        "demo.txt",
+        bloodpad.diff_git.DiffViewOptions { layout: .SideBySide, ignore_ws: true, changes_only: false },
+    )
+    assert sbs_ws.stats.added == 2u64 && sbs_ws.stats.deleted == 1u64
+    assert sbs_ws.rows[1].kind is .Equal
+    assert sbs_ws.rows[2].kind is .Modified
+
+    // 3. Inline Unified + Changes Only emits HunkSeparator (`@@ ... @@`) and dual line numbers
+    let inl = bloodpad.diff_git.build_diff_document(
+        base.view_of(),
+        cur.view_of(),
+        .GitHead,
+        "Git HEAD (main @ 1234567)",
+        "demo.txt",
+        bloodpad.diff_git.DiffViewOptions { layout: .Inline, ignore_ws: false, changes_only: true },
+    )
+    assert inl.rows.len() > 0u64
+    assert inl.rows[0].kind is .HunkSeparator
+    assert inl.rows[0].separator_text.starts_with("@@")
+    let has_del = for i in 0u64..inl.rows.len() {
+        if inl.rows[i].kind is .Deleted { break true }
+    } else { false }
+    let has_add = for i in 0u64..inl.rows.len() {
+        if inl.rows[i].kind is .Added { break true }
+    } else { false }
+    assert has_del && has_add
+
+    // 4. Unified patch round-trips cleanly through `diff.apply_unified`
+    let patch_s = bloodpad.diff_git.export_unified_patch(base.view_of(), cur.view_of(), "a/demo.txt", "b/demo.txt")
+    assert patch_s.contains("--- a/demo.txt")
+    assert patch_s.contains("+++ b/demo.txt")
+    let patch_b = std.bytes.of_str(patch_s)
+    let applied_res: Result<bool, str> = try {
+        let rebuilt = diff.apply_unified(base.view_of(), patch_b.view_of())?
+        Result.Ok(bloodpad.buffer.bytes_to_utf8_lossy(rebuilt.view_of()) == cur_s)
+    } catch {
+        e => Result.Err("patch:$e")
+    }
+    assert applied_res == Result.Ok(true)
+
+    // 5. Binary guard produces clean `is_binary = true` document
+    let bin_b: Vec<u8> = [0x00u8, 0x01u8, 0x02u8, 0xFFu8]
+    let bdoc = bloodpad.diff_git.build_diff_document(
+        bin_b.view_of(),
+        cur.view_of(),
+        .Saved,
+        "Saved on Disk",
+        "img.bin",
+        bloodpad.diff_git.DiffViewOptions {},
+    )
+    assert bdoc.is_binary
+    assert bdoc.rows.is_empty()
+}
+
+priv fn run_git_fixture_cmd(cwd: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "git"
+        args: args.clone()
+        cwd: cwd.clone()
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 10_000_000_000u64
+    }
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+test "pure-Blood pkg/git integration: nested discovery, branch, HEAD blob, untracked, detached HEAD, unborn & non-repo" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_git_it_")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        // 1. Non-Git directory degrades cleanly with saved-file fallback
+        let non_git = std.path.join(tmp.path(), "plain")
+        std.sys.Fs.make_dir_all(non_git)?
+        let plain_file = std.path.join(non_git, "note.txt")
+        std.sys.write_text(plain_file, "hello saved\n")?
+        let plain_info = bloodpad.diff_git.probe_tab_git_info(plain_file, .Utf8)
+        assert plain_info.probed && !plain_info.in_repo
+        assert plain_info.has_saved_bytes
+        assert bloodpad.buffer.bytes_to_utf8_lossy(plain_info.saved_bytes.view_of()) == "hello saved\n"
+
+        // 2. Fresh unborn repo (`git init` with zero commits)
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        let sub_dir = std.path.join(repo_dir, "src")
+        std.sys.Fs.make_dir_all(sub_dir)?
+        assert run_git_fixture_cmd(repo_dir, ["init", "-b", "main"])
+        assert run_git_fixture_cmd(repo_dir, ["config", "user.email", "test@bloodpad.dev"])
+        assert run_git_fixture_cmd(repo_dir, ["config", "user.name", "BloodPad Test"])
+
+        let src_file = std.path.join(sub_dir, "app.blood")
+        std.sys.write_text(src_file, "pub fn version() -> u64 { 1u64 }\n")?
+        let unborn_info = bloodpad.diff_git.probe_tab_git_info(src_file, .Utf8)
+        assert unborn_info.in_repo && unborn_info.unborn && !unborn_info.has_head_blob
+        assert unborn_info.branch == "main"
+
+        // 3. Commit file -> nested discovery reads exact HEAD blob & branch name
+        assert run_git_fixture_cmd(repo_dir, ["add", "src/app.blood"])
+        assert run_git_fixture_cmd(repo_dir, ["commit", "-m", "initial commit"])
+        let committed_info = bloodpad.diff_git.probe_tab_git_info(src_file, .Utf8)
+        assert committed_info.in_repo && !committed_info.unborn && !committed_info.detached
+        assert committed_info.branch == "main"
+        assert committed_info.short_oid.len() == 7u64
+        assert committed_info.rel_path == "src/app.blood"
+        assert committed_info.has_head_blob && !committed_info.is_untracked
+        assert bloodpad.buffer.bytes_to_utf8_lossy(committed_info.head_bytes.view_of()) == "pub fn version() -> u64 { 1u64 }\n"
+
+        // 4. Untracked file inside repo -> `is_untracked = true`, `has_head_blob = false`
+        let untracked_file = std.path.join(sub_dir, "scratch.blood")
+        std.sys.write_text(untracked_file, "let x = 1\n")?
+        let untracked_info = bloodpad.diff_git.probe_tab_git_info(untracked_file, .Utf8)
+        assert untracked_info.in_repo && untracked_info.is_untracked && !untracked_info.has_head_blob
+        assert untracked_info.branch == "main"
+
+        // 5. Detached HEAD -> `detached = true`, `short_oid` populated, HEAD blob still readable!
+        assert run_git_fixture_cmd(repo_dir, ["checkout", "--detach", "HEAD"])
+        let det_info = bloodpad.diff_git.probe_tab_git_info(src_file, .Utf8)
+        assert det_info.in_repo && det_info.detached
+        assert det_info.short_oid.len() == 7u64
+        assert det_info.has_head_blob
+        assert bloodpad.diff_git.diff_base_label_for_git(det_info).contains(det_info.short_oid)
+
+        // 6. Compare with Saved reads fresh on-disk bytes after multiple edit -> save -> edit cycles
+        let buf = bloodpad.buffer.TextBuffer.open_file(src_file)?
+        buf.insert_str(buf.total_bytes, "// edit 1\n", 0u64, 0u64)
+        buf.save_atomic(src_file)?
+        buf.insert_str(buf.total_bytes, "// edit 2 unsaved\n", 0u64, 0u64)
+        let saved_res = bloodpad.diff_git.load_saved_file_utf8(src_file, buf.encoding)
+        assert saved_res.is_ok()
+        if saved_res is .Ok(sb) {
+            let saved_txt = bloodpad.buffer.bytes_to_utf8_lossy(sb.view_of())
+            assert saved_txt.contains("// edit 1")
+            assert !saved_txt.contains("// edit 2 unsaved")
+        }
+    }
+}
+
+test "Diff: >50k-line file (<2 MiB) preserves last-line change and hunk count" {
+    let base_b = std.bytes.Bytes.with_capacity(140_000u64)
+    let cur_b = std.bytes.Bytes.with_capacity(140_000u64)
+    for _ in 0u64..59_999u64 {
+        base_b.push_str("a\n")
+        cur_b.push_str("a\n")
+    }
+    base_b.push_str("old_last\n")
+    cur_b.push_str("new_last\n")
+    let doc = bloodpad.diff_git.build_diff_document(
+        base_b.view_of(),
+        cur_b.view_of(),
+        .Saved,
+        "Saved on Disk",
+        "Buffer",
+        bloodpad.diff_git.DiffViewOptions { layout: .SideBySide, ignore_ws: false, changes_only: false },
+    )
+    assert !doc.too_large && !doc.is_binary && !doc.truncated
+    assert doc.rows.len() == 60_000u64
+    assert doc.stats.added == 1u64 && doc.stats.deleted == 1u64
+    assert doc.hunk_row_starts.len() == 1u64
+    assert doc.total_hunks == 1u64
+    assert doc.hunk_row_starts[0] == 59_999u64
+    assert doc.rows[59_999].kind is .Modified
+    assert doc.has_exact_diff
+}
+
+test "Diff: tab & multi-byte UTF-8 display columns and Ignore Whitespace inline/patch behavior" {
+    // Leading tabs display column mapping (tab width 4)
+    let tabbed = "\t\tconst x = 1;"
+    assert bloodpad.diff_git.display_col_for_byte(tabbed, 0u64, 4u64) == 0u64
+    assert bloodpad.diff_git.display_col_for_byte(tabbed, 1u64, 4u64) == 4u64
+    assert bloodpad.diff_git.display_col_for_byte(tabbed, 2u64, 4u64) == 8u64
+    assert bloodpad.diff_git.display_col_for_byte(tabbed, 12u64, 4u64) == 18u64
+    let (bo_mid, lead_mid) = bloodpad.diff_git.byte_off_for_display_col(tabbed, 2u64, 4u64)
+    assert bo_mid == 1u64 && lead_mid == 2u64
+    let (bo_exact, lead_exact) = bloodpad.diff_git.byte_off_for_display_col(tabbed, 4u64, 4u64)
+    assert bo_exact == 1u64 && lead_exact == 0u64
+
+    // Multi-byte UTF-8 + leading tab intra-line diff column mapping
+    let u_base = "\tlet PÄGE_SIZÉ = 64;\n"
+    let u_cur = "\tlet PÄGE_SIZÉ = 128;\n"
+    let u_doc = bloodpad.diff_git.build_diff_document(
+        std.bytes.of_str(u_base).view_of(),
+        std.bytes.of_str(u_cur).view_of(),
+        .Saved,
+        "Saved on Disk",
+        "Buffer",
+        bloodpad.diff_git.DiffViewOptions { layout: .SideBySide, ignore_ws: false, changes_only: false },
+    )
+    assert u_doc.rows.len() == 1u64
+    let ur = u_doc.rows[0]
+    assert ur.kind is .Modified
+    // "\t"(1b -> 4c) + "let "(4b -> 4c) + "PÄGE_SIZÉ"(11b -> 9c) + " = "(3b -> 3c) = byte 19 -> display col 20!
+    assert ur.new_diff_lo == 19u64
+    assert bloodpad.diff_git.display_col_for_byte(ur.new_text, ur.new_diff_lo, 4u64) == 20u64
+    assert bloodpad.diff_git.display_col_for_byte(ur.new_text, ur.new_diff_hi, 4u64) == 23u64
+
+    // Ignore Whitespace in Inline layout shows live buffer text & keeps has_exact_diff = true
+    let ws_base = "    fn demo() {}\n"
+    let ws_cur = "  fn demo() {}\n"
+    let ws_doc = bloodpad.diff_git.build_diff_document(
+        std.bytes.of_str(ws_base).view_of(),
+        std.bytes.of_str(ws_cur).view_of(),
+        .Saved,
+        "Saved on Disk",
+        "Buffer",
+        bloodpad.diff_git.DiffViewOptions { layout: .Inline, ignore_ws: true, changes_only: false },
+    )
+    assert ws_doc.stats.added == 0u64 && ws_doc.stats.deleted == 0u64
+    assert ws_doc.has_exact_diff
+    assert ws_doc.rows.len() == 1u64
+    assert ws_doc.rows[0].kind is .Equal
+    assert ws_doc.rows[0].new_text == "  fn demo() {}"
+}

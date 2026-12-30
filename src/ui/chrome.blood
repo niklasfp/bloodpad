@@ -16,7 +16,7 @@ priv fn sf_icon(mut v: ui.View<bloodpad.model.Msg>, key: str, symbol: str, size:
 }
 
 /// Computes exact gutter width in points based on the total line count (scales smoothly to 10M+ lines).
-priv fn gutter_width_pt(total_lines: u64, font_pt: f32) -> f32 {
+priv fn gutter_width_pt(total_lines: u64, font_pt: f32, show_git_gutter: bool = true) -> f32 {
     let digits: u64 = if total_lines >= 10_000_000u64 {
         8u64
     } else if total_lines >= 1_000_000u64 {
@@ -31,7 +31,8 @@ priv fn gutter_width_pt(total_lines: u64, font_pt: f32) -> f32 {
         3u64
     }
     let char_w = font_pt * 0.61
-    22.0 + (digits.to_f32() * char_w) + 26.0
+    let git_extra: f32 = if show_git_gutter { 6.0 } else { 0.0 }
+    22.0 + (digits.to_f32() * char_w) + 26.0 + git_extra
 }
 
 priv fn line_height_pt(font_pt: f32, pct: u64) -> f32 {
@@ -516,7 +517,9 @@ priv fn draw_menu_overlay(
     let is_paged = has_doc && s.tabs[s.active_tab].buf.is_paged()
     let has_text = has_doc && s.tabs[s.active_tab].buf.total_bytes > 0u64
     let multi_line = has_doc && s.tabs[s.active_tab].buf.total_lines > 1u64
-    let can_edit = has_doc && !s.tabs[s.active_tab].read_only
+    let is_diff = bloodpad.state.diff_is_active(s)
+    let can_save = has_doc && !s.tabs[s.active_tab].read_only
+    let can_edit = can_save && !is_diff
     let can_edit_mem = can_edit && !is_paged
     let has_sel = active_has_selection(s)
     let (cur_ln, _) = if has_doc {
@@ -564,7 +567,7 @@ priv fn draw_menu_overlay(
                         v.text("mf_rec_none", "No recent files", v.style(ui.Style { font: font_sans(11.0), color: .Some(p.muted), pad: ui.Insets.xy(24.0, 3.0) }))
                     }
                     draw_menu_divider(mut v, p, "mf_d1")
-                    draw_menu_item_when(mut v, p, "mf_save", "Save", "${mk}S", false, can_edit, .RequestSave)
+                    draw_menu_item_when(mut v, p, "mf_save", "Save", "${mk}S", false, can_save, .RequestSave)
                     draw_menu_item_when(mut v, p, "mf_saveas", "Save As…", "${smk}S", false, has_doc, .RequestSaveAs)
                     draw_menu_item_when(mut v, p, "mf_saveall", "Save All", "", false, has_doc, .RequestSaveAll)
                     draw_menu_item_when(mut v, p, "mf_reload", "Reload from Disk", "", false, has_file, .RequestReload)
@@ -695,6 +698,21 @@ priv fn draw_menu_overlay(
                     draw_menu_item(mut v, p, "mv_sb", "Show Status Bar", "", s.settings.show_status_bar, .ToggleShowStatusBar)
                     let tail_m_on = has_doc && s.tabs[s.active_tab].tail_mode
                     draw_menu_item_when(mut v, p, "mv_tail", "Monitoring (Tail -f)", "", tail_m_on, has_file, .ToggleTailMode)
+                    draw_menu_divider(mut v, p, "mv_ddiff")
+                    let can_diff_saved = has_doc && has_file && !is_paged && s.tabs[s.active_tab].buf.total_bytes <= bloodpad.diff_git.DIFF_MAX_BYTES
+                    let can_diff_git = can_diff_saved && s.tabs[s.active_tab].git.in_repo && s.tabs[s.active_tab].git.has_head_blob
+                    let can_hunk_nav = (is_diff && !s.diff_doc.hunk_row_starts.is_empty()) || (!is_diff && has_doc && !s.tabs[s.active_tab].git.gutter_spans.is_empty())
+                    let can_copy_patch = is_diff && !s.diff_doc.is_binary && !s.diff_doc.too_large && s.diff_doc.has_exact_diff
+                    draw_menu_item_when(mut v, p, "mv_diff_sav", "Compare with Saved", if std.os.macos() { "⌥⌘D" } else { "Ctrl+Alt+D" }, is_diff && (s.diff_doc.target is .Saved), can_diff_saved, .RequestCompareSaved)
+                    draw_menu_item_when(mut v, p, "mv_diff_git", "Compare with Git HEAD", if std.os.macos() { "⌥⇧⌘D" } else { "Ctrl+Alt+Shift+D" }, is_diff && (s.diff_doc.target is .GitHead), can_diff_git, .RequestCompareGitHead)
+                    draw_menu_item_when(mut v, p, "mv_diff_nh", "Next Change Hunk", "F7", false, can_hunk_nav, .NextDiffHunk)
+                    draw_menu_item_when(mut v, p, "mv_diff_ph", "Previous Change Hunk", "Shift+F7", false, can_hunk_nav, .PrevDiffHunk)
+                    draw_menu_item_when(mut v, p, "mv_diff_lay", "Diff: Inline Unified Layout", "", s.diff_layout is .Inline, is_diff, .ToggleDiffLayout)
+                    draw_menu_item_when(mut v, p, "mv_diff_ws", "Diff: Ignore Whitespace", "", s.diff_ignore_ws, is_diff, .ToggleDiffIgnoreWs)
+                    draw_menu_item_when(mut v, p, "mv_diff_chg", "Diff: Changes Only", "", s.diff_changes_only, is_diff, .ToggleDiffChangesOnly)
+                    draw_menu_item_when(mut v, p, "mv_diff_cp", "Copy Unified Diff Patch", "", false, can_copy_patch, .CopyUnifiedDiffPatch)
+                    draw_menu_item_when(mut v, p, "mv_diff_cls", "Close Diff View", "Esc", false, is_diff, .CloseDiffView)
+                    draw_menu_item(mut v, p, "mv_git_gut", "Show Git & Change Gutter", "", s.settings.show_git_gutter, .ToggleGitGutter)
                     draw_menu_divider(mut v, p, "mv_dsplit")
                     draw_menu_item_when(mut v, p, "mv_split", "Toggle Side-by-Side Split View", "${mk}\\", s.split_open, has_doc, .ToggleSplitView)
                     draw_menu_item_when(mut v, p, "mv_sclone", "Clone Tab to Right Split", "", false, has_doc, .CloneTabToSplit { idx: s.active_tab })
@@ -1409,6 +1427,41 @@ priv fn draw_status_bar(
             v.row("sb_lang", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, style: item_st }) { mut v =>
                 v.on_click(.OpenLanguagePicker)
                 v.text("sb_gname", g_name, accent_st)
+            }
+            if tab.git.in_repo {
+                let git_st = v.style(ui.Style {
+                    bg: .Some(p.tab_active_bg)
+                    hover_bg: .Some(p.tab_hover_bg)
+                    border_w: 1.0
+                    border: .Some(p.hairline)
+                    radius: 4.0
+                    pad: ui.Insets.xy(7.0, 2.0)
+                })
+                let br_raw = if tab.git.detached {
+                    if !tab.git.short_oid.is_empty() { "HEAD @ ${tab.git.short_oid}" } else { "HEAD" }
+                } else if !tab.git.branch.is_empty() {
+                    tab.git.branch.clone()
+                } else {
+                    "HEAD"
+                }
+                let br_lbl = ui.tokens.fit(br_raw, 20, .Right)
+                v.row("sb_git", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, style: git_st }) { mut v =>
+                    v.on_click(.RequestCompareGitHead)
+                    sf_icon(mut v, "sb_git_ic", "arrow.triangle.branch", 10.5, p.accent)
+                    v.text("sb_git_br", br_lbl, v.style(ui.Style { font: font_mono(10.5), color: .Some(p.ink) }))
+                    if tab.git.unborn {
+                        v.text("sb_git_st", "· New repo", muted_st)
+                    } else if tab.git.is_untracked {
+                        v.text("sb_git_st", "· Untracked", muted_st)
+                    } else if tab.git.gutter_added > 0u64 || tab.git.gutter_deleted > 0u64 {
+                        if tab.git.gutter_added > 0u64 {
+                            v.text("sb_git_add", "+${tab.git.gutter_added}", v.style(ui.Style { font: font_semibold(10.5), color: .Some(p.diff_add_gutter) }))
+                        }
+                        if tab.git.gutter_deleted > 0u64 {
+                            v.text("sb_git_del", "−${tab.git.gutter_deleted}", v.style(ui.Style { font: font_semibold(10.5), color: .Some(p.diff_del_gutter) }))
+                        }
+                    }
+                }
             }
             v.row("sb_scope", ui.Box { w: .Hug, h: .Hug, align: .Center, style: item_st }) { mut v =>
                 v.on_click(.OpenScopeInspector)

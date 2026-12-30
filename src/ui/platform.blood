@@ -78,11 +78,15 @@ pub fn handle_dropped_file(mut state: bloodpad.model.EditorState, path: str) -> 
     }
     match move opened {
         .Ok(buf) => {
+            let enc = buf.encoding
             bloodpad.state.reduce(mut state, .OpenFileLoaded {
                 title: bloodpad.state.basename_of(path)
                 path: path.clone()
                 buf: move buf
             })
+            let tab_idx = state.active_tab
+            let ginfo = bloodpad.diff_git.probe_tab_git_info(path, enc)
+            bloodpad.state.reduce(mut state, .ApplyTabGitInfo { tab_idx, info: move ginfo })
             bloodpad.state.sync_host_buffers(mut state)
             true
         }
@@ -161,7 +165,9 @@ pub fn is_menu_tag_enabled(s: bloodpad.model.EditorState, tag: u32) -> bool {
     let is_paged = has_doc && s.tabs[s.active_tab].buf.is_paged()
     let has_text = has_doc && s.tabs[s.active_tab].buf.total_bytes > 0u64
     let multi_line = has_doc && s.tabs[s.active_tab].buf.total_lines > 1u64
-    let can_edit = has_doc && !s.tabs[s.active_tab].read_only
+    let is_diff = bloodpad.state.diff_is_active(s)
+    let can_save = has_doc && !s.tabs[s.active_tab].read_only
+    let can_edit = can_save && !is_diff
     let can_edit_mem = can_edit && !is_paged
     let has_sel = active_has_selection(s)
     let (cur_ln, _) = if has_doc {
@@ -187,9 +193,19 @@ pub fn is_menu_tag_enabled(s: bloodpad.model.EditorState, tag: u32) -> bool {
     let has_folded = can_fold && !s.tabs[s.active_tab].folded_starts.is_empty()
     let has_ws = !s.workspace.root_path.is_empty()
     let can_check_updates = bloodpad.model.has_embedded_update_keys() && !(s.update_status is .Checking { .. }) && !(s.update_status is .Staging { .. })
+    let can_diff_saved = has_doc && has_file && !is_paged && s.tabs[s.active_tab].buf.total_bytes <= bloodpad.diff_git.DIFF_MAX_BYTES
+    let can_diff_git = can_diff_saved && s.tabs[s.active_tab].git.in_repo && s.tabs[s.active_tab].git.has_head_blob
+    let can_hunk_nav = (is_diff && !s.diff_doc.hunk_row_starts.is_empty()) || (!is_diff && has_doc && !s.tabs[s.active_tab].git.gutter_spans.is_empty())
+    let can_copy_patch = is_diff && !s.diff_doc.is_binary && !s.diff_doc.too_large && s.diff_doc.has_exact_diff
     match tag {
         // App-level & global preferences — always enabled
-        1u32 | 2u32 | 10u32 | 11u32 | 21u32 | 22u32 | 79u32 | 80u32 | 81u32 | 82u32 | 83u32 | 84u32 | 85u32 | 86u32 | 87u32 | 88u32 | 90u32 | 119u32 | 120u32 | 148u32 | 150u32 | 171u32 | 180u32 | 182u32 => true
+        1u32 | 2u32 | 10u32 | 11u32 | 21u32 | 22u32 | 79u32 | 80u32 | 81u32 | 82u32 | 83u32 | 84u32 | 85u32 | 86u32 | 87u32 | 88u32 | 90u32 | 119u32 | 120u32 | 148u32 | 150u32 | 171u32 | 180u32 | 182u32 | 190u32 | 536u32 => true
+        // Diff & Git integration (`pkg/diff`, `pkg/git`)
+        183u32 => can_diff_saved
+        184u32 => can_diff_git
+        185u32 | 186u32 => can_hunk_nav
+        187u32 | 188u32 | 189u32 | 192u32 => is_diff
+        191u32 => can_copy_patch
         3u32 => can_check_updates
         t if t >= 100u32 && t <= 112u32 => true
         t if t >= 500u32 && t <= 519u32 => true
@@ -199,8 +215,8 @@ pub fn is_menu_tag_enabled(s: bloodpad.model.EditorState, tag: u32) -> bool {
         181u32 => has_ws
         // File-backed document required
         16u32 | 17u32 | 158u32 | 169u32 => has_file
-        // Save requires editable open doc (Save As always available for any open doc)
-        13u32 => can_edit
+        // Save requires non-read-only open doc (Save As always available for any open doc)
+        13u32 => can_save
         // Undo / Redo require non-empty stacks
         30u32 => has_undo
         31u32 => has_redo
@@ -382,6 +398,16 @@ pub fn map_macos_menu_cmd(cmd: u32, s: bloodpad.model.EditorState) -> Option<blo
         180u32 => .Some(.ToggleWorkspaceSidebar)
         181u32 => .Some(.CloseWorkspace)
         182u32 => .Some(.OpenQuickOpen)
+        183u32 => .Some(.RequestCompareSaved)
+        184u32 => .Some(.RequestCompareGitHead)
+        185u32 => .Some(.NextDiffHunk)
+        186u32 => .Some(.PrevDiffHunk)
+        187u32 => .Some(.ToggleDiffLayout)
+        188u32 => .Some(.ToggleDiffIgnoreWs)
+        189u32 => .Some(.ToggleDiffChangesOnly)
+        190u32 => .Some(.ToggleGitGutter)
+        191u32 => .Some(.CopyUnifiedDiffPatch)
+        192u32 => .Some(.CloseDiffView)
         c if c >= 200u32 && c <= 455u32 => .Some(.SelectGrammar { idx: (c - 200u32).to_u64() })
         c if c >= 500u32 && c <= 511u32 => {
             let ri = (c - 500u32).to_u64()
@@ -446,8 +472,12 @@ priv fn sync_macos_menu_checks(s: bloodpad.model.EditorState) needs { MacMenuSys
     MacMenuSys.set_check(178u32, if s.inc_search_open { 1u32 } else { 0u32 })
     MacMenuSys.set_check(179u32, if s.outline_open { 1u32 } else { 0u32 })
     MacMenuSys.set_check(180u32, if s.workspace.open { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(187u32, if s.diff_layout is .Inline { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(188u32, if s.diff_ignore_ws { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(189u32, if s.diff_changes_only { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(190u32, if s.settings.show_git_gutter { 1u32 } else { 0u32 })
     // Synchronize enabled/disabled state for every document-dependent menu item & submenu
-    for t in 1u32..=182u32 {
+    for t in 1u32..=192u32 {
         MacMenuSys.set_enabled(t, if is_menu_tag_enabled(s, t) { 1u32 } else { 0u32 })
     }
     let lang_end: u32 = 200u32 + s.grammars.len().to_u32()
@@ -457,7 +487,7 @@ priv fn sync_macos_menu_checks(s: bloodpad.model.EditorState) needs { MacMenuSys
         MacMenuSys.set_enabled(lt, if is_menu_tag_enabled(s, lt) { 1u32 } else { 0u32 })
         MacMenuSys.set_check(lt, if has_doc_chk && lt == active_g_tag { 1u32 } else { 0u32 })
     }
-    for st in 530u32..=535u32 {
+    for st in 530u32..=536u32 {
         MacMenuSys.set_enabled(st, if is_menu_tag_enabled(s, st) { 1u32 } else { 0u32 })
     }
     MacMenuSys.set_check(80u32, if s.word_wrap { 1u32 } else { 0u32 })

@@ -1195,7 +1195,8 @@ test "Workspace Quick Open (Cmd+P / Ctrl+P): indexing, deduplication, filename b
         bloodpad.state.reduce(mut st, .ConfirmModal)
         assert st.modal is .None
         assert st.active_tab == 1u64
-        assert st.pending_io is .None
+        assert (st.pending_io is .None) || (st.pending_io is .RefreshTabGit { .. })
+        st.pending_io = .None
 
         bloodpad.state.reduce(mut st, .OpenQuickOpen)
         bloodpad.state.reduce(mut st, .SetQuickOpenQuery { text: "café" })
@@ -1273,4 +1274,306 @@ test "Workspace Quick Open (Cmd+P / Ctrl+P): indexing, deduplication, filename b
         assert st.active_tab == tab_before_esc
         assert st.pending_io is .None
     }
+}
+
+test "Diff View & Git Integration: reducer lifecycle, live in-memory gutter, context-awareness, and settings persistence" {
+    // 1. PersistedSettings JSON round-trip & transactional SettingsSnapshot Esc revert for show_git_gutter
+    let st = bloodpad.state.state_with_tab("demo.blood", "/repo/src/demo.blood", bloodpad.buffer.TextBuffer.from_str("line1\nline2\nline3\nline4\n"))
+    assert st.settings.show_git_gutter
+    bloodpad.state.reduce(mut st, .OpenSettings)
+    bloodpad.state.reduce(mut st, .ToggleGitGutter)
+    assert !st.settings.show_git_gutter
+    bloodpad.state.reduce(mut st, .CancelModal)
+    assert st.settings.show_git_gutter
+
+    bloodpad.state.reduce(mut st, .ToggleGitGutter)
+    assert !st.settings.show_git_gutter
+    let json = bloodpad.config.encode_json(bloodpad.config.snapshot_from_state(st))
+    assert json.contains("\"show_git_gutter\"")
+    let dec = bloodpad.config.decode_json(json)
+    assert dec.is_ok()
+    if dec is .Ok(ps) {
+        let fresh = bloodpad.state.initial_state()
+        bloodpad.config.apply_to_state(mut fresh, ps)
+        assert !fresh.settings.show_git_gutter
+    }
+    bloodpad.state.reduce(mut st, .ToggleGitGutter)
+    assert st.settings.show_git_gutter
+
+    // 2. ApplyTabGitInfo + live in-memory gutter recomputation on edit (zero Fs)
+    let base_s = "line1\nline2\nline3\nline4\n"
+    let ginfo = bloodpad.diff_git.TabGitInfo {
+        probed: true
+        in_repo: true
+        repo_root: "/repo"
+        rel_path: "src/demo.blood"
+        branch: "main"
+        short_oid: "abc1234"
+        has_head_blob: true
+        head_bytes: std.bytes.of_str(base_s)
+    }
+    bloodpad.state.reduce(mut st, .ApplyTabGitInfo { tab_idx: 0u64, info: move ginfo })
+    assert st.tabs[0].git.gutter_spans.is_empty()
+    assert st.tabs[0].git.gutter_added == 0u64
+
+    // Edit line 1 in memory -> gutter updates automatically via refresh_active_highlights!
+    bloodpad.state.reduce(mut st, .ClickPosition { line: 1u64, col: 5u64, extend: false })
+    bloodpad.state.reduce(mut st, .InsertText { text: "_edited" })
+    assert !st.tabs[0].git.gutter_spans.is_empty()
+    assert bloodpad.diff_git.gutter_kind_at_line(st.tabs[0].git.gutter_spans.view_of(), 1u64) is .Modified
+    assert st.tabs[0].git.gutter_added == 1u64 && st.tabs[0].git.gutter_deleted == 1u64
+
+    // Normal-editor NextDiffHunk / PrevDiffHunk jumps directly to modified line 1
+    bloodpad.state.reduce(mut st, .ClickPosition { line: 3u64, col: 0u64, extend: false })
+    bloodpad.state.reduce(mut st, .NextDiffHunk)
+    let (hln, _) = st.tabs[0].buf.offset_to_line_col(st.tabs[0].cursor)
+    assert hln == 1u64
+
+    // 3. Diff View reducer lifecycle: Request -> Apply -> Layout/WS/Changes -> Hunk Nav -> Copy Patch -> Jump -> Close
+    bloodpad.state.reduce(mut st, .RequestCompareSaved)
+    assert st.pending_io == .LoadDiffBase { tab_idx: 0u64, target: .Saved }
+    st.pending_io = .None
+
+    bloodpad.state.reduce(mut st, .RequestCompareGitHead)
+    assert st.pending_io == .LoadDiffBase { tab_idx: 0u64, target: .GitHead }
+    st.pending_io = .None
+
+    bloodpad.state.reduce(mut st, .ApplyDiffBaseLoaded {
+        tab_idx: 0u64
+        target: .GitHead
+        base_label: "Git HEAD (main @ abc1234)"
+        base_bytes: std.bytes.of_str(base_s)
+        error: ""
+    })
+    assert st.diff_open && st.diff_tab_id == st.tabs[0].id
+    assert st.diff_layout is .SideBySide
+    assert st.diff_doc.hunk_row_starts.len() == 1u64
+
+    bloodpad.state.reduce(mut st, .ToggleDiffLayout)
+    assert st.diff_layout is .Inline
+    bloodpad.state.reduce(mut st, .ToggleDiffIgnoreWs)
+    assert st.diff_ignore_ws
+    bloodpad.state.reduce(mut st, .ToggleDiffChangesOnly)
+    assert st.diff_changes_only
+    bloodpad.state.reduce(mut st, .CopyUnifiedDiffPatch)
+    assert st.pending_io is .ClipboardCopy { .. }
+    st.pending_io = .None
+
+    // Jump to line closes Diff View and moves caret
+    bloodpad.state.reduce(mut st, .DiffJumpToEditorLine { line: 2u64 })
+    assert !st.diff_open
+    let (jln, _) = st.tabs[0].buf.offset_to_line_col(st.tabs[0].cursor)
+    assert jln == 2u64
+
+    // Switching tabs while Diff View is open closes Diff View cleanly
+    bloodpad.state.reduce(mut st, .ApplyDiffBaseLoaded {
+        tab_idx: 0u64
+        target: .Saved
+        base_label: "Saved on Disk"
+        base_bytes: std.bytes.of_str(base_s)
+        error: ""
+    })
+    assert st.diff_open
+    bloodpad.state.reduce(mut st, .NewTab)
+    assert !st.diff_open
+
+    // 4. Context-awareness across Home (0 tabs), untitled, Git-tracked, untracked, and active Diff View
+    // Untitled tab (tab 1 is currently active): Compare with Saved & Compare with Git HEAD must be disabled/omitted
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 183u32)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 184u32)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 187u32)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 191u32)
+    assert bloodpad.gui.is_menu_tag_enabled(st, 190u32)
+    let pal_unt = bloodpad.state.filter_palette_commands(st, "Compare with")
+    assert pal_unt.is_empty()
+
+    // Git-tracked tab (tab 0): both Saved & Git HEAD enabled, hunk nav enabled, diff-only toggles disabled
+    bloodpad.state.reduce(mut st, .SelectTab { idx: 0u64 })
+    assert bloodpad.gui.is_menu_tag_enabled(st, 183u32)
+    assert bloodpad.gui.is_menu_tag_enabled(st, 184u32)
+    assert bloodpad.gui.is_menu_tag_enabled(st, 185u32)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 187u32)
+    let pal_git = bloodpad.state.filter_palette_commands(st, "Compare with")
+    assert pal_git.len() == 2u64
+
+    // Active Diff View: layout/ignore-ws/changes-only/copy-patch/close all enabled
+    bloodpad.state.reduce(mut st, .ApplyDiffBaseLoaded {
+        tab_idx: 0u64
+        target: .GitHead
+        base_label: "Git HEAD (main @ abc1234)"
+        base_bytes: std.bytes.of_str(base_s)
+        error: ""
+    })
+    assert bloodpad.gui.is_menu_tag_enabled(st, 187u32)
+    assert bloodpad.gui.is_menu_tag_enabled(st, 188u32)
+    assert bloodpad.gui.is_menu_tag_enabled(st, 189u32)
+    assert bloodpad.gui.is_menu_tag_enabled(st, 191u32)
+    assert bloodpad.gui.is_menu_tag_enabled(st, 192u32)
+
+    // Untracked file inside repo: Saved enabled, Git HEAD disabled
+    st.tabs[0].git.has_head_blob = false
+    st.tabs[0].git.is_untracked = true
+    assert bloodpad.gui.is_menu_tag_enabled(st, 183u32)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 184u32)
+
+    // Home (0 tabs): all doc/diff commands disabled except global Show Git & Change Gutter (190)
+    bloodpad.state.reduce(mut st, .CloseAllTabs)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 183u32)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 184u32)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 185u32)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 192u32)
+    assert bloodpad.gui.is_menu_tag_enabled(st, 190u32)
+}
+
+test "Diff & Git: live diff rebuild on save/reload/HEAD, edit gating, tab ownership, single Git probe, and CompareTab" {
+    let base_s = "line 1\n    line 2\nline 3\n"
+    let cur_s = "line 1\n  line 2\nline 3\n"
+    let st = bloodpad.state.state_with_tab("a.blood", "/repo/a.blood", bloodpad.buffer.TextBuffer.from_str(cur_s))
+    bloodpad.state.reduce(mut st, .ApplyTabGitInfo {
+        tab_idx: 0u64
+        info: bloodpad.diff_git.TabGitInfo {
+            probed: true
+            in_repo: true
+            repo_root: "/repo"
+            rel_path: "a.blood"
+            branch: "main"
+            short_oid: "abc1234"
+            has_head_blob: true
+            head_bytes: std.bytes.of_str(base_s)
+        }
+    })
+    // Open second file-backed tab (tab 1) via OpenFileLoaded -> verify #7: no redundant RefreshTabGit pending_io
+    bloodpad.state.reduce(mut st, .OpenFileLoaded {
+        title: "b.blood"
+        path: "/repo/b.blood"
+        buf: bloodpad.buffer.TextBuffer.from_str("hello\n")
+    })
+    assert !(st.pending_io is .RefreshTabGit { .. })
+    assert st.active_tab == 1u64
+
+    // Regression #9: CompareTab on non-active tab 0 activates tab 0 and queues LoadDiffBase for tab 0
+    bloodpad.state.reduce(mut st, .CompareTab { idx: 0u64, target: .Saved })
+    assert st.active_tab == 0u64
+    assert st.pending_io == .LoadDiffBase { tab_idx: 0u64, target: .Saved }
+    st.pending_io = .None
+
+    // Open Saved diff on tab 0
+    bloodpad.state.reduce(mut st, .ApplyDiffBaseLoaded {
+        tab_idx: 0u64
+        target: .Saved
+        base_label: "Saved on Disk"
+        base_bytes: std.bytes.of_str(base_s)
+        error: ""
+    })
+    assert bloodpad.state.diff_is_active(st)
+    assert st.diff_buf_rev == st.tabs[0].buf.rev
+
+    // Regression #8: Ignore Whitespace hides stats, yet Copy Unified Diff Patch stays enabled (has_exact_diff)
+    bloodpad.state.reduce(mut st, .ToggleDiffIgnoreWs)
+    assert st.diff_ignore_ws
+    assert st.diff_doc.stats.added == 0u64 && st.diff_doc.stats.deleted == 0u64
+    assert st.diff_doc.has_exact_diff
+    assert bloodpad.gui.is_menu_tag_enabled(st, 191u32)
+    bloodpad.state.reduce(mut st, .CopyUnifiedDiffPatch)
+    assert st.pending_io is .ClipboardCopy { .. }
+    st.pending_io = .None
+
+    // Regression #3: Edit commands & menu tags are gated while Diff View is open; File -> Save (13) remains enabled
+    let rev_before = st.tabs[0].buf.rev
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 34u32)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 35u32)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 36u32)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 42u32)
+    assert bloodpad.gui.is_menu_tag_enabled(st, 13u32)
+    assert bloodpad.state.filter_palette_commands(st, "Duplicate Line").is_empty()
+    bloodpad.state.reduce(mut st, .InsertText { text: "blocked" })
+    assert st.tabs[0].buf.rev == rev_before
+    assert st.status_toast.contains("Close Diff View")
+
+    // Regression #3 & #7: FileSaved rebuilds open Saved diff live (now identical) and does NOT set RefreshTabGit
+    bloodpad.state.reduce(mut st, .FileSaved { title: "a.blood", path: "/repo/a.blood" })
+    assert !(st.pending_io is .RefreshTabGit { .. })
+    assert bloodpad.state.diff_is_active(st)
+    assert !st.diff_doc.has_exact_diff
+    assert st.diff_buf_rev == st.tabs[0].buf.rev
+
+    // ReloadLoaded rebuilds open Saved diff live and does NOT set RefreshTabGit
+    bloodpad.state.reduce(mut st, .ReloadLoaded { buf: bloodpad.buffer.TextBuffer.from_str(base_s) })
+    assert !(st.pending_io is .RefreshTabGit { .. })
+    assert bloodpad.state.diff_is_active(st)
+    assert st.diff_buf_rev == st.tabs[0].buf.rev
+
+    // TabFileSaved (used by Save All) updates an open Saved diff on the active tab to identical
+    bloodpad.state.reduce(mut st, .ApplyDiffBaseLoaded {
+        tab_idx: 0u64
+        target: .Saved
+        base_label: "Saved on Disk"
+        base_bytes: std.bytes.of_str("stale disk content\n")
+        error: ""
+    })
+    assert st.diff_doc.has_exact_diff
+    bloodpad.state.reduce(mut st, .TabFileSaved { tab_idx: 0u64, path: "/repo/a.blood", title: "a.blood" })
+    assert bloodpad.state.diff_is_active(st)
+    assert !st.diff_doc.has_exact_diff
+    assert st.diff_doc.stats.added == 0u64 && st.diff_doc.stats.deleted == 0u64
+
+    // Git HEAD refresh & ReloadLoaded with fresh rev=0 buffer both rebuild open GitHead diff live
+    bloodpad.state.reduce(mut st, .ApplyDiffBaseLoaded {
+        tab_idx: 0u64
+        target: .GitHead
+        base_label: "Git HEAD (main @ abc1234)"
+        base_bytes: std.bytes.of_str(base_s)
+        error: ""
+    })
+    assert !st.diff_doc.has_exact_diff
+    // Replacing buffer with a fresh TextBuffer (rev=0 matching diff_buf_rev=0) still triggers diff rebuild!
+    bloodpad.state.reduce(mut st, .ReloadLoaded { buf: bloodpad.buffer.TextBuffer.from_str("reloaded different content\n") })
+    assert bloodpad.state.diff_is_active(st)
+    assert st.diff_doc.has_exact_diff
+    assert st.diff_doc.stats.added == 1u64
+    // Reload back to base_s so Git HEAD refresh assertion starts from identical
+    bloodpad.state.reduce(mut st, .ReloadLoaded { buf: bloodpad.buffer.TextBuffer.from_str(base_s) })
+    assert !st.diff_doc.has_exact_diff
+    bloodpad.state.reduce(mut st, .ApplyTabGitInfo {
+        tab_idx: 0u64
+        info: bloodpad.diff_git.TabGitInfo {
+            probed: true
+            in_repo: true
+            repo_root: "/repo"
+            rel_path: "a.blood"
+            branch: "main"
+            short_oid: "def5678"
+            has_head_blob: true
+            head_bytes: std.bytes.of_str("different head\n")
+        }
+    })
+    assert bloodpad.state.diff_is_active(st)
+    assert st.diff_doc.has_exact_diff
+    assert st.diff_doc.base_label.contains("def5678")
+
+    // Regression #5: OpenLastMacroInTab switches tabs and central sync_diff_live_state clears diff_open!
+    st.macro_last_lua = "bp.insert(\"hi\")"
+    bloodpad.state.reduce(mut st, .OpenLastMacroInTab)
+    assert !st.diff_open
+    assert !bloodpad.state.diff_is_active(st)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 187u32)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 192u32)
+
+    // Regression #5: Even if active_tab ever diverged externally, diff_is_active() guards menus & cursor
+    bloodpad.state.reduce(mut st, .SelectTab { idx: 0u64 })
+    bloodpad.state.reduce(mut st, .ApplyDiffBaseLoaded {
+        tab_idx: 0u64
+        target: .Saved
+        base_label: "Saved on Disk"
+        base_bytes: std.bytes.of_str("old\n")
+        error: ""
+    })
+    assert bloodpad.state.diff_is_active(st)
+    st.active_tab = 1u64
+    assert !bloodpad.state.diff_is_active(st)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 187u32)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 192u32)
+    // Next reduce auto-clears stale diff_open
+    bloodpad.state.reduce(mut st, .Noop)
+    assert !st.diff_open
 }

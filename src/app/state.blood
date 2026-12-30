@@ -570,6 +570,126 @@ priv fn grammar_has_multiline(g: bloodpad.textmate.TmGrammar) -> bool {
     false
 }
 
+/// Synchronizes live in-memory gutter change indicators and `+N / -M` Git diff stats for `tab`
+/// with zero filesystem I/O per keystroke (runs only when `tab.buf.rev` changes).
+pub fn sync_tab_gutter_diff(mut tab: bloodpad.model.TabDoc, show_git_gutter: bool) {
+    if tab.buf.is_paged() || tab.buf.total_bytes > bloodpad.diff_git.DIFF_MAX_BYTES {
+        if !tab.git.gutter_spans.is_empty() || tab.git.gutter_added != 0u64 || tab.git.gutter_deleted != 0u64 {
+            tab.git.gutter_spans.clear()
+            tab.git.gutter_added = 0u64
+            tab.git.gutter_deleted = 0u64
+        }
+        tab.git.gutter_rev = tab.buf.rev
+        return
+    }
+    if tab.git.in_repo {
+        if !tab.git.has_head_blob || tab.git.head_is_binary || tab.git.head_too_large {
+            if !tab.git.gutter_spans.is_empty() || tab.git.gutter_added != 0u64 || tab.git.gutter_deleted != 0u64 {
+                tab.git.gutter_spans.clear()
+                tab.git.gutter_added = 0u64
+                tab.git.gutter_deleted = 0u64
+            }
+            tab.git.gutter_rev = tab.buf.rev
+            return
+        }
+        if tab.git.gutter_rev == tab.buf.rev { return }
+        let cur = tab.buf.read_range_cached(0u64, tab.buf.total_bytes)
+        let (spans, added, deleted) = bloodpad.diff_git.compute_gutter_spans(tab.git.head_bytes.view_of(), cur.view_of())
+        tab.git.gutter_spans = move spans
+        tab.git.gutter_added = added
+        tab.git.gutter_deleted = deleted
+        tab.git.gutter_rev = tab.buf.rev
+    } else if show_git_gutter && tab.git.has_saved_bytes {
+        if tab.git.gutter_rev == tab.buf.rev { return }
+        let cur = tab.buf.read_range_cached(0u64, tab.buf.total_bytes)
+        let (spans, added, deleted) = bloodpad.diff_git.compute_gutter_spans(tab.git.saved_bytes.view_of(), cur.view_of())
+        tab.git.gutter_spans = move spans
+        tab.git.gutter_added = added
+        tab.git.gutter_deleted = deleted
+        tab.git.gutter_rev = tab.buf.rev
+    } else if !tab.git.gutter_spans.is_empty() || tab.git.gutter_added != 0u64 || tab.git.gutter_deleted != 0u64 {
+        tab.git.gutter_spans.clear()
+        tab.git.gutter_added = 0u64
+        tab.git.gutter_deleted = 0u64
+        tab.git.gutter_rev = 18446744073709551615u64
+    }
+}
+
+/// Single source of truth for whether the in-editor Diff View is actively displayed for the active tab.
+pub fn diff_is_active(s: bloodpad.model.EditorState) -> bool {
+    s.diff_open && s.active_tab < s.tabs.len() && s.tabs[s.active_tab].id == s.diff_tab_id
+}
+
+/// Enforces Diff View tab ownership and automatically rebuilds `diff_doc` whenever the active
+/// tab's buffer revision diverges from `diff_buf_rev`.
+pub fn sync_diff_live_state(mut s: bloodpad.model.EditorState) {
+    if !s.diff_open { return }
+    if !diff_is_active(s) {
+        s.diff_open = false
+        s.diff_tab_id = 0u64
+        s.diff_buf_rev = 18446744073709551615u64
+        return
+    }
+    if s.tabs[s.active_tab].buf.rev != s.diff_buf_rev {
+        rebuild_active_diff_doc(mut s)
+    }
+}
+
+/// Applies post-save state updates for `idx` (clearing `dirty`, invalidating gutter rev,
+/// and refreshing an open `.Saved` Diff View when `idx == s.active_tab`).
+priv fn apply_tab_saved(mut s: bloodpad.model.EditorState, idx: u64, path: str, title: str) {
+    if idx >= s.tabs.len() { return }
+    push_recent_file(mut s, path)
+    s.tabs[idx].path = path.clone()
+    s.tabs[idx].title = title.clone()
+    s.tabs[idx].buf.dirty = false
+    s.tabs[idx].git.gutter_rev = 18446744073709551615u64
+    if idx == s.active_tab && diff_is_active(s) && (s.diff_doc.target is .Saved) {
+        if !s.tabs[idx].buf.is_paged() && s.tabs[idx].buf.total_bytes <= bloodpad.diff_git.DIFF_MAX_BYTES {
+            s.diff_doc.base_bytes = s.tabs[idx].buf.read_range_cached(0u64, s.tabs[idx].buf.total_bytes)
+        } else {
+            s.diff_doc.base_bytes.clear()
+        }
+        rebuild_active_diff_doc(mut s)
+    }
+}
+
+/// Recomputes `s.diff_doc` purely in memory from the retained `base_bytes` and current buffer bytes.
+priv fn rebuild_active_diff_doc(mut s: bloodpad.model.EditorState) {
+    if !diff_is_active(s) { return }
+    let tab = s.tabs[s.active_tab]
+    let cur = if tab.buf.is_paged() || tab.buf.total_bytes > bloodpad.diff_git.DIFF_MAX_BYTES {
+        []
+    } else {
+        tab.buf.read_range_cached(0u64, tab.buf.total_bytes)
+    }
+    let old_hunk = s.diff_doc.active_hunk
+    let doc = bloodpad.diff_git.build_diff_document(
+        s.diff_doc.base_bytes.view_of(),
+        cur.view_of(),
+        s.diff_doc.target,
+        s.diff_doc.base_label,
+        tab.title,
+        bloodpad.diff_git.DiffViewOptions {
+            layout: s.diff_layout
+            ignore_ws: s.diff_ignore_ws
+            changes_only: s.diff_changes_only
+        },
+    )
+    let hn = doc.hunk_row_starts.len()
+    if hn > 0u64 {
+        doc.active_hunk = if old_hunk < hn { old_hunk } else { hn - 1u64 }
+    } else {
+        doc.active_hunk = 0u64
+    }
+    let max_row = if doc.rows.len() > 1u64 { doc.rows.len() - 1u64 } else { 0u64 }
+    if s.diff_scroll_row > max_row {
+        s.diff_scroll_row = max_row
+    }
+    s.diff_buf_rev = tab.buf.rev
+    s.diff_doc = move doc
+}
+
 /// Recomputes cached TextMate highlighted lines for the active tab's visible viewport if stale.
 /// Uses O(1) rolling-window reuse on incremental scrolling and single-pass `read_lines_batch`
 /// so scrolling 50–100 MiB files runs in < 0.5 ms per scroll tick (120 FPS!).
@@ -577,6 +697,7 @@ pub fn refresh_active_highlights(mut s: bloodpad.model.EditorState) {
     if s.tabs.len() == 0u64 || s.active_tab >= s.tabs.len() { return }
     let idx = s.active_tab
     sync_tab_folds(mut s.tabs[idx], s.grammars.view_of())
+    sync_tab_gutter_diff(mut s.tabs[idx], s.settings.show_git_gutter)
     let want_count = s.viewport_rows + 8u64
     let tab_rev = s.tabs[idx].buf.rev
     let tab_g = s.tabs[idx].grammar_idx
@@ -1393,6 +1514,19 @@ pub fn poll_tab_external_and_tail(
                 if idx == s.active_tab {
                     sync_host_buffers(mut s)
                     refresh_active_highlights(mut s)
+                    if diff_is_active(s) {
+                        s.diff_buf_rev = 18446744073709551615u64
+                        if s.diff_doc.target is .Saved {
+                            if !s.tabs[idx].buf.is_paged() && s.tabs[idx].buf.total_bytes <= bloodpad.diff_git.DIFF_MAX_BYTES {
+                                s.diff_doc.base_bytes = s.tabs[idx].buf.read_range_cached(0u64, s.tabs[idx].buf.total_bytes)
+                            } else {
+                                s.diff_doc.base_bytes.clear()
+                            }
+                            rebuild_active_diff_doc(mut s)
+                        } else {
+                            sync_diff_live_state(mut s)
+                        }
+                    }
                 }
                 s.status_toast = "Auto-reloaded ${s.tabs[idx].title} (changed on disk)"
                 return true
