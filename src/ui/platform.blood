@@ -189,7 +189,7 @@ pub fn is_menu_tag_enabled(s: bloodpad.model.EditorState, tag: u32) -> bool {
     let can_check_updates = bloodpad.model.has_embedded_update_keys() && !(s.update_status is .Checking { .. }) && !(s.update_status is .Staging { .. })
     match tag {
         // App-level & global preferences — always enabled
-        1u32 | 2u32 | 10u32 | 11u32 | 21u32 | 22u32 | 79u32 | 80u32 | 81u32 | 82u32 | 83u32 | 84u32 | 85u32 | 86u32 | 87u32 | 88u32 | 90u32 | 119u32 | 120u32 | 148u32 | 150u32 | 171u32 | 180u32 => true
+        1u32 | 2u32 | 10u32 | 11u32 | 21u32 | 22u32 | 79u32 | 80u32 | 81u32 | 82u32 | 83u32 | 84u32 | 85u32 | 86u32 | 87u32 | 88u32 | 90u32 | 119u32 | 120u32 | 148u32 | 150u32 | 171u32 | 180u32 | 182u32 => true
         3u32 => can_check_updates
         t if t >= 100u32 && t <= 112u32 => true
         t if t >= 500u32 && t <= 519u32 => true
@@ -381,6 +381,7 @@ pub fn map_macos_menu_cmd(cmd: u32, s: bloodpad.model.EditorState) -> Option<blo
         179u32 => .Some(.ToggleOutlineSidebar)
         180u32 => .Some(.ToggleWorkspaceSidebar)
         181u32 => .Some(.CloseWorkspace)
+        182u32 => .Some(.OpenQuickOpen)
         c if c >= 200u32 && c <= 455u32 => .Some(.SelectGrammar { idx: (c - 200u32).to_u64() })
         c if c >= 500u32 && c <= 511u32 => {
             let ri = (c - 500u32).to_u64()
@@ -446,7 +447,7 @@ priv fn sync_macos_menu_checks(s: bloodpad.model.EditorState) needs { MacMenuSys
     MacMenuSys.set_check(179u32, if s.outline_open { 1u32 } else { 0u32 })
     MacMenuSys.set_check(180u32, if s.workspace.open { 1u32 } else { 0u32 })
     // Synchronize enabled/disabled state for every document-dependent menu item & submenu
-    for t in 1u32..=181u32 {
+    for t in 1u32..=182u32 {
         MacMenuSys.set_enabled(t, if is_menu_tag_enabled(s, t) { 1u32 } else { 0u32 })
     }
     let lang_end: u32 = 200u32 + s.grammars.len().to_u32()

@@ -513,14 +513,47 @@ test "Command Palette (Cmd+K / Ctrl+K) fuzzy filters themes, languages, commands
     let all = bloodpad.state.filter_palette_commands(state, "")
     assert all.len() >= 60u64
 
-    // Fuzzy subsequence search ("ghb" -> GitHub Black theme)
+    // Fuzzy subsequence search ("ghb" -> GitHub Black theme) + matched label_spans
     bloodpad.state.reduce(mut state, .SetPaletteQuery { text: "ghb" })
     let gh_hits = bloodpad.state.filter_palette_commands(state, state.palette_query)
     assert gh_hits.len() >= 1u64
     assert gh_hits[0].category == "Theme"
+    assert gh_hits[0].label == "GitHub Black"
+    assert !gh_hits[0].label_spans.is_empty()
+    for si in 0u64..gh_hits[0].label_spans.len() {
+        let sp = gh_hits[0].label_spans[si]
+        assert sp.start < sp.end && sp.end <= gh_hits[0].label.len()
+        assert gh_hits[0].label.is_char_boundary(sp.start)
+        assert gh_hits[0].label.is_char_boundary(sp.end)
+    }
     bloodpad.state.reduce(mut state, .ConfirmModal)
     assert state.modal is .None
     assert state.theme is .GitHubBlack
+
+    // Smart-case, leading `>` stripping, and fzf extended operators (^prefix, 'exact, !negate)
+    let smart_lo = bloodpad.state.filter_palette_commands(state, "wrap")
+    let smart_up = bloodpad.state.filter_palette_commands(state, "WRAP")
+    assert !smart_lo.is_empty()
+    assert smart_up.is_empty()
+    let gt_hits = bloodpad.state.filter_palette_commands(state, "> 'wrap")
+    assert !gt_hits.is_empty() && gt_hits[0].label.contains("Wrap")
+    let prefix_themes = bloodpad.state.filter_palette_commands(state, "^theme !gpu")
+    assert prefix_themes.len() == 6u64
+    for ti in 0u64..prefix_themes.len() {
+        assert prefix_themes[ti].category == "Theme"
+        assert !prefix_themes[ti].label.contains("GPU")
+    }
+    // Unicode ellipsis label ("Quick Open File…") has valid UTF-8 char-boundary spans
+    let qo_pal = bloodpad.state.filter_palette_commands(state, "quick open")
+    assert !qo_pal.is_empty()
+    assert qo_pal[0].label.contains("Quick Open")
+    assert !qo_pal[0].label_spans.is_empty()
+    for si in 0u64..qo_pal[0].label_spans.len() {
+        let sp = qo_pal[0].label_spans[si]
+        assert qo_pal[0].label.is_char_boundary(sp.start) && qo_pal[0].label.is_char_boundary(sp.end)
+        let seg: view str = qo_pal[0].label[sp.start..sp.end]
+        assert !seg.is_empty()
+    }
 
     // Reopen, filter languages ("csharp" / "c#"), navigate with arrows and run
     bloodpad.state.reduce(mut state, .OpenCommandPalette)
@@ -1030,5 +1063,214 @@ test "pkg/walk Folder-as-Workspace: .gitignore, ! negation, tracked build/, nest
         let ws_g = bloodpad.folder_tree.open_workspace(root, false, resolved_global)
         assert !has_ws_node_name(ws_g.nodes.view_of(), "global_skip.blood")
         assert has_ws_node_name(ws_g.nodes.view_of(), "src")
+    }
+}
+
+test "Workspace Quick Open (Cmd+P / Ctrl+P): indexing, deduplication, filename boost, UTF-8 spans, activation, and live ui.Scene" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_qo_")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let root = tmp.path()
+
+        let app_dir = std.path.join(root, "src/app")
+        let ui_dir = std.path.join(root, "src/ui")
+        let pal_docs_dir = std.path.join(root, "src/palette_docs")
+        let git_dir = std.path.join(root, ".git")
+        let blood_dir = std.path.join(root, ".blood")
+        let nm_dir = std.path.join(root, "node_modules/dep")
+        let tgt_dir = std.path.join(root, "target/debug")
+        std.sys.Fs.make_dir_all(app_dir)?
+        std.sys.Fs.make_dir_all(ui_dir)?
+        std.sys.Fs.make_dir_all(pal_docs_dir)?
+        std.sys.Fs.make_dir_all(git_dir)?
+        std.sys.Fs.make_dir_all(blood_dir)?
+        std.sys.Fs.make_dir_all(nm_dir)?
+        std.sys.Fs.make_dir_all(tgt_dir)?
+
+        let pal_path = std.path.join(app_dir, "palette.blood")
+        let mod_path = std.path.join(ui_dir, "modals.blood")
+        let idx_path = std.path.join(pal_docs_dir, "index.md")
+        let cafe_path = std.path.join(app_dir, "café.blood")
+        let dot_path = std.path.join(root, ".env.local")
+        std.sys.write_text(pal_path, "namespace bloodpad.state\n")?
+        std.sys.write_text(mod_path, "namespace bloodpad.gui\n")?
+        std.sys.write_text(idx_path, "# Palette Docs\n")?
+        std.sys.write_text(cafe_path, "// UTF-8 café file\n")?
+        std.sys.write_text(dot_path, "SECRET=1\n")?
+        std.sys.write_text(std.path.join(git_dir, "HEAD"), "ref: refs/heads/main\n")?
+        std.sys.write_text(std.path.join(blood_dir, "cache.bin"), "x\n")?
+        std.sys.write_text(std.path.join(nm_dir, "index.js"), "module.exports = 1\n")?
+        std.sys.write_text(std.path.join(tgt_dir, "app"), "bin\n")?
+
+        // 1. Recursive workspace file indexing skips .git, .blood, node_modules, target, and dotfiles when show_hidden == false
+        let indexed_res = bloodpad.folder_tree.collect_workspace_files(root, false)
+        assert !indexed_res.truncated
+        let indexed = indexed_res.files
+        assert indexed.len() == 4u64
+        let saw_pal = false
+        let saw_mod = false
+        let saw_cafe = false
+        for fi in 0u64..indexed.len() {
+            assert !indexed[fi].rel_path.contains(".git")
+            assert !indexed[fi].rel_path.contains(".blood/")
+            assert !indexed[fi].rel_path.contains("node_modules")
+            assert !indexed[fi].rel_path.contains("target")
+            assert indexed[fi].name != ".env.local"
+            if indexed[fi].rel_path == "src/app/palette.blood" { saw_pal = true }
+            if indexed[fi].rel_path == "src/ui/modals.blood" { saw_mod = true }
+            if indexed[fi].rel_path == "src/app/café.blood" { saw_cafe = true }
+        }
+        assert saw_pal && saw_mod && saw_cafe
+
+        // show_hidden == true includes dotfiles while still skipping .git / .blood
+        let indexed_hidden = bloodpad.folder_tree.collect_workspace_files(root, true).files
+        let saw_dot = false
+        for fi in 0u64..indexed_hidden.len() {
+            assert !indexed_hidden[fi].rel_path.starts_with(".git/")
+            assert !indexed_hidden[fi].rel_path.starts_with(".blood/")
+            if indexed_hidden[fi].name == ".env.local" { saw_dot = true }
+        }
+        assert saw_dot
+
+        // 2. Deduplication across Open Tabs, Recent Files, and Workspace Files
+        let st = bloodpad.state.state_with_tab("modals.blood", mod_path, bloodpad.buffer.TextBuffer.from_str("// modals\n"))
+        let extra_tab_path = std.path.join(root, "notes.txt")
+        std.sys.write_text(extra_tab_path, "notes\n")?
+        let t_extra = bloodpad.state.make_tab(2u64, "notes.txt", extra_tab_path, bloodpad.buffer.TextBuffer.from_str("notes\n"), 0u64)
+        st.tabs.push(move t_extra)
+        let ws = bloodpad.folder_tree.open_workspace(root, false)
+        bloodpad.state.reduce(mut st, .ApplyWorkspaceState { ws: move ws })
+        let full_idx = bloodpad.folder_tree.collect_workspace_files(root, false)
+        bloodpad.state.reduce(mut st, .ApplyWorkspaceFileIndex {
+            root_path: root.clone()
+            files: move full_idx.files
+            truncated: full_idx.truncated
+        })
+        let recent_only = "/tmp/bloodpad_external_recent.md"
+        // Include mod_path (already open) and pal_path (in workspace) inside recent_files to verify dedup
+        st.recent_files = [mod_path.clone(), pal_path.clone(), move recent_only]
+
+        let all_qo = bloodpad.state.query_quick_open(st, "")
+        // 2 open tabs (modals.blood, notes.txt) + 2 unique recents (palette.blood, external_recent.md) + 2 remaining workspace files (index.md, café.blood) = 6
+        assert all_qo.total_candidates == 6u64
+        assert all_qo.items[0].title == "modals.blood"
+        assert all_qo.items[0].source is .OpenTab { is_active: true, .. }
+        assert all_qo.items[1].title == "notes.txt"
+        assert all_qo.items[1].source is .OpenTab { is_active: false, .. }
+        assert all_qo.items[2].title == "palette.blood"
+        assert all_qo.items[2].source is .RecentFile
+
+        // 3. Filename boost: "pal" ranks src/app/palette.blood ahead of src/palette_docs/index.md
+        let pal_hits = bloodpad.state.filter_quick_open_items(st, "pal")
+        assert pal_hits.len() >= 2u64
+        assert pal_hits[0].title == "palette.blood"
+        assert !pal_hits[0].title_spans.is_empty()
+
+        // 4. Multi-term path query: "ui mod" -> src/ui/modals.blood with both dir_spans & title_spans
+        let ui_mod = bloodpad.state.filter_quick_open_items(st, "ui mod")
+        assert !ui_mod.is_empty()
+        assert ui_mod[0].title == "modals.blood"
+        assert ui_mod[0].dir_display == "src/ui"
+        assert !ui_mod[0].title_spans.is_empty()
+        assert !ui_mod[0].dir_spans.is_empty()
+
+        // 5. Multi-byte UTF-8 span coalescing safety ("café" -> café.blood)
+        let cafe_hits = bloodpad.state.filter_quick_open_items(st, "café")
+        assert !cafe_hits.is_empty()
+        assert cafe_hits[0].title == "café.blood"
+        assert !cafe_hits[0].title_spans.is_empty()
+        for si in 0u64..cafe_hits[0].title_spans.len() {
+            let sp = cafe_hits[0].title_spans[si]
+            assert sp.start < sp.end && sp.end <= cafe_hits[0].title.len()
+            assert cafe_hits[0].title.is_char_boundary(sp.start)
+            assert cafe_hits[0].title.is_char_boundary(sp.end)
+            let slice: view str = cafe_hits[0].title[sp.start..sp.end]
+            assert !slice.is_empty()
+        }
+
+        // 6. Activation: OpenTab switches active_tab without PendingIo; WorkspaceFile sets OpenSpecificPath
+        bloodpad.state.reduce(mut st, .OpenQuickOpen)
+        assert st.modal is .QuickOpen
+        bloodpad.state.reduce(mut st, .SetQuickOpenQuery { text: "notes" })
+        bloodpad.state.reduce(mut st, .ConfirmModal)
+        assert st.modal is .None
+        assert st.active_tab == 1u64
+        assert st.pending_io is .None
+
+        bloodpad.state.reduce(mut st, .OpenQuickOpen)
+        bloodpad.state.reduce(mut st, .SetQuickOpenQuery { text: "café" })
+        bloodpad.state.reduce(mut st, .ConfirmModal)
+        assert st.modal is .None
+        match st.pending_io {
+            .OpenSpecificPath { path } => assert path == cafe_path
+            _ => assert false
+        }
+        st.pending_io = .None
+
+        // 7. Empty state when no workspace, no open tabs, and no recent files exist
+        let emp_st = bloodpad.state.initial_state()
+        bloodpad.state.reduce(mut emp_st, .CloseAllTabs)
+        bloodpad.state.reduce(mut emp_st, .CloseWorkspace)
+        emp_st.recent_files.clear()
+        let emp_qo = bloodpad.state.query_quick_open(emp_st, "")
+        assert emp_qo.total_candidates == 0u64 && emp_qo.items.is_empty()
+        bloodpad.state.reduce(mut emp_st, .OpenQuickOpen)
+        let emp_sh = ui.FakeShell {}
+        let emp_sc = ui.Scene.open<bloodpad.model.Msg>(4096u64, 1280.0, 800.0)
+        bloodpad.state.reduce(mut emp_st, .SetViewportSize { w: 1280.0, h: 800.0 })
+        let _ = emp_sc.step_with(emp_st, mut emp_sh, ui.OutlineText {}, bloodpad.gui.draw)
+        assert emp_sc.rect_of(ui.key("root").child("modal_backdrop").child("quick_open_card").child("qo_empty")).is_some()
+
+        // 8. Live headless ui.Scene test: Cmd+P / Ctrl+P -> autofocus -> .Commit typing -> Down -> Enter -> Esc
+        let live_sh = ui.FakeShell {}
+        let live_sc = ui.Scene.open<bloodpad.model.Msg>(4096u64, 1280.0, 800.0)
+        bloodpad.state.reduce(mut st, .SelectTab { idx: 0u64 })
+        bloodpad.state.reduce(mut st, .SetViewportSize { w: 1280.0, h: 800.0 })
+        let _ = live_sc.step_with(st, mut live_sh, ui.OutlineText {}, bloodpad.gui.draw)
+        let qo_in_id = ui.key("root").child("modal_backdrop").child("quick_open_card").child("qo_hdr").child("quick_open_input")
+
+        let cmd_m = if std.os.macos() { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }
+        let cmd_sh = if std.os.macos() { ui.Mods { cmd: true, shift: true } } else { ui.Mods { ctrl: true, shift: true } }
+
+        // Shift+Cmd+P / Ctrl+Shift+P must NOT open Quick Open (reserved for Playback Last Macro)
+        live_sc.input_with(mut st, .Key { key: .Char { ch: 'p' }, mods: cmd_sh }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        assert st.modal is .None
+
+        // Cmd+P / Ctrl+P opens Quick Open cleanly
+        live_sc.input_with(mut st, .Key { key: .Char { ch: 'p' }, mods: cmd_m }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        assert st.modal is .QuickOpen
+        let _ = live_sc.step_with(st, mut live_sh, ui.OutlineText {}, bloodpad.gui.draw)
+        live_sc.input_with(mut st, .Focus { id: qo_in_id }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        assert live_sc.eph.focus == qo_in_id
+        let _ = live_sc.step_with(st, mut live_sh, ui.OutlineText {}, bloodpad.gui.draw)
+
+        // Typing filters items directly into autofocused quick_open_input
+        live_sc.input_with(mut st, .Commit { text: "src", composed: false }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        assert st.quick_open_query == "src"
+        let _ = live_sc.step_with(st, mut live_sh, ui.OutlineText {}, bloodpad.gui.draw)
+
+        // Down arrow moves selection while field has focus, Enter activates
+        live_sc.input_with(mut st, .Key { key: .Down, mods: ui.Mods {} }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        assert st.quick_open_selected == 1u64
+        let _ = live_sc.step_with(st, mut live_sh, ui.OutlineText {}, bloodpad.gui.draw)
+        live_sc.input_with(mut st, .Key { key: .Enter, mods: ui.Mods {} }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        assert st.modal is .None
+        let _ = live_sc.step_with(st, mut live_sh, ui.OutlineText {}, bloodpad.gui.draw)
+
+        // Focus code surface (just like run_desktop does on modal close), reopen with Cmd+P / Ctrl+P,
+        // and verify Esc cancels cleanly without mutating active_tab or pending_io
+        st.pending_io = .None
+        let code_id = ui.key("root").child("shell").child("editor_body").child("code_col").child("code_surface")
+        live_sc.input_with(mut st, .Focus { id: code_id }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        let _ = live_sc.step_with(st, mut live_sh, ui.OutlineText {}, bloodpad.gui.draw)
+        let tab_before_esc = st.active_tab
+        live_sc.input_with(mut st, .Key { key: .Char { ch: 'p' }, mods: cmd_m }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        assert st.modal is .QuickOpen
+        let _ = live_sc.step_with(st, mut live_sh, ui.OutlineText {}, bloodpad.gui.draw)
+        live_sc.input_with(mut st, .Focus { id: qo_in_id }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        live_sc.input_with(mut st, .Key { key: .Escape, mods: ui.Mods {} }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        assert st.modal is .None
+        assert st.active_tab == tab_before_esc
+        assert st.pending_io is .None
     }
 }

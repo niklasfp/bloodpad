@@ -26,6 +26,7 @@ pub enum ModalKind {
     Settings
     About
     CommandPalette
+    QuickOpen
     EncodingPicker
     DocumentSummary
     RenameFile
@@ -199,6 +200,7 @@ pub enum PendingIo {
     OpenWorkspaceRoot { path: str }
     ToggleWorkspaceDir { path: str }
     RefreshWorkspace
+    RefreshQuickOpenIndex
     SaveNamedMacro { name: str, script: str }
     LoadAndRunSavedMacro { name: str, path: str }
     RefreshSavedMacros
@@ -380,6 +382,11 @@ pub struct EditorState {
     pub ctx_menu: ContextMenuKind = ContextMenuKind.None
     pub palette_query: str = ""
     pub palette_selected: u64 = 0u64
+    pub quick_open_query: str = ""
+    pub quick_open_selected: u64 = 0u64
+    pub workspace_files: Vec<bloodpad.folder_tree.WorkspaceFileEntry> = []
+    pub workspace_files_root: str = ""
+    pub workspace_files_truncated: bool = false
     pub devtools_open: bool = false
     pub dev_viewport_w: f32 = 376.0
     pub dev: DevMetrics = DevMetrics {}
@@ -444,6 +451,25 @@ pub struct PaletteCommand {
     pub shortcut: str
     pub active: bool
     pub msg: Msg
+    pub label_spans: Vec<fuzzy.ByteSpan> = []
+}
+
+/// Origin category for an item shown in Workspace Quick Open (`Cmd+P` / `Ctrl+P`).
+@derive(Copy, Eq, Show)
+pub enum QuickOpenSource {
+    OpenTab { tab_idx: u64, dirty: bool, is_active: bool }
+    RecentFile
+    WorkspaceFile
+}
+
+/// One scored and highlighted entry displayed in the Workspace Quick Open modal.
+pub struct QuickOpenItem {
+    pub title: str
+    pub dir_display: str
+    pub full_path: str
+    pub source: QuickOpenSource
+    pub title_spans: Vec<fuzzy.ByteSpan>
+    pub dir_spans: Vec<fuzzy.ByteSpan>
 }
 
 /// Live runtime telemetry displayed in the Developer Tools side window (`Opt+Cmd+I` / `Ctrl+Shift+I`).
@@ -644,6 +670,16 @@ pub enum Msg {
     PaletteMoveSelection { delta: i64 }
     PaletteExecuteSelected
     PaletteExecuteIndex { idx: u64 }
+    OpenQuickOpen
+    SetQuickOpenQuery { text: str }
+    QuickOpenMoveSelection { delta: i64 }
+    QuickOpenExecuteSelected
+    QuickOpenExecuteIndex { idx: u64 }
+    ApplyWorkspaceFileIndex {
+        root_path: str
+        files: Vec<bloodpad.folder_tree.WorkspaceFileEntry>
+        truncated: bool
+    }
     SelectSettingsCategory { cat: SettingsCategory }
     CancelModal
     ConfirmModal

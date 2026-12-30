@@ -1,100 +1,12 @@
-/// Cross-platform Command Palette (`Cmd+K` / `Ctrl+K`) fuzzy scorer and command catalog.
+/// Cross-platform Command Palette (`Cmd+K` / `Ctrl+K`) `pkg/fuzzy` scorer and command catalog.
 namespace bloodpad.state
 
 // =============================================================================
 // Cross-Platform Command Palette (`Cmd+K` on macOS, `Ctrl+K` on Linux/Windows)
 // =============================================================================
 
-priv fn palette_lower_ascii(b: u8) -> u8 {
-    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
-}
-
-priv fn palette_score_token(haystack: str, tok: str) -> u64 {
-    let hl = haystack.len()
-    let tl = tok.len()
-    if tl == 0u64 { return 10u64 }
-    if tl > hl { return 0u64 }
-
-    // 1. Contiguous case-insensitive substring match (highest priority, bonus for prefix/word boundary)
-    let limit = hl - tl
-    for i in 0u64..=limit {
-        let ok = for j in 0u64..tl {
-            if palette_lower_ascii(haystack.byte(i + j)) != palette_lower_ascii(tok.byte(j)) {
-                break false
-            }
-        } else {
-            true
-        }
-        if ok {
-            let bonus: u64 = if i == 0u64 {
-                120u64
-            } else {
-                let prev = haystack.byte(i - 1u64)
-                if prev == ' ' || prev == ':' || prev == '-' || prev == '/' || prev == '(' { 90u64 } else { 55u64 }
-            }
-            return bonus + (if tl * 3u64 < 40u64 { tl * 3u64 } else { 40u64 })
-        }
-    }
-
-    // 2. Ordered fuzzy subsequence match (e.g. "ghb" -> "GitHub Black", "ww" -> "Word Wrap")
-    let ti: u64 = 0u64
-    let first_match: u64 = 0u64
-    let consec: u64 = 0u64
-    let prev_pos: u64 = 0u64
-    for hi in 0u64..hl {
-        if palette_lower_ascii(haystack.byte(hi)) == palette_lower_ascii(tok.byte(ti)) {
-            if ti == 0u64 {
-                first_match = hi
-            } else if hi == prev_pos + 1u64 {
-                consec += 1u64
-            }
-            prev_pos = hi
-            ti += 1u64
-            if ti >= tl { break }
-        }
-    }
-    if ti < tl { return 0u64 }
-    let span = prev_pos + 1u64 - first_match
-    let compact: u64 = if span <= tl * 2u64 { 20u64 } else if span <= tl * 4u64 { 10u64 } else { 4u64 }
-    16u64 + compact + consec * 4u64
-}
-
-priv fn palette_match_score(cat: str, label: str, query: str) -> u64 {
-    let trimmed = query.trim()
-    if trimmed.is_empty() { return 100u64 }
-    // Allow optional leading `>` (VS Code habit)
-    let q_str = if trimmed.byte(0u64) == '>' {
-        let rest: view str = trimmed[1u64..trimmed.len()]
-        rest.trim()
-    } else {
-        trimmed.clone()
-    }
-    if q_str.is_empty() { return 100u64 }
-
-    let full = "$cat $label"
-    let total_score: u64 = 0u64
-    let start: u64 = 0u64
-    let ql = q_str.len()
-    while start < ql {
-        while start < ql && (q_str.byte(start) == ' ' || q_str.byte(start) == '\t') {
-            start += 1u64
-        }
-        if start >= ql { break }
-        let end = start
-        while end < ql && q_str.byte(end) != ' ' && q_str.byte(end) != '\t' {
-            end += 1u64
-        }
-        let tok_v: view str = q_str[start..end]
-        let tok = tok_v.to_owned()
-        let label_sc = palette_score_token(label, tok)
-        let full_sc = palette_score_token(full, tok)
-        let best = if label_sc > 0u64 { label_sc + 25u64 } else { full_sc }
-        if best == 0u64 { return 0u64 }
-        total_score += best
-        start = end
-    }
-    total_score
-}
+/// Maximum number of Command Palette rows rendered & span-highlighted in `draw_modal`.
+priv const MAX_PALETTE_HIGHLIGHT_ROWS: u64 = 80u64
 
 priv fn push_pal(
     mut out: Vec<bloodpad.model.PaletteCommand>,
@@ -110,11 +22,13 @@ priv fn push_pal(
         shortcut: shortcut.clone()
         active
         msg: move msg
+        label_spans: []
     })
 }
 
-/// Builds and filters all cross-platform Command Palette entries for `query`,
-/// ranked by exact prefix / word-boundary / substring / fuzzy subsequence score.
+/// Builds and filters all cross-platform Command Palette entries for `query` using `pkg/fuzzy`
+/// (`Matcher.new(.Smart)`), preserving optional `>`, `:line`, deterministic catalog tie-breaking,
+/// and matched character spans (`label_spans`) for the top 80 visible rows.
 pub fn filter_palette_commands(
     s: bloodpad.model.EditorState,
     query: str,
@@ -160,6 +74,7 @@ pub fn filter_palette_commands(
     // Core File commands
     push_pal(mut all, "File", "New File", "${mk}N", false, .NewTab)
     push_pal(mut all, "File", "Open File…", "${mk}O", false, .RequestOpenFile)
+    push_pal(mut all, "File", "Quick Open File…", "${mk}P", false, .OpenQuickOpen)
     push_pal(mut all, "File", "Open Folder as Workspace…", "", false, .RequestOpenWorkspaceFolder)
     if has_doc {
         if can_edit { push_pal(mut all, "File", "Save", "${mk}S", false, .RequestSave) }
@@ -369,9 +284,27 @@ pub fn filter_palette_commands(
         push_pal(mut all, "Recent", basename_of(rp), rp.clone(), false, .RequestOpenRecent { path: move rp })
     }
 
-    // Score & rank matches (drain `all` in original order with zero clones)
+    // Strip optional leading `>` (VS Code habit)
+    let q_str = if !trimmed.is_empty() && trimmed.byte(0u64) == '>' {
+        let rest: view str = trimmed[1u64..trimmed.len()]
+        rest.trim()
+    } else {
+        trimmed.clone()
+    }
+    if q_str.is_empty() {
+        return all
+    }
+
+    let terms = prepare_fuzzy_terms(q_str, .Smart)
+    if terms.is_empty() {
+        return all
+    }
+
+    // Score & rank matches using warm `pkg/fuzzy` Matcher (preserving catalog order on ties)
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let has_pos = has_positive_terms(terms.view_of())
     let matched: Vec<bloodpad.model.PaletteCommand> = []
-    let scores: Vec<u64> = []
+    let scores: Vec<i64> = []
     let rev_all: Vec<bloodpad.model.PaletteCommand> = []
     while !all.is_empty() {
         let c0 = try { all.pop()? } catch { std.NotFound { .. } => break }
@@ -379,14 +312,25 @@ pub fn filter_palette_commands(
     }
     while !rev_all.is_empty() {
         let cmd = try { rev_all.pop()? } catch { std.NotFound { .. } => break }
-        let sc = palette_match_score(cmd.category, cmd.label, query)
-        if sc > 0u64 {
+        let full = "${cmd.category} ${cmd.label}"
+        let full_b = std.bytes.of_str(full)
+        if score_prepared_query(mut matcher, terms.view_of(), full_b.view_of()) is .Some(full_sc) {
+            let final_sc = full_sc
+            if has_pos {
+                let lbl_b = std.bytes.of_str(cmd.label)
+                if score_positive_terms(mut matcher, terms.view_of(), lbl_b.view_of()) is .Some(lbl_sc) {
+                    let lbl_boosted = lbl_sc + 64i64
+                    if lbl_boosted > final_sc {
+                        final_sc = lbl_boosted
+                    }
+                }
+            }
             matched.push(move cmd)
-            scores.push(sc)
+            scores.push(final_sc)
         }
     }
 
-    // Stable insertion sort by descending score (<= 100 items, takes < 10 us)
+    // Stable insertion sort by descending score (preserves exact catalog order on ties)
     let mn = matched.len()
     for i in 1u64..mn {
         let key_sc = scores[i]
@@ -396,6 +340,12 @@ pub fn filter_palette_commands(
             matched.swap(j - 1u64, j)
             j -= 1u64
         }
+    }
+
+    // Compute UTF-8-safe matched character spans only for the top 80 visible rows
+    let hl_cap = if mn > MAX_PALETTE_HIGHLIGHT_ROWS { MAX_PALETTE_HIGHLIGHT_ROWS } else { mn }
+    for hi in 0u64..hl_cap {
+        matched[hi].label_spans = collect_match_spans(mut matcher, terms.view_of(), matched[hi].label)
     }
     matched
 }

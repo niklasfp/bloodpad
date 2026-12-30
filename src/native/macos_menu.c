@@ -345,6 +345,7 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     id file_menu = bp_make_menu("File");
     bp_add_item(file_menu, "New File", "n", BP_MOD_COMMAND, 10u);
     bp_add_item(file_menu, "Open\xe2\x80\xa6", "o", BP_MOD_COMMAND, 11u);
+    bp_add_item(file_menu, "Quick Open\xe2\x80\xa6", "p", BP_MOD_COMMAND, 182u);
     bp_add_item(file_menu, "Open Folder as Workspace\xe2\x80\xa6", "", 0UL, 171u);
     id recent_menu = bp_make_menu("Open Recent");
     g_recent_menu = recent_menu;

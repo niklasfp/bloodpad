@@ -549,6 +549,7 @@ priv fn draw_menu_overlay(
                 .File => {
                     draw_menu_item(mut v, p, "mf_new", "New File", "${mk}N", false, .NewTab)
                     draw_menu_item(mut v, p, "mf_open", "Open…", "${mk}O", false, .RequestOpenFile)
+                    draw_menu_item(mut v, p, "mf_qopen", "Quick Open…", "${mk}P", false, .OpenQuickOpen)
                     draw_menu_item_when(mut v, p, "mf_reopen", "Reopen Closed Tab", "${smk}T", false, !s.closed_tabs.is_empty(), .ReopenClosedTab)
                     draw_menu_divider(mut v, p, "mf_d_rec")
                     v.text("mf_rec_hdr", "OPEN RECENT", sec_lbl_st)

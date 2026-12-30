@@ -292,6 +292,8 @@ test "Menu context enablement (Home 0-tab, untitled, file-backed, Read-Only, fol
     assert bloodpad.gui.is_menu_tag_enabled(home_st, 148u32) // Find in Files
     assert bloodpad.gui.is_menu_tag_enabled(home_st, 171u32) // Open Folder as Workspace
     assert bloodpad.gui.is_menu_tag_enabled(home_st, 180u32) // Workspace Sidebar
+    assert bloodpad.gui.is_menu_tag_enabled(home_st, 182u32) // Quick Open (works on 0-tab Home)
+    assert bloodpad.gui.map_macos_menu_cmd(182u32, home_st) is .Some(.OpenQuickOpen)
     assert !bloodpad.gui.is_menu_tag_enabled(home_st, 13u32) // Save disabled
     assert !bloodpad.gui.is_menu_tag_enabled(home_st, 18u32) // Close disabled
     assert !bloodpad.gui.is_menu_tag_enabled(home_st, 30u32) // Undo disabled
@@ -743,4 +745,35 @@ test "Frosted overlays preserve CommandPalette and GoToLine autofocus and backdr
     scene.input_with(mut state, .Down { x: 20.0, y: 20.0 }, bloodpad.gui.draw, bloodpad.gui.on_msg)
     scene.input_with(mut state, .Up { x: 20.0, y: 20.0 }, bloodpad.gui.draw, bloodpad.gui.on_msg)
     assert state.modal is .None
+}
+
+test "Quick Open modal card fits cleanly inside narrow 1024x720 viewport with zero overflow" {
+    let sh = ui.FakeShell {}
+    let narrow_sc = ui.Scene.open<bloodpad.model.Msg>(4096u64, 1024.0, 720.0)
+    let st = bloodpad.state.initial_state()
+    bloodpad.state.reduce(mut st, .SetViewportSize { w: 1024.0, h: 720.0 })
+    st.recent_files = [
+        "/Users/dev/very/deeply/nested/workspace/subdirectory/path/config_manager.blood",
+        "/Users/dev/notes/quick_open_notes.md",
+    ]
+    bloodpad.state.reduce(mut st, .OpenQuickOpen)
+    bloodpad.state.reduce(mut st, .SetQuickOpenQuery { text: "bl" })
+    let _ = narrow_sc.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    let qo_card_id = ui.key("root").child("modal_backdrop").child("quick_open_card")
+    let qo_r_opt = narrow_sc.rect_of(qo_card_id)
+    assert qo_r_opt.is_some()
+    let .Some(qr) = qo_r_opt else { return }
+    assert qr.x >= 0.0 && qr.y >= 0.0
+    assert qr.x + qr.w <= 1024.5 && qr.y + qr.h <= 720.5
+
+    // Empty Quick Open state also fits cleanly inside 1024x720
+    bloodpad.state.reduce(mut st, .CloseAllTabs)
+    st.recent_files.clear()
+    bloodpad.state.reduce(mut st, .SetQuickOpenQuery { text: "" })
+    let _ = narrow_sc.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    let emp_r_opt = narrow_sc.rect_of(qo_card_id)
+    assert emp_r_opt.is_some()
+    let .Some(er) = emp_r_opt else { return }
+    assert er.x >= 0.0 && er.y >= 0.0
+    assert er.x + er.w <= 1024.5 && er.y + er.h <= 720.5
 }
