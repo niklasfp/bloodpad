@@ -739,6 +739,12 @@ priv fn process_pending_io(
                         let global_ig = walk.resolve_global_ignore_env()
                         let ws = bloodpad.folder_tree.open_workspace(paths[0].clone(), s.workspace.show_hidden, global_ig)
                         bloodpad.state.reduce(mut s, .ApplyWorkspaceState { ws: move ws })
+                        let idx = bloodpad.folder_tree.collect_workspace_files(s.workspace.root_path, s.workspace.show_hidden)
+                        bloodpad.state.reduce(mut s, .ApplyWorkspaceFileIndex {
+                            root_path: s.workspace.root_path.clone()
+                            files: move idx.files
+                            truncated: idx.truncated
+                        })
                     }
                 }
                 .Ok(.None) => {}
@@ -748,6 +754,12 @@ priv fn process_pending_io(
             let global_ig = walk.resolve_global_ignore_env()
             let ws = bloodpad.folder_tree.open_workspace(path, s.workspace.show_hidden, global_ig)
             bloodpad.state.reduce(mut s, .ApplyWorkspaceState { ws: move ws })
+            let idx = bloodpad.folder_tree.collect_workspace_files(s.workspace.root_path, s.workspace.show_hidden)
+            bloodpad.state.reduce(mut s, .ApplyWorkspaceFileIndex {
+                root_path: s.workspace.root_path.clone()
+                files: move idx.files
+                truncated: idx.truncated
+            })
         }
         .ToggleWorkspaceDir { path } => {
             let _ = bloodpad.folder_tree.toggle_dir(mut s.workspace, path)
@@ -757,7 +769,25 @@ priv fn process_pending_io(
             s.workspace.global_ignore = walk.resolve_global_ignore_env()
             bloodpad.folder_tree.refresh_workspace(mut s.workspace)
             bloodpad.state.rebuild_workspace_rows(mut s)
+            if !s.workspace.root_path.is_empty() {
+                let idx = bloodpad.folder_tree.collect_workspace_files(s.workspace.root_path, s.workspace.show_hidden)
+                bloodpad.state.reduce(mut s, .ApplyWorkspaceFileIndex {
+                    root_path: s.workspace.root_path.clone()
+                    files: move idx.files
+                    truncated: idx.truncated
+                })
+            }
             bloodpad.state.reduce(mut s, .SetToast { text: "Refreshed workspace tree" })
+        }
+        .RefreshQuickOpenIndex => {
+            if !s.workspace.root_path.is_empty() {
+                let idx = bloodpad.folder_tree.collect_workspace_files(s.workspace.root_path, s.workspace.show_hidden)
+                bloodpad.state.reduce(mut s, .ApplyWorkspaceFileIndex {
+                    root_path: s.workspace.root_path.clone()
+                    files: move idx.files
+                    truncated: idx.truncated
+                })
+            }
         }
         .SaveNamedMacro { name, script } => {
             let res: Result<str, str> = try {
@@ -964,6 +994,7 @@ priv fn apply_live_msg(
     modal_id: ui.Id,
     goto_input_id: ui.Id,
     palette_input_id: ui.Id,
+    quick_open_input_id: ui.Id,
     find_input_id: ui.Id,
     mut pending_focus: Option<ui.Id>,
     job_ch: std.sync.Channel<UpdateBgJob>,
@@ -983,6 +1014,8 @@ priv fn apply_live_msg(
     let is_scroll_fonts = msg is .ScrollFontListTo { .. }
     let is_font_filter = (msg is .SetFontMonoOnly { .. }) || (msg is .SetFontSearch { .. })
     let is_pal_nav = (msg is .PaletteMoveSelection { .. }) || (msg is .SetPaletteQuery { .. }) || (msg is .OpenCommandPalette)
+    let is_qo_nav = (msg is .QuickOpenMoveSelection { .. }) || (msg is .SetQuickOpenQuery { .. }) || (msg is .OpenQuickOpen)
+    let is_qo_reset = (msg is .SetQuickOpenQuery { .. }) || (msg is .OpenQuickOpen)
     bloodpad.state.reduce(mut state, move msg)
     if is_pal_nav && (state.modal is .CommandPalette) {
         let pal_scroll_id = modal_id.child("palette_card").child("pal_scroll")
@@ -999,6 +1032,29 @@ priv fn apply_live_msg(
         }
         if want != cur {
             let _ = scene.eph.scroll_by(pal_scroll_id, want - cur, 4000.0, scene.now_ns)
+        }
+    }
+    if is_qo_nav && (state.modal is .QuickOpen) {
+        let qo_scroll_id = modal_id.child("quick_open_card").child("qo_scroll")
+        let cur = scene.scroll_of(qo_scroll_id)
+        if is_qo_reset {
+            if cur != 0.0 {
+                let _ = scene.eph.scroll_by(qo_scroll_id, 0.0 - cur, 4000.0, scene.now_ns)
+            }
+        } else {
+            let row_pitch: f32 = 36.0
+            let target_top = state.quick_open_selected.to_f32() * row_pitch
+            let vis_h: f32 = if state.viewport_h > 520.0 { 322.0 } else { 214.0 }
+            let want: f32 = if target_top < cur {
+                target_top
+            } else if target_top + row_pitch > cur + vis_h {
+                target_top + row_pitch - vis_h
+            } else {
+                cur
+            }
+            if want != cur {
+                let _ = scene.eph.scroll_by(qo_scroll_id, want - cur, 4000.0, scene.now_ns)
+            }
         }
     }
     if is_scroll_settings {
@@ -1092,6 +1148,10 @@ priv fn apply_live_msg(
             .CommandPalette => {
                 sink.focus(palette_input_id)
                 pending_focus = .Some(palette_input_id)
+            }
+            .QuickOpen => {
+                sink.focus(quick_open_input_id)
+                pending_focus = .Some(quick_open_input_id)
             }
             .RenameFile => {
                 let rn_id = modal_id.child("rename_card").child("rename_input")
@@ -1300,6 +1360,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
     let modal_id = ui.key("root").child("modal_backdrop")
     let goto_input_id = modal_id.child("goto_card").child("goto_input")
     let palette_input_id = modal_id.child("palette_card").child("pal_hdr").child("palette_input")
+    let quick_open_input_id = modal_id.child("quick_open_card").child("qo_hdr").child("quick_open_input")
     let find_input_id = ui.key("root").child("shell").child("find_dock").child("find_card").child("find_row1").child("find_input")
     let pending_focus: Option<ui.Id> = .Some(code_id)
 
@@ -1331,7 +1392,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
         is_headless: false
         is_ci: bloodpad.updates.is_ci_environment()
     }) {
-        apply_live_msg(mut state, mut sh, mut scene, .RequestUpdateCheck, code_id, modal_id, goto_input_id, palette_input_id, find_input_id, mut pending_focus, job_ch)
+        apply_live_msg(mut state, mut sh, mut scene, .RequestUpdateCheck, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch)
     }
 
     let ev_buf = Vec.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
@@ -1653,7 +1714,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
                         pump = move next_p
                     }
                     .On { msg } => {
-                        apply_live_msg(mut state, mut sh, mut scene, move msg, code_id, modal_id, goto_input_id, palette_input_id, find_input_id, mut pending_focus, job_ch)
+                        apply_live_msg(mut state, mut sh, mut scene, move msg, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch)
                         pump = rd.after_on(mut scene)
                     }
                 }
@@ -1717,7 +1778,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
                 if cmd == 0u32 { break }
                 if is_menu_tag_enabled(state, cmd) {
                     if map_macos_menu_cmd(cmd, state) is .Some(m) {
-                        apply_live_msg(mut state, mut sh, mut scene, move m, code_id, modal_id, goto_input_id, palette_input_id, find_input_id, mut pending_focus, job_ch)
+                        apply_live_msg(mut state, mut sh, mut scene, move m, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch)
                     }
                 }
             }
@@ -1766,7 +1827,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
                         }
                         .On { msg } => {
                             let is_force = msg is .DevForceRepaint
-                            apply_live_msg(mut state, mut sh, mut scene, move msg, code_id, modal_id, goto_input_id, palette_input_id, find_input_id, mut pending_focus, job_ch)
+                            apply_live_msg(mut state, mut sh, mut scene, move msg, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch)
                             if is_force { scene.invalidate() }
                             dev_scene.invalidate()
                             dpump = drd.after_on(mut dev_scene)
@@ -1792,11 +1853,11 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
         loop {
             match evt_ch.try_recv() {
                 .Ok(.CheckDone { gen, channel, outcome }) => {
-                    apply_live_msg(mut state, mut sh, mut scene, .ApplyUpdateCheckResult { gen, channel, outcome }, code_id, modal_id, goto_input_id, palette_input_id, find_input_id, mut pending_focus, job_ch)
+                    apply_live_msg(mut state, mut sh, mut scene, .ApplyUpdateCheckResult { gen, channel, outcome }, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch)
                     scene.invalidate()
                 }
                 .Ok(.StageDone { gen, res }) => {
-                    apply_live_msg(mut state, mut sh, mut scene, .ApplyUpdateStageResult { gen, res }, code_id, modal_id, goto_input_id, palette_input_id, find_input_id, mut pending_focus, job_ch)
+                    apply_live_msg(mut state, mut sh, mut scene, .ApplyUpdateStageResult { gen, res }, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch)
                     scene.invalidate()
                 }
                 .Err(_) => break

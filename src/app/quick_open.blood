@@ -1,0 +1,526 @@
+/// Shared `pkg/fuzzy` multi-term scoring, UTF-8-safe match span coalescing, and Workspace Quick Open (`Cmd+P` / `Ctrl+P`).
+namespace bloodpad.state
+
+/// Maximum number of scored items returned and span-highlighted for modal rendering.
+pub const MAX_QUICK_OPEN_RESULTS: u64 = 80u64
+
+/// Maximum display character width for parent directory paths in Quick Open rows.
+priv const QUICK_OPEN_DIR_MAX_CHARS: u64 = 44u64
+
+/// Pre-parsed `pkg/fuzzy` query term with cached UTF-8 bytes, resolved `CaseFold`, and optional `AnchorSlot`.
+pub struct PreparedFuzzyTerm {
+    pub kind: fuzzy.TermKind
+    pub negate: bool
+    pub needle_bytes: Vec<u8>
+    pub fold: fuzzy.CaseFold
+    pub slot: Option<fuzzy.AnchorSlot>
+}
+
+/// Structured Quick Open search result including top highlighted items and total match/pool counts.
+pub struct QuickOpenResults {
+    pub items: Vec<bloodpad.model.QuickOpenItem>
+    pub total_matches: u64
+    pub total_candidates: u64
+}
+
+priv struct QuickOpenCandidate {
+    title: str
+    dir_raw: str
+    full_path: str
+    match_target: str
+    source: bloodpad.model.QuickOpenSource
+    source_prio: u64
+}
+
+@derive(Copy)
+priv struct QuickOpenScored {
+    cand_idx: u64
+    score: i64
+    path_len: u64
+    source_prio: u64
+    input_order: u64
+}
+
+priv fn term_kind_to_anchor(kind: fuzzy.TermKind) -> Option<fuzzy.Anchor> {
+    match kind {
+        .Fuzzy => .None
+        .Exact => .Some(.Exact)
+        .Boundary => .Some(.Boundary)
+        .Prefix => .Some(.Prefix)
+        .Suffix => .Some(.Suffix)
+        .Whole => .Some(.Whole)
+    }
+}
+
+/// Pre-parses `query` via `fuzzy.parse_terms(query, .Fuzzy)` once per filter call, caching
+/// UTF-8 needle bytes, smart-case folding mode, and reusable `fuzzy.AnchorSlot`s.
+pub fn prepare_fuzzy_terms(query: str, mode: fuzzy.CaseMode) -> Vec<PreparedFuzzyTerm> {
+    let raw = fuzzy.parse_terms(query, .Fuzzy)
+    let out: Vec<PreparedFuzzyTerm> = Vec.with_capacity(raw.len())
+    for t in move raw {
+        let nb = std.bytes.of_str(t.text)
+        let fold = fuzzy.fold_of(mode, nb.view_of())
+        let slot: Option<fuzzy.AnchorSlot> = if term_kind_to_anchor(t.kind).is_some() {
+            .Some(fuzzy.AnchorSlot.new(nb.view_of(), fold))
+        } else {
+            .None
+        }
+        out.push(PreparedFuzzyTerm {
+            kind: t.kind
+            negate: t.negate
+            needle_bytes: move nb
+            fold
+            slot: move slot
+        })
+    }
+    move out
+}
+
+/// Returns `true` if `terms` contains at least one non-negated term.
+pub fn has_positive_terms(terms: [PreparedFuzzyTerm]) -> bool {
+    for i in 0u64..terms.len() {
+        if !terms[i].negate {
+            return true
+        }
+    }
+    false
+}
+
+priv fn score_prepared_term(
+    mut m: fuzzy.Matcher,
+    term: PreparedFuzzyTerm,
+    hay: [u8],
+) -> Option<i64> {
+    match term_kind_to_anchor(term.kind) {
+        .None => m.score_only_folded(term.needle_bytes.view_of(), hay, term.fold)
+        .Some(anc) => match term.slot {
+            .Some(slot) => m.anchored_score(slot, hay, anc)
+            .None => .None
+        }
+    }
+}
+
+/// Evaluates all prepared `fzf`-style extended query terms against `hay`.
+/// Every positive term must match (summing scores); every negated (`!`) term must NOT match.
+pub fn score_prepared_query(
+    mut m: fuzzy.Matcher,
+    terms: [PreparedFuzzyTerm],
+    hay: [u8],
+) -> Option<i64> {
+    let total: i64 = 0i64
+    for i in 0u64..terms.len() {
+        let sc = score_prepared_term(mut m, terms[i], hay)
+        if terms[i].negate {
+            if sc.is_some() {
+                return .None
+            }
+        } else {
+            match sc {
+                .Some(v) => { total += v }
+                .None => return .None
+            }
+        }
+    }
+    .Some(total)
+}
+
+/// Evaluates only the positive terms of `terms` against `hay`, returning the summed score
+/// if every positive term matches (used for direct label/basename match bonuses).
+pub fn score_positive_terms(
+    mut m: fuzzy.Matcher,
+    terms: [PreparedFuzzyTerm],
+    hay: [u8],
+) -> Option<i64> {
+    let total: i64 = 0i64
+    let any = false
+    for i in 0u64..terms.len() {
+        if terms[i].negate {
+            continue
+        }
+        any = true
+        match score_prepared_term(mut m, terms[i], hay) {
+            .Some(v) => { total += v }
+            .None => return .None
+        }
+    }
+    if any { .Some(total) } else { .None }
+}
+
+/// Advances `pos` forward to the next valid UTF-8 character boundary (at most `s.len()`).
+priv fn ceil_char_boundary(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    if pos >= n {
+        return n
+    }
+    let i = pos
+    while i < n && !s.is_char_boundary(i) {
+        i += 1u64
+    }
+    i
+}
+
+/// Collects matched byte positions across all positive terms in `terms` against `hay`,
+/// sorting, deduplicating, and coalescing contiguous byte offsets into non-overlapping
+/// half-open `Vec<fuzzy.ByteSpan>` guaranteed to lie on valid UTF-8 character boundaries.
+pub fn collect_match_spans(
+    mut m: fuzzy.Matcher,
+    terms: [PreparedFuzzyTerm],
+    hay: str,
+) -> Vec<fuzzy.ByteSpan> {
+    let hlen = hay.len()
+    if hlen == 0u64 || terms.is_empty() {
+        return []
+    }
+    let hay_bytes = std.bytes.of_str(hay)
+    let hay_v = hay_bytes.view_of()
+    let positions: Vec<u64> = []
+
+    for i in 0u64..terms.len() {
+        if terms[i].negate {
+            continue
+        }
+        match term_kind_to_anchor(terms[i].kind) {
+            .None => {
+                let _ = m.match_indices_folded_into(
+                    terms[i].needle_bytes.view_of(),
+                    hay_v,
+                    terms[i].fold,
+                    mut positions,
+                )
+            }
+            .Some(anc) => {
+                if terms[i].slot is .Some(slot) {
+                    if m.anchored_span(slot, hay_v, anc) is .Some(sp) {
+                        let hi = if sp.end <= hlen { sp.end } else { hlen }
+                        let lo = if sp.start <= hi { sp.start } else { hi }
+                        for bi in lo..hi {
+                            positions.push(bi)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if positions.is_empty() {
+        return []
+    }
+    positions.sort()
+
+    // Coalesce contiguous byte offsets into half-open spans validated on UTF-8 boundaries.
+    let raw_spans: Vec<fuzzy.ByteSpan> = []
+    let cur_lo: u64 = 0u64
+    let cur_hi: u64 = 0u64
+    let have_cur = false
+    for pi in 0u64..positions.len() {
+        let p = positions[pi]
+        if p >= hlen {
+            continue
+        }
+        if !have_cur {
+            cur_lo = p
+            cur_hi = p + 1u64
+            have_cur = true
+        } else if p <= cur_hi {
+            if p + 1u64 > cur_hi {
+                cur_hi = p + 1u64
+            }
+        } else {
+            raw_spans.push(fuzzy.ByteSpan { start: cur_lo, end: cur_hi })
+            cur_lo = p
+            cur_hi = p + 1u64
+        }
+    }
+    if have_cur {
+        raw_spans.push(fuzzy.ByteSpan { start: cur_lo, end: cur_hi })
+    }
+
+    let out: Vec<fuzzy.ByteSpan> = Vec.with_capacity(raw_spans.len())
+    for si in 0u64..raw_spans.len() {
+        let lo = hay.floor_char_boundary(raw_spans[si].start)
+        let hi = ceil_char_boundary(hay, raw_spans[si].end)
+        if hi <= lo {
+            continue
+        }
+        if !out.is_empty() && lo <= out[out.len() - 1u64].end {
+            let last = out.len() - 1u64
+            if hi > out[last].end {
+                out[last].end = hi
+            }
+        } else {
+            out.push(fuzzy.ByteSpan { start: lo, end: hi })
+        }
+    }
+    move out
+}
+
+/// Extracts the parent directory portion of a POSIX relative path (`"src/ui/modals.blood"` -> `"src/ui"`).
+priv fn rel_parent_dir(rel_path: str) -> str {
+    let n = rel_path.len()
+    let k = n
+    while k > 0u64 {
+        let b = rel_path.byte(k - 1u64)
+        if b == '/' || b == '\\' {
+            let v: view str = rel_path[0u64..(k - 1u64)]
+            return v.to_owned()
+        }
+        k -= 1u64
+    }
+    ""
+}
+
+/// Computes a display parent directory for an absolute/tab/recent file path:
+/// uses workspace-relative parent directory when inside `ws_root`, otherwise `std.path.parent`.
+priv fn compact_dir_for_path(full_path: str, ws_root: str) -> str {
+    if full_path.is_empty() {
+        return ""
+    }
+    let clean_ws = ws_root.trim()
+    if !clean_ws.is_empty() {
+        let ws_len = clean_ws.len()
+        while ws_len > 1u64 && (clean_ws.byte(ws_len - 1u64) == '/' || clean_ws.byte(ws_len - 1u64) == '\\') {
+            ws_len -= 1u64
+        }
+        let ws_prefix_v: view str = clean_ws[0u64..ws_len]
+        let ws_prefix = ws_prefix_v.to_owned()
+        if full_path.len() > ws_len && full_path.starts_with(ws_prefix) {
+            let sep = full_path.byte(ws_len)
+            if sep == '/' || sep == '\\' {
+                let rel_v: view str = full_path[(ws_len + 1u64)..full_path.len()]
+                return rel_parent_dir(rel_v.to_owned())
+            }
+        }
+    }
+    let dir_opt: Option<str> = try {
+        .Some(std.path.parent(full_path)?)
+    } catch {
+        NotFound => .None
+    }
+    match move dir_opt {
+        .Some(d) => move d
+        .None => ""
+    }
+}
+
+priv fn cmp_quick_open_scored(a: QuickOpenScored, b: QuickOpenScored) -> Ordering {
+    if a.score > b.score {
+        .Less
+    } else if a.score < b.score {
+        .Greater
+    } else if a.path_len < b.path_len {
+        .Less
+    } else if a.path_len > b.path_len {
+        .Greater
+    } else if a.source_prio < b.source_prio {
+        .Less
+    } else if a.source_prio > b.source_prio {
+        .Greater
+    } else if a.input_order < b.input_order {
+        .Less
+    } else if a.input_order > b.input_order {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn push_tab_candidate(
+    s: bloodpad.model.EditorState,
+    ti: u64,
+    mut seen_paths: Set<str>,
+    mut cands: Vec<QuickOpenCandidate>,
+) {
+    let tab = s.tabs[ti]
+    let fp = tab.path.clone()
+    if !fp.is_empty() {
+        let _ = seen_paths.insert(fp.clone())
+    }
+    let dir_raw = compact_dir_for_path(fp, s.workspace.root_path)
+    let title = tab.title.clone()
+    let match_target = if dir_raw.is_empty() { title.clone() } else { "${dir_raw}/${title}" }
+    cands.push(QuickOpenCandidate {
+        title: move title
+        dir_raw: move dir_raw
+        full_path: move fp
+        match_target: move match_target
+        source: .OpenTab {
+            tab_idx: ti
+            dirty: tab.buf.dirty
+            is_active: ti == s.active_tab
+        }
+        source_prio: 0u64
+    })
+}
+
+/// Builds the deduplicated candidate pool (Open Tabs -> Recent Files -> Workspace Files),
+/// scores against `query` with `pkg/fuzzy` (`Matcher.new(.Smart)`), applies filename & source
+/// bonuses, and computes UTF-8-safe highlight spans for the top 80 visible items.
+pub fn query_quick_open(
+    s: bloodpad.model.EditorState,
+    query: str,
+) -> QuickOpenResults {
+    let seen_paths: Set<str> = Set.new()
+    let cap_est = s.tabs.len() + s.recent_files.len() + s.workspace_files.len()
+    let cands: Vec<QuickOpenCandidate> = Vec.with_capacity(cap_est)
+
+    // 1. Open Tabs: active tab first so other open tabs are immediately reachable with Down + Enter.
+    if !s.tabs.is_empty() && s.active_tab < s.tabs.len() {
+        push_tab_candidate(s, s.active_tab, mut seen_paths, mut cands)
+    }
+    for ti in 0u64..s.tabs.len() {
+        if ti == s.active_tab {
+            continue
+        }
+        push_tab_candidate(s, ti, mut seen_paths, mut cands)
+    }
+
+    // 2. Recent Files (deduplicated against open tabs).
+    for ri in 0u64..s.recent_files.len() {
+        let rp = s.recent_files[ri]
+        if rp.is_empty() || !seen_paths.insert(rp.clone()) {
+            continue
+        }
+        let title = basename_of(rp)
+        let dir_raw = compact_dir_for_path(rp, s.workspace.root_path)
+        let match_target = if dir_raw.is_empty() { title.clone() } else { "${dir_raw}/${title}" }
+        cands.push(QuickOpenCandidate {
+            title: move title
+            dir_raw: move dir_raw
+            full_path: rp.clone()
+            match_target: move match_target
+            source: .RecentFile
+            source_prio: 1u64
+        })
+    }
+
+    // 3. Indexed Workspace Files (deduplicated against open tabs & recent files).
+    for wi in 0u64..s.workspace_files.len() {
+        let wf = s.workspace_files[wi]
+        if wf.full_path.is_empty() || !seen_paths.insert(wf.full_path.clone()) {
+            continue
+        }
+        let dir_raw = rel_parent_dir(wf.rel_path)
+        cands.push(QuickOpenCandidate {
+            title: wf.name.clone()
+            dir_raw: move dir_raw
+            full_path: wf.full_path.clone()
+            match_target: wf.rel_path.clone()
+            source: .WorkspaceFile
+            source_prio: 2u64
+        })
+    }
+
+    let total_candidates = cands.len()
+    let trimmed = query.trim()
+    let terms = if trimmed.is_empty() {
+        []
+    } else {
+        prepare_fuzzy_terms(trimmed, .Smart)
+    }
+
+    if terms.is_empty() {
+        let lim = if cands.len() > MAX_QUICK_OPEN_RESULTS { MAX_QUICK_OPEN_RESULTS } else { cands.len() }
+        let items: Vec<bloodpad.model.QuickOpenItem> = Vec.with_capacity(lim)
+        for ci in 0u64..lim {
+            let dir_display = if cands[ci].dir_raw.is_empty() {
+                ""
+            } else {
+                ui.tokens.fit(cands[ci].dir_raw, QUICK_OPEN_DIR_MAX_CHARS, .Left)
+            }
+            items.push(bloodpad.model.QuickOpenItem {
+                title: cands[ci].title.clone()
+                dir_display: move dir_display
+                full_path: cands[ci].full_path.clone()
+                source: cands[ci].source
+                title_spans: []
+                dir_spans: []
+            })
+        }
+        return QuickOpenResults {
+            items: move items
+            total_matches: total_candidates
+            total_candidates
+        }
+    }
+
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let has_pos = has_positive_terms(terms.view_of())
+    let scored: Vec<QuickOpenScored> = []
+
+    for ci in 0u64..cands.len() {
+        let target_b = std.bytes.of_str(cands[ci].match_target)
+        let base_opt = score_prepared_query(mut matcher, terms.view_of(), target_b.view_of())
+        let .Some(base_sc) = base_opt else { continue }
+        let final_sc = base_sc
+
+        // Filename match bonus: matching all positive terms directly in the basename outranks dir-only hits.
+        if has_pos {
+            let title_b = std.bytes.of_str(cands[ci].title)
+            if score_positive_terms(mut matcher, terms.view_of(), title_b.view_of()) is .Some(title_sc) {
+                let title_boosted = title_sc + 96i64
+                if title_boosted > final_sc {
+                    final_sc = title_boosted
+                }
+            }
+        }
+
+        // Mild source priority boost so open tabs and recent files bubble cleanly on close scores.
+        let src_bonus: i64 = match cands[ci].source {
+            .OpenTab { .. } => 24i64
+            .RecentFile => 8i64
+            .WorkspaceFile => 0i64
+        }
+        final_sc += src_bonus
+
+        scored.push(QuickOpenScored {
+            cand_idx: ci
+            score: final_sc
+            path_len: cands[ci].match_target.len()
+            source_prio: cands[ci].source_prio
+            input_order: ci
+        })
+    }
+
+    scored.sort_by { a, b => cmp_quick_open_scored(a, b) }
+    let total_matches = scored.len()
+    let lim = if total_matches > MAX_QUICK_OPEN_RESULTS { MAX_QUICK_OPEN_RESULTS } else { total_matches }
+    let items: Vec<bloodpad.model.QuickOpenItem> = Vec.with_capacity(lim)
+
+    for si in 0u64..lim {
+        let ci = scored[si].cand_idx
+        let title = cands[ci].title.clone()
+        let dir_display = if cands[ci].dir_raw.is_empty() {
+            ""
+        } else {
+            ui.tokens.fit(cands[ci].dir_raw, QUICK_OPEN_DIR_MAX_CHARS, .Left)
+        }
+        let title_spans = collect_match_spans(mut matcher, terms.view_of(), title)
+        let dir_spans = if dir_display.is_empty() {
+            []
+        } else {
+            collect_match_spans(mut matcher, terms.view_of(), dir_display)
+        }
+        items.push(bloodpad.model.QuickOpenItem {
+            title: move title
+            dir_display: move dir_display
+            full_path: cands[ci].full_path.clone()
+            source: cands[ci].source
+            title_spans: move title_spans
+            dir_spans: move dir_spans
+        })
+    }
+
+    QuickOpenResults {
+        items: move items
+        total_matches
+        total_candidates
+    }
+}
+
+/// Returns the top 80 scored and span-highlighted Quick Open items for `query`.
+pub fn filter_quick_open_items(
+    s: bloodpad.model.EditorState,
+    query: str,
+) -> Vec<bloodpad.model.QuickOpenItem> {
+    query_quick_open(s, query).items
+}

@@ -243,7 +243,10 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
         }
 
         // ---- Host I/O triggers & callbacks ----
-        .RequestOpenFile => { s.pending_io = .OpenFileDialog }
+        .RequestOpenFile => {
+            if s.modal is .QuickOpen { s.modal = .None }
+            s.pending_io = .OpenFileDialog
+        }
         .RequestOpenRecent { path } => { s.pending_io = .OpenSpecificPath { path } }
         .ClearRecentFiles => {
             s.recent_files.clear()
@@ -2319,6 +2322,76 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             s.modal = .None
             reduce(mut s, move chosen_msg)
         }
+        .OpenQuickOpen => {
+            s.open_menu = .None
+            s.ctx_menu = .None
+            if s.modal is .QuickOpen {
+                s.modal = .None
+            } else {
+                s.quick_open_query = ""
+                s.quick_open_selected = 0u64
+                s.modal = .QuickOpen
+                if !s.workspace.root_path.is_empty() && s.workspace_files_root != s.workspace.root_path {
+                    s.pending_io = .RefreshQuickOpenIndex
+                }
+            }
+        }
+        .SetQuickOpenQuery { text } => {
+            s.quick_open_query = text
+            s.quick_open_selected = 0u64
+        }
+        .QuickOpenMoveSelection { delta } => {
+            let items = filter_quick_open_items(s, s.quick_open_query)
+            let n = items.len()
+            if n == 0u64 {
+                s.quick_open_selected = 0u64
+            } else if delta < 0 {
+                let step = (0 - delta).to_u64() % n
+                s.quick_open_selected = (s.quick_open_selected + n - step) % n
+            } else if delta > 0 {
+                let step = delta.to_u64() % n
+                s.quick_open_selected = (s.quick_open_selected + step) % n
+            }
+        }
+        .QuickOpenExecuteSelected => {
+            let idx = s.quick_open_selected
+            reduce(mut s, .QuickOpenExecuteIndex { idx })
+        }
+        .QuickOpenExecuteIndex { idx } => {
+            let items = filter_quick_open_items(s, s.quick_open_query)
+            s.modal = .None
+            if idx >= items.len() {
+                return
+            }
+            let chosen = items[idx]
+            match chosen.source {
+                .OpenTab { tab_idx, .. } => {
+                    if tab_idx < s.tabs.len() {
+                        reduce(mut s, .SelectTab { idx: tab_idx })
+                    }
+                }
+                .RecentFile | .WorkspaceFile => {
+                    if chosen.full_path.is_empty() {
+                        return
+                    }
+                    let existing: Option<u64> = for ti in 0u64..s.tabs.len() {
+                        if s.tabs[ti].path == chosen.full_path { break .Some(ti) }
+                    } else {
+                        .None
+                    }
+                    if existing is .Some(ti) {
+                        reduce(mut s, .SelectTab { idx: ti })
+                    } else {
+                        s.pending_io = .OpenSpecificPath { path: chosen.full_path.clone() }
+                    }
+                }
+            }
+        }
+        .ApplyWorkspaceFileIndex { root_path, files, truncated } => {
+            s.workspace_files_root = root_path
+            s.workspace_files = move files
+            s.workspace_files_truncated = truncated
+        }
         .SelectSettingsCategory { cat } => {
             s.settings_cat = cat
             s.font_combo_open = false
@@ -2367,6 +2440,9 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
                 }
                 .CommandPalette => {
                     reduce(mut s, .PaletteExecuteSelected)
+                }
+                .QuickOpen => {
+                    reduce(mut s, .QuickOpenExecuteSelected)
                 }
                 .RenameFile => {
                     reduce(mut s, .SubmitRenameFile)
@@ -3289,9 +3365,15 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             }
         }
         .RequestOpenWorkspaceFolder => {
+            if s.modal is .QuickOpen { s.modal = .None }
             s.pending_io = .PickWorkspaceFolder
         }
         .ApplyWorkspaceState { ws } => {
+            if s.workspace_files_root != ws.root_path {
+                s.workspace_files.clear()
+                s.workspace_files_root = ""
+                s.workspace_files_truncated = false
+            }
             s.workspace = move ws
             rebuild_workspace_rows(mut s)
             s.session_dirty = true
@@ -3352,6 +3434,9 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
         .CloseWorkspace => {
             s.workspace = bloodpad.folder_tree.WorkspaceState.empty()
             s.workspace_visible_rows.clear()
+            s.workspace_files.clear()
+            s.workspace_files_root = ""
+            s.workspace_files_truncated = false
             s.session_dirty = true
             s.status_toast = "Closed workspace folder"
         }

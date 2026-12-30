@@ -1168,7 +1168,7 @@ priv fn draw_editor_pane(
                                         else if ch == 'b' { .Send(.ToggleWorkspaceSidebar) }
                                         else if ch == 'o' { if sh { .Send(.ToggleOutlineSidebar) } else { .Send(.RequestOpenFile) } }
                                         else if ch == 'r' && sh { .Send(.ToggleMacroRecording) }
-                                        else if ch == 'p' && sh { .Send(.PlayLastMacro) }
+                                        else if ch == 'p' { if sh { .Send(.PlayLastMacro) } else { .Send(.OpenQuickOpen) } }
                                         else if ch == 's' { if sh { .Send(.RequestSaveAs) } else { .Send(.RequestSave) } }
                                         else if ch == 'w' { .Send(.CloseTab { idx: s.active_tab }) }
                                         else if ch == 'z' { if sh { .Send(.Redo) } else { .Send(.Undo) } }

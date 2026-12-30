@@ -6,7 +6,7 @@ namespace bloodpad.gui
 // =============================================================================
 
 pub fn list_scenes() -> str {
-    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\nfind-in-files\ncode-folding\nsplit-view\nsummary-modal\ntier3-sidebars\nmacro-modal\nhome-page\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\ncommand-palette\ncontext-menu-editor\ncontext-menu-tab\nhover-tooltip\nsettings-modal\nsettings-typography\nsettings-updates\nsettings-updates-available\nsettings-updates-staged\nabout-modal\nabout-update-available\nupdate-restart-modal\nfile-menu\nnarrow-1024\n"
+    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\nfind-in-files\ncode-folding\nsplit-view\nsummary-modal\ntier3-sidebars\nmacro-modal\nhome-page\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\ncommand-palette\nquick-open-modal\nquick-open-empty\ncontext-menu-editor\ncontext-menu-tab\nhover-tooltip\nsettings-modal\nsettings-typography\nsettings-updates\nsettings-updates-available\nsettings-updates-staged\nabout-modal\nabout-update-available\nupdate-restart-modal\nfile-menu\nnarrow-1024\n"
 }
 
 /// Captures one settled Retina 2x offscreen GPU screenshot (with `.Tick` animation settle).
@@ -275,7 +275,7 @@ pub fn render_single_scene(
     } else if scene_name == "command-palette" {
         bloodpad.state.reduce(mut state, .SetTheme { id: .BorealAurora })
         bloodpad.state.reduce(mut state, .OpenCommandPalette)
-        bloodpad.state.reduce(mut state, .SetPaletteQuery { text: "theme" })
+        bloodpad.state.reduce(mut state, .SetPaletteQuery { text: "toggle l" })
         bloodpad.state.reduce(mut state, .PaletteMoveSelection { delta: 1 })
     } else if scene_name == "context-menu-editor" {
         bloodpad.state.reduce(mut state, .SetTheme { id: .BorealAurora })
@@ -294,6 +294,37 @@ pub fn render_single_scene(
         state.tooltip_y = 54.0
         state.tooltip_above = false
         state.tooltip_visible = true
+    } else if scene_name == "quick-open-modal" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        let ws = bloodpad.folder_tree.open_workspace(".", false)
+        if ws.root_name == "." { ws.root_name = "bloodpad" }
+        bloodpad.state.reduce(mut state, .ApplyWorkspaceState { ws: move ws })
+        let idx = bloodpad.folder_tree.collect_workspace_files(".", false)
+        bloodpad.state.reduce(mut state, .ApplyWorkspaceFileIndex {
+            root_path: state.workspace.root_path.clone()
+            files: move idx.files
+            truncated: idx.truncated
+        })
+        if state.tabs.len() >= 2u64 {
+            state.tabs[0].title = "palette.blood"
+            state.tabs[0].path = std.path.join(".", "src/app/palette.blood")
+            state.tabs[0].buf.dirty = true
+            state.tabs[1].title = "modals.blood"
+            state.tabs[1].path = std.path.join(".", "src/ui/modals.blood")
+        }
+        state.recent_files = [
+            "/Users/dev/src/playground.blood",
+            "/Users/dev/notes/project_plan.md",
+        ]
+        bloodpad.state.reduce(mut state, .OpenQuickOpen)
+        bloodpad.state.reduce(mut state, .SetQuickOpenQuery { text: "src bl" })
+        bloodpad.state.reduce(mut state, .QuickOpenMoveSelection { delta: 1 })
+    } else if scene_name == "quick-open-empty" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        bloodpad.state.reduce(mut state, .CloseAllTabs)
+        bloodpad.state.reduce(mut state, .CloseWorkspace)
+        state.recent_files.clear()
+        bloodpad.state.reduce(mut state, .OpenQuickOpen)
     } else if scene_name == "devtools-window" {
         bloodpad.state.reduce(mut state, .SetTheme { id: .BorealAurora })
         state.dev.ttfr_us = 92_670u64

@@ -9,6 +9,30 @@ priv const MAX_REFRESH_DEPTH: u16 = 8u16
 /// Upper bound on stored node depth to prevent `u16` arithmetic overflow.
 priv const MAX_NODE_DEPTH: u16 = 65_535u16
 
+/// Hard safety caps for Quick Open workspace file indexing on huge monorepos.
+pub const MAX_QUICK_OPEN_FILES: u64 = 20_000u64
+pub const MAX_QUICK_OPEN_DEPTH: u64 = 16u64
+pub const MAX_QUICK_OPEN_DIRS: u64 = 4096u64
+
+/// One flat indexed workspace file entry used by Workspace Quick Open (`Cmd+P` / `Ctrl+P`).
+pub struct WorkspaceFileEntry {
+    pub full_path: str
+    pub rel_path: str
+    pub name: str
+}
+
+/// Bounded workspace file index result indicating whether safety caps truncated traversal.
+pub struct WorkspaceFileIndex {
+    pub files: Vec<WorkspaceFileEntry>
+    pub truncated: bool
+}
+
+priv struct QuickOpenWalkFrame {
+    dir_path: str
+    rel_prefix: str
+    depth: u64
+}
+
 /// One lazily loaded file or directory entry inside BloodPad's Folder-as-Workspace tree.
 pub struct WorkspaceNode {
     pub path: str
@@ -499,4 +523,117 @@ pub fn flatten_visible_rows(ws: WorkspaceState, active_file_path: str) -> Vec<Vi
         )
     }
     move out
+}
+
+/// Returns `true` when `name` is always skipped during Quick Open workspace indexing,
+/// even if `show_hidden` is enabled.
+priv fn is_always_skipped_index_dir(name: str) -> bool {
+    name == ".git"
+        || name == ".blood"
+        || name == ".hg"
+        || name == ".svn"
+        || name == ".cache"
+}
+
+/// Iteratively collects workspace files under `root_path` for Quick Open (`Cmd+P` / `Ctrl+P`),
+/// skipping symlinks, VCS/cache directories, and default ignored entries, while enforcing
+/// hard file (`20,000`), depth (`16`), and directory (`4,096`) safety caps.
+pub fn collect_workspace_files(
+    root_path: str,
+    show_hidden: bool,
+) -> WorkspaceFileIndex needs { std.sys.Fs } {
+    let clean_root = root_path.trim()
+    if clean_root.is_empty() {
+        return WorkspaceFileIndex { files: [], truncated: false }
+    }
+
+    let files: Vec<WorkspaceFileEntry> = Vec.with_capacity(256u64)
+    let stack: Vec<QuickOpenWalkFrame> = [QuickOpenWalkFrame {
+        dir_path: move clean_root
+        rel_prefix: ""
+        depth: 0u64
+    }]
+    let dirs_visited: u64 = 0u64
+    let truncated = false
+
+    while !stack.is_empty() {
+        if files.len() >= MAX_QUICK_OPEN_FILES {
+            truncated = true
+            break
+        }
+        let frame = stack.pop() catch { NotFound => break }
+        if dirs_visited >= MAX_QUICK_OPEN_DIRS {
+            truncated = true
+            break
+        }
+        dirs_visited += 1u64
+
+        let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+            .Some(std.sys.Fs.list(frame.dir_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(entries) = entries_opt else { continue }
+        entries.sort_by { a, b => cmp_ascii_case_insensitive(a.name, b.name) }
+
+        let subdirs: Vec<QuickOpenWalkFrame> = []
+        for entry in move entries {
+            if is_always_skipped_index_dir(entry.name)
+                || is_default_ignored(entry.name, show_hidden)
+                || (!show_hidden && entry.hidden)
+            {
+                continue
+            }
+            match entry.kind {
+                .File => {
+                    if files.len() >= MAX_QUICK_OPEN_FILES {
+                        truncated = true
+                        break
+                    }
+                    let full_path = std.path.join(frame.dir_path, entry.name)
+                    let rel_path = if frame.rel_prefix.is_empty() {
+                        entry.name.clone()
+                    } else {
+                        "${frame.rel_prefix}/${entry.name}"
+                    }
+                    files.push(WorkspaceFileEntry {
+                        full_path: move full_path
+                        rel_path: move rel_path
+                        name: move entry.name
+                    })
+                }
+                .Dir => {
+                    if frame.depth < MAX_QUICK_OPEN_DEPTH {
+                        let full_path = std.path.join(frame.dir_path, entry.name)
+                        let rel_path = if frame.rel_prefix.is_empty() {
+                            entry.name.clone()
+                        } else {
+                            "${frame.rel_prefix}/${entry.name}"
+                        }
+                        subdirs.push(QuickOpenWalkFrame {
+                            dir_path: move full_path
+                            rel_prefix: move rel_path
+                            depth: frame.depth + 1u64
+                        })
+                    } else {
+                        truncated = true
+                    }
+                }
+                .Symlink | .Other => {}
+            }
+        }
+
+        if truncated && files.len() >= MAX_QUICK_OPEN_FILES {
+            break
+        }
+        while !subdirs.is_empty() {
+            let sub = subdirs.pop() catch { NotFound => break }
+            stack.push(move sub)
+        }
+    }
+
+    WorkspaceFileIndex {
+        files: move files
+        truncated
+    }
 }

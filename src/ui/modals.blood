@@ -648,6 +648,7 @@ priv fn draw_settings_modal(
                                 v.row("sk_r7", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v => v.text("sk_l7", "Delete Previous / Next Word", kb_lbl_st); v.text("sk_k7", del_word_key, kb_key_st) }
                                 v.row("sk_r8", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v => v.text("sk_l8", "Delete to Line Start / End", kb_lbl_st); v.text("sk_k8", del_line_key, kb_key_st) }
                                 v.row("sk_r9", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v => v.text("sk_l9", "Command Palette", kb_lbl_st); v.text("sk_k9", if is_mac { "⌘ K" } else { "Ctrl+K" }, kb_key_st) }
+                                v.row("sk_r9b", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v => v.text("sk_l9b", "Quick Open", kb_lbl_st); v.text("sk_k9b", if is_mac { "⌘ P" } else { "Ctrl+P" }, kb_key_st) }
                                 v.row("sk_r10", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v => v.text("sk_l10", "Developer Tools", kb_lbl_st); v.text("sk_k10", if is_mac { "⌥ ⌘ I" } else { "Ctrl+Shift+I" }, kb_key_st) }
                             }
                         }
@@ -1002,7 +1003,50 @@ priv fn draw_settings_modal(
     }
 }
 
-/// Modal dialogs: Go To Line (`Cmd+G`), TextMate Language Picker, Live Scope Inspector, and Categorized Settings (`Cmd+,`).
+/// Renders `text` with UTF-8-safe highlighted `fuzzy.ByteSpan` runs inside a single unwrapped `.Hug` row.
+priv fn draw_highlighted_text(
+    mut v: ui.View<bloodpad.model.Msg>,
+    key: str,
+    text: str,
+    spans: [fuzzy.ByteSpan],
+    normal_st: ui.StyleId,
+    match_txt_st: ui.StyleId,
+    match_bg_st: ui.StyleId,
+) {
+    if spans.is_empty() || text.is_empty() {
+        v.text(key, text, normal_st)
+        return
+    }
+    let n = text.len()
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 0.0, align: .Center }) { mut v =>
+        let pos: u64 = 0u64
+        for si in 0u64..spans.len() {
+            let raw_lo = if spans[si].start <= n { spans[si].start } else { n }
+            let raw_hi = if spans[si].end <= n { spans[si].end } else { n }
+            let lo = text.floor_char_boundary(raw_lo)
+            let hi = text.floor_char_boundary(raw_hi)
+            if hi <= lo || hi <= pos { continue }
+            let eff_lo = if lo < pos { pos } else { lo }
+            if eff_lo > pos {
+                let pv: view str = text[pos..eff_lo]
+                v.text("${key}_p_$si", pv.to_owned(), normal_st)
+            }
+            if hi > eff_lo {
+                let mv: view str = text[eff_lo..hi]
+                v.row("${key}_mw_$si", ui.Box { w: .Hug, h: .Hug, align: .Center, style: match_bg_st }) { mut v =>
+                    v.text("${key}_m_$si", mv.to_owned(), match_txt_st)
+                }
+            }
+            pos = hi
+        }
+        if pos < n {
+            let tv: view str = text[pos..n]
+            v.text("${key}_tail", tv.to_owned(), normal_st)
+        }
+    }
+}
+
+/// Modal dialogs: Go To Line (`Cmd+G`), Language Picker, Scope Inspector, Settings (`Cmd+,`), Command Palette (`Cmd+K`), and Quick Open (`Cmd+P`).
 priv fn draw_modal(
     mut v: ui.View<bloodpad.model.Msg>,
     p: bloodpad.theme.Palette,
@@ -1048,13 +1092,28 @@ priv fn draw_modal(
         if s.modal is .CommandPalette {
             v.key(.Up, ui.Mods {}, .PaletteMoveSelection { delta: -1 })
             v.key(.Down, ui.Mods {}, .PaletteMoveSelection { delta: 1 })
+        } else if s.modal is .QuickOpen {
+            v.key(.Up, ui.Mods {}, .QuickOpenMoveSelection { delta: -1 })
+            v.key(.Down, ui.Mods {}, .QuickOpenMoveSelection { delta: 1 })
         }
         v.on_input_masked(ui.InputMask.of(.Key)) { move ev =>
             match ev.kind {
                 .Key { key: .Escape, .. } => .Send(.CancelModal)
                 .Key { key: .Enter, .. } => .Send(.ConfirmModal)
-                .Key { key: .Up, .. } => if s.modal is .CommandPalette { .Send(.PaletteMoveSelection { delta: -1 }) } else { .Pass }
-                .Key { key: .Down, .. } => if s.modal is .CommandPalette { .Send(.PaletteMoveSelection { delta: 1 }) } else { .Pass }
+                .Key { key: .Up, .. } => if s.modal is .CommandPalette {
+                    .Send(.PaletteMoveSelection { delta: -1 })
+                } else if s.modal is .QuickOpen {
+                    .Send(.QuickOpenMoveSelection { delta: -1 })
+                } else {
+                    .Pass
+                }
+                .Key { key: .Down, .. } => if s.modal is .CommandPalette {
+                    .Send(.PaletteMoveSelection { delta: 1 })
+                } else if s.modal is .QuickOpen {
+                    .Send(.QuickOpenMoveSelection { delta: 1 })
+                } else {
+                    .Pass
+                }
                 _ => .Pass
             }
         }
@@ -1568,10 +1627,13 @@ priv fn draw_modal(
                     v.row("pal_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, gap: 8.0, align: .Center, style: pal_input_wrap }) { mut v =>
                         sf_icon(mut v, "pal_ic", "magnifyingglass", 14.0, p.accent)
                         v.field("palette_input", "Type a command, theme, language, or :line…", s.palette_query, pal_spec) { move txt => .SetPaletteQuery { text: move txt } }
+                        let pal_cmd_m = if std.os.macos() { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }
                         v.on_key(.Up, ui.Mods {}, .PaletteMoveSelection { delta: -1 })
                         v.on_key(.Down, ui.Mods {}, .PaletteMoveSelection { delta: 1 })
                         v.on_key(.Enter, ui.Mods {}, .ConfirmModal)
                         v.on_key(.Escape, ui.Mods {}, .CancelModal)
+                        v.on_key(.Char { ch: 'k' }, pal_cmd_m, .OpenCommandPalette)
+                        v.on_key(.Char { ch: 'p' }, pal_cmd_m, .OpenQuickOpen)
                         v.row("pal_esc_k", ui.Box { w: .Hug, h: .Hug, align: .Center, style: kbd_st }) { mut v =>
                             v.text("pal_esc_t", "Esc", kbd_txt_st)
                         }
@@ -1600,13 +1662,34 @@ priv fn draw_modal(
                                         color: .Some(if is_sel { p.ink } else { p.ink_soft })
                                         text_trim: .Cap
                                     })
+                                    let lbl_match_txt = v.style(ui.Style {
+                                        font: font_semibold(12.5)
+                                        color: .Some(if is_sel && !p.is_light { p.ink } else { p.accent })
+                                        text_trim: .Cap
+                                    })
+                                    let lbl_match_bg = v.style(ui.Style {
+                                        bg: .Some(if is_sel {
+                                            p.accent.with_alpha(if p.is_light { 0.22 } else { 0.42 })
+                                        } else {
+                                            p.accent_soft
+                                        })
+                                        radius: 2.0
+                                    })
                                     v.row("pal_r_$ci", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, justify: .SpaceBetween, align: .Center, gap: 8.0, style: row_st }) { mut v =>
                                         v.on_click(.PaletteExecuteIndex { idx: ci })
                                         v.row("pal_rl_$ci", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
                                             v.row("pal_cat_$ci", ui.Box { w: .Fixed { pt: 64.0 }, h: .Fixed { pt: 18.0 }, justify: .Center, align: .Center, style: cat_st }) { mut v =>
                                                 v.text("pal_ct_$ci", cmd.category, cat_txt_st)
                                             }
-                                            v.text("pal_lbl_$ci", cmd.label, lbl_st)
+                                            draw_highlighted_text(
+                                                mut v,
+                                                "pal_lbl_$ci",
+                                                cmd.label,
+                                                cmd.label_spans.view_of(),
+                                                lbl_st,
+                                                lbl_match_txt,
+                                                lbl_match_bg,
+                                            )
                                             if cmd.active {
                                                 v.rect("pal_act_$ci", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(p.accent), corners: .Capsule }) })
                                             }
@@ -1625,6 +1708,250 @@ priv fn draw_modal(
                     v.row("pal_foot", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
                         v.text("pal_hint", "↑↓ Navigate · ↵ Run · :line Go to Line · Esc Close", v.style(ui.Style { font: font_sans(11.0), color: .Some(p.muted) }))
                         v.text("pal_cnt", "${cmds.len()} commands", v.style(ui.Style { font: font_mono(11.0), color: .Some(p.muted) }))
+                    }
+                }
+            }
+            .QuickOpen => {
+                let qo_res = bloodpad.state.query_quick_open(s, s.quick_open_query)
+                let items = qo_res.items
+                let qo_ov = bloodpad.theme.resolve_overlay_surface(p, s.host_quad_frost, .Palette)
+                let qo_card_st = v.style(ui.Style {
+                    bg: .Some(qo_ov.bg)
+                    border_w: 1.0
+                    border: .Some(qo_ov.border)
+                    radius: 12.0
+                    pad: ui.Insets.all(12.0)
+                    shadow_blur: 28.0
+                    shadow_dy: 10.0
+                    shadow_alpha: if p.is_light { 0.24 } else { 0.62 }
+                    overlay: true
+                    frost: qo_ov.frost
+                })
+                let qo_input_wrap = v.style(ui.Style {
+                    bg: .Some(p.input_bg)
+                    border_w: 1.0
+                    border: .Some(p.accent.with_alpha(0.70))
+                    radius: 8.0
+                    pad: ui.Insets.xy(10.0, 0.0)
+                })
+                let qo_field_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    pad: ui.Insets.xy(2.0, 6.0)
+                    font: font_sans(13.5)
+                    color: .Some(p.ink)
+                })
+                let qo_spec = ui.FieldSpec {
+                    w: .Fill
+                    h: .Fixed { pt: 36.0 }
+                    font: .Some(font_sans(13.5))
+                    style: qo_field_st
+                }
+                let kbd_st = v.style(ui.Style {
+                    bg: .Some(p.toolbar_bg)
+                    border_w: 1.0
+                    border: .Some(p.hairline)
+                    radius: 4.0
+                    pad: ui.Insets.xy(6.0, 2.0)
+                })
+                let kbd_txt_st = v.style(ui.Style { font: font_mono(10.5), color: .Some(p.muted), text_trim: .Cap })
+                let badge_active_st = v.style(ui.Style {
+                    bg: .Some(p.accent_soft)
+                    border_w: 1.0
+                    border: .Some(p.accent.with_alpha(0.50))
+                    radius: 4.0
+                    pad: ui.Insets.xy(6.0, 2.0)
+                })
+                let badge_active_txt = v.style(ui.Style { font: font_semibold(9.5), color: .Some(p.accent), text_trim: .Cap })
+                let badge_open_st = v.style(ui.Style {
+                    bg: .Some(p.toolbar_bg)
+                    border_w: 1.0
+                    border: .Some(p.hairline)
+                    radius: 4.0
+                    pad: ui.Insets.xy(6.0, 2.0)
+                })
+                let badge_open_txt = v.style(ui.Style { font: font_semibold(9.5), color: .Some(p.ink_soft), text_trim: .Cap })
+                let badge_recent_txt = v.style(ui.Style { font: font_semibold(9.5), color: .Some(p.muted), text_trim: .Cap })
+                let foot_pill_st = v.style(ui.Style {
+                    bg: .Some(p.toolbar_bg)
+                    hover_bg: .Some(p.tab_hover_bg)
+                    border_w: 1.0
+                    border: .Some(p.hairline)
+                    radius: 4.0
+                    pad: ui.Insets.xy(7.0, 2.0)
+                })
+                let foot_pill_txt = v.style(ui.Style { font: font_medium(10.5), color: .Some(p.accent), text_trim: .Cap })
+                let sel_idx = if items.len() > 0u64 && s.quick_open_selected < items.len() { s.quick_open_selected } else { 0u64 }
+                let qo_w: f32 = if s.viewport_w > 664.0 { 600.0 } else { s.viewport_w - 64.0 }
+                // Exact multiples of row pitch (34pt row + 2pt gap = 36pt) minus trailing gap to avoid half-clipped bottom rows.
+                let list_h: f32 = if s.viewport_h > 520.0 { 322.0 } else { 214.0 }
+
+                v.col("quick_open_card", ui.Box { w: .Fixed { pt: qo_w }, h: .Hug, gap: 10.0, style: qo_card_st }) { mut v =>
+                    v.on_click(.Noop)
+                    v.row("qo_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, gap: 8.0, align: .Center, style: qo_input_wrap }) { mut v =>
+                        sf_icon(mut v, "qo_ic", "magnifyingglass", 14.0, p.accent)
+                        v.field("quick_open_input", "Quick Open file by name or path…", s.quick_open_query, qo_spec) { move txt => .SetQuickOpenQuery { text: move txt } }
+                        let qo_cmd_m = if std.os.macos() { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }
+                        v.on_key(.Up, ui.Mods {}, .QuickOpenMoveSelection { delta: -1 })
+                        v.on_key(.Down, ui.Mods {}, .QuickOpenMoveSelection { delta: 1 })
+                        v.on_key(.Enter, ui.Mods {}, .ConfirmModal)
+                        v.on_key(.Escape, ui.Mods {}, .CancelModal)
+                        v.on_key(.Char { ch: 'p' }, qo_cmd_m, .OpenQuickOpen)
+                        v.on_key(.Char { ch: 'k' }, qo_cmd_m, .OpenCommandPalette)
+                        v.row("qo_esc_k", ui.Box { w: .Hug, h: .Hug, align: .Center, style: kbd_st }) { mut v =>
+                            v.text("qo_esc_t", "Esc", kbd_txt_st)
+                        }
+                    }
+                    if qo_res.total_candidates == 0u64 {
+                        v.col("qo_empty", ui.Box { w: .Fill, h: .Fixed { pt: 172.0 }, justify: .Center, align: .Center, gap: 10.0 }) { mut v =>
+                            sf_icon(mut v, "qo_emp_ic", "folder", 22.0, p.muted)
+                            v.text("qo_emp_t", "No open files or workspace folder", v.style(ui.Style { font: font_semibold(13.0), color: .Some(p.ink) }))
+                            v.text("qo_emp_sub", "Open a folder as a workspace or open a file to jump quickly across files.", sub_st)
+                            v.row("qo_emp_btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                v.row("qo_emp_ws", ui.Box { w: .Hug, h: .Hug, align: .Center, style: acc_btn_st }) { mut v =>
+                                    v.on_click(.RequestOpenWorkspaceFolder)
+                                    v.text("qo_emp_ws_t", "Open Folder as Workspace…", acc_btn_txt)
+                                }
+                                draw_tb_btn(mut v, p, "qo_emp_file", "doc.text", "Open File…", false, .RequestOpenFile)
+                            }
+                        }
+                    } else if items.is_empty() {
+                        v.col("qo_nomatch", ui.Box { w: .Fill, h: .Fixed { pt: 112.0 }, justify: .Center, align: .Center, gap: 10.0 }) { mut v =>
+                            v.text("qo_nm_t", "No matching files for \"${s.quick_open_query}\"", sub_st)
+                            if s.workspace.root_path.is_empty() {
+                                draw_tb_btn(mut v, p, "qo_nm_ws", "folder", "Open Folder as Workspace…", false, .RequestOpenWorkspaceFolder)
+                            }
+                        }
+                    } else {
+                        v.scroll("qo_scroll", ui.Box { w: .Fill, h: .Fixed { pt: list_h }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                            v.col("qo_rows", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                for ci in 0u64..items.len() {
+                                    let item = items[ci]
+                                    let is_sel = ci == sel_idx
+                                    let row_st = v.style(ui.Style {
+                                        bg: .Some(if is_sel { p.accent_soft } else { ui.Color.clear() })
+                                        hover_bg: .Some(if is_sel { p.accent_soft } else { p.tab_hover_bg })
+                                        border_w: if is_sel { 1.0 } else { 0.0 }
+                                        border: .Some(if is_sel { p.accent.with_alpha(0.45) } else { ui.Color.clear() })
+                                        radius: 6.0
+                                        pad: ui.Insets.xy(10.0, 5.0)
+                                    })
+                                    let title_row_st = v.style(ui.Style {
+                                        font: if is_sel { font_semibold(12.5) } else { font_medium(12.5) }
+                                        color: .Some(if is_sel { p.ink } else { p.ink_soft })
+                                        text_trim: .Cap
+                                    })
+                                    let title_match_txt = v.style(ui.Style {
+                                        font: font_semibold(12.5)
+                                        color: .Some(if is_sel && !p.is_light { p.ink } else { p.accent })
+                                        text_trim: .Cap
+                                    })
+                                    let dir_row_st = v.style(ui.Style {
+                                        font: font_mono(11.0)
+                                        color: .Some(if is_sel && !p.is_light { p.ink_soft } else { p.muted })
+                                        text_trim: .Cap
+                                    })
+                                    let dir_match_txt = v.style(ui.Style {
+                                        font: font_mono(11.0)
+                                        color: .Some(if is_sel && !p.is_light { p.ink } else { p.accent })
+                                        text_trim: .Cap
+                                    })
+                                    let hl_bg = v.style(ui.Style {
+                                        bg: .Some(if is_sel {
+                                            p.accent.with_alpha(if p.is_light { 0.22 } else { 0.42 })
+                                        } else {
+                                            p.accent_soft
+                                        })
+                                        radius: 2.0
+                                    })
+                                    v.row("qo_r_$ci", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, justify: .SpaceBetween, align: .Center, gap: 8.0, style: row_st }) { mut v =>
+                                        v.on_click(.QuickOpenExecuteIndex { idx: ci })
+                                        v.row("qo_rl_$ci", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                                            sf_icon(mut v, "qo_fic_$ci", "doc.text", 13.0, if is_sel { p.accent } else { p.muted })
+                                            draw_highlighted_text(
+                                                mut v,
+                                                "qo_ttl_$ci",
+                                                item.title,
+                                                item.title_spans.view_of(),
+                                                title_row_st,
+                                                title_match_txt,
+                                                hl_bg,
+                                            )
+                                            if item.source is .OpenTab { dirty: true, .. } {
+                                                v.rect("qo_dot_$ci", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(p.dirty_dot), corners: .Capsule }) })
+                                            }
+                                            if !item.dir_display.is_empty() {
+                                                draw_highlighted_text(
+                                                    mut v,
+                                                    "qo_dir_$ci",
+                                                    item.dir_display,
+                                                    item.dir_spans.view_of(),
+                                                    dir_row_st,
+                                                    dir_match_txt,
+                                                    hl_bg,
+                                                )
+                                            }
+                                        }
+                                        match item.source {
+                                            .OpenTab { is_active: true, .. } => {
+                                                v.row("qo_bg_$ci", ui.Box { w: .Hug, h: .Hug, align: .Center, style: badge_active_st }) { mut v =>
+                                                    v.text("qo_bgt_$ci", "ACTIVE", badge_active_txt)
+                                                }
+                                            }
+                                            .OpenTab { is_active: false, .. } => {
+                                                v.row("qo_bg_$ci", ui.Box { w: .Hug, h: .Hug, align: .Center, style: badge_open_st }) { mut v =>
+                                                    v.text("qo_bgt_$ci", "OPEN", badge_open_txt)
+                                                }
+                                            }
+                                            .RecentFile => {
+                                                v.row("qo_bg_$ci", ui.Box { w: .Hug, h: .Hug, align: .Center, style: badge_open_st }) { mut v =>
+                                                    v.text("qo_bgt_$ci", "RECENT", badge_recent_txt)
+                                                }
+                                            }
+                                            .WorkspaceFile => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    v.rect("qo_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+                    v.row("qo_foot", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("qo_hint", "↑↓ Navigate · ↵ Open · Esc Close", v.style(ui.Style { font: font_sans(11.0), color: .Some(p.muted) }))
+                        let has_ws = !s.workspace.root_path.is_empty()
+                        let has_q = !s.quick_open_query.trim().is_empty()
+                        if has_ws {
+                            let ws_lbl = if s.workspace.root_name.is_empty() { "workspace" } else { s.workspace.root_name.clone() }
+                            let cnt_txt = if s.workspace_files_truncated && !has_q {
+                                if s.workspace_files.len() >= bloodpad.folder_tree.MAX_QUICK_OPEN_FILES {
+                                    "20,000+ files · Workspace: $ws_lbl"
+                                } else {
+                                    "${bloodpad.state.format_u64_commas(qo_res.total_candidates)}+ files · Workspace: $ws_lbl"
+                                }
+                            } else if has_q {
+                                let trunc_s = if s.workspace_files_truncated { "+" } else { "" }
+                                "${qo_res.total_matches} / ${bloodpad.state.format_u64_commas(qo_res.total_candidates)}${trunc_s} files · Workspace: $ws_lbl"
+                            } else {
+                                "${bloodpad.state.format_u64_commas(qo_res.total_candidates)} files · Workspace: $ws_lbl"
+                            }
+                            v.text("qo_cnt", cnt_txt, v.style(ui.Style { font: font_mono(11.0), color: .Some(p.muted) }))
+                        } else {
+                            v.row("qo_foot_r", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                let cnt_txt = if has_q {
+                                    "${qo_res.total_matches} / ${qo_res.total_candidates} files"
+                                } else if s.tabs.len() == 1u64 {
+                                    "1 open tab"
+                                } else {
+                                    "${s.tabs.len()} open tabs"
+                                }
+                                v.text("qo_cnt", cnt_txt, v.style(ui.Style { font: font_mono(11.0), color: .Some(p.muted) }))
+                                if qo_res.total_candidates > 0u64 {
+                                    v.row("qo_open_ws", ui.Box { w: .Hug, h: .Hug, align: .Center, style: foot_pill_st }) { mut v =>
+                                        v.on_click(.RequestOpenWorkspaceFolder)
+                                        v.text("qo_open_ws_t", "Open Folder…", foot_pill_txt)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1661,6 +1988,7 @@ pub fn draw(s: bloodpad.model.EditorState, mut v: ui.View<bloodpad.model.Msg>) {
     }
     v.key(.Char { ch: 'g' }, cmd_m, .OpenGoToLine)
     v.key(.Char { ch: 'k' }, cmd_m, .OpenCommandPalette)
+    v.key(.Char { ch: 'p' }, cmd_m, .OpenQuickOpen)
     v.key(.Char { ch: '\\' }, cmd_m, .ToggleSplitView)
     v.key(.Char { ch: 'b' }, cmd_m, .ToggleWorkspaceSidebar)
     v.key(.Char { ch: 'o' }, cmd_sh, .ToggleOutlineSidebar)
@@ -1677,6 +2005,10 @@ pub fn draw(s: bloodpad.model.EditorState, mut v: ui.View<bloodpad.model.Msg>) {
     if s.modal is .CommandPalette {
         v.key(.Up, ui.Mods {}, .PaletteMoveSelection { delta: -1 })
         v.key(.Down, ui.Mods {}, .PaletteMoveSelection { delta: 1 })
+        v.key(.Enter, ui.Mods {}, .ConfirmModal)
+    } else if s.modal is .QuickOpen {
+        v.key(.Up, ui.Mods {}, .QuickOpenMoveSelection { delta: -1 })
+        v.key(.Down, ui.Mods {}, .QuickOpenMoveSelection { delta: 1 })
         v.key(.Enter, ui.Mods {}, .ConfirmModal)
     } else if s.modal is .GoToLine {
         v.key(.Enter, ui.Mods {}, .ConfirmModal)
