@@ -303,7 +303,7 @@ pub fn encode_catalog_tsv(entries: [CatalogEntry]) -> str {
         out.push_str(e.repo_url)
         out.push_byte('\n')
     }
-    bloodpad.buffer.bytes_to_utf8_lossy(out.view_of())
+    out.into_str_lossy()
 }
 
 /// Decodes catalog entries from the local TSV cache.

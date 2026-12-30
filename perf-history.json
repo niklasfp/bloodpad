@@ -81,6 +81,25 @@
           "aurora_frame_us": 4922,
           "syntax_lps": 339814,
           "piece_seq_ns": 35
+        },
+        {
+          "label": "Run #5 (b075003)",
+          "timestamp": "2026-12-30 12:49 UTC",
+          "git_sha": "b075003",
+          "toolchain": "blood 0.0.26",
+          "is_baseline": false,
+          "cold_ttfr_us": 102117,
+          "warm_ttfr_us": 17335,
+          "startup_fp_bytes": 1769808,
+          "mem_100mb_fp_bytes": 21594496,
+          "gpu_session_fp_bytes": 85934848,
+          "exe_bytes": 5968637,
+          "src_bytes": 1866226,
+          "code_frame_us": 2713,
+          "scroll_50mb_us": 3582,
+          "aurora_frame_us": 5414,
+          "syntax_lps": 296522,
+          "piece_seq_ns": 39
         }
       ]
     }

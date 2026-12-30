@@ -672,11 +672,11 @@ pub fn collect_multi_copy(
                 out.push_byte('\n')
             }
             let raw = buf.read_range_cached(lo, hi - lo)
-            out.push_str(bloodpad.buffer.bytes_to_utf8_lossy(raw.view_of()))
+            out.push_str(raw.into_str_lossy())
             written += 1u64
         }
     }
-    bloodpad.buffer.bytes_to_utf8_lossy(out.view_of())
+    out.into_str_lossy()
 }
 
 /// Scans cached buffer bytes `[start, end)` in chunks and returns

@@ -464,7 +464,7 @@ test "E2E UI: Word Wrap continuation rows click-to-cursor hit testing and select
         }
     }
     long_b.push_byte('!')
-    let long_line = bloodpad.buffer.bytes_to_utf8_lossy(long_b.view_of())
+    let long_line = long_b.into_str_lossy()
     assert long_line.len() == 180u64
 
     let state = bloodpad.state.state_with_tab("wrap_e2e.txt", "", bloodpad.buffer.TextBuffer.from_str(long_line))

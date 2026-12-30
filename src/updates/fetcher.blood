@@ -171,10 +171,10 @@ priv fn run_curl_cancellable(
         _ => false
     }
     if !ok_exit {
-        let err_t = bloodpad.buffer.bytes_to_utf8_lossy(err_buf.view_of()).trim()
+        let err_t = err_buf.into_str_lossy().trim()
         return Result.Err("HTTP request failed for $url: $err_t")
     }
-    Result.Ok(bloodpad.buffer.bytes_to_utf8_lossy(out_buf.view_of()))
+    Result.Ok(out_buf.into_str_lossy())
 }
 
 /// Performs a bounded HTTPS-only GET request (or loopback HTTP in explicit test mode) via OS `curl`,

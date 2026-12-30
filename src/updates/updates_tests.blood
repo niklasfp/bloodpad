@@ -152,7 +152,7 @@ priv fn serve_loopback_routes(
 
         let req_buf = std.bytes.Bytes.with_capacity(2048u64)
         let _ = try { std.sys.Net.recv_upto(conn, mut req_buf, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
-        let req_text = bloodpad.buffer.bytes_to_utf8_lossy(req_buf.view_of())
+        let req_text = req_buf.into_str_lossy()
         let req_path = "/"
         let lines = req_text.lines()
         if lines.len() > 0u64 {
