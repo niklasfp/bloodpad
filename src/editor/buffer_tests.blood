@@ -19,7 +19,7 @@ priv fn ref_delete(s: str, lo: u64, hi: u64) -> str {
 
 priv fn buf_to_str(b: bloodpad.buffer.TextBuffer) -> str {
     let raw = b.read_range_cached(0u64, b.total_bytes)
-    bloodpad.buffer.bytes_to_utf8_lossy(raw.view_of())
+    raw.into_str_lossy()
 }
 
 test "piece table matches reference string across inserts, deletes, coalescing, undo and redo" {
@@ -411,4 +411,53 @@ test "pkg/verify formal piece-table conformance proves exact byte and line-index
         shadow_next: ""
     }
     sp.conform(space, mut sut, verify.ConformOptions { name: "bloodpad_piece_table_conform" })
+}
+
+priv fn assert_lossy_parity(input: [u8], expected: str) {
+    let v: Vec<u8> = Vec.with_capacity(input.len())
+    let b = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0u64..input.len() {
+        v.push(input[i])
+        b.push_byte(input[i])
+    }
+    assert v.into_str_lossy() == expected
+    assert b.into_str_lossy() == expected
+    assert bloodpad.buffer.bytes_to_utf8_lossy(input) == expected
+}
+
+test "lossy UTF-8 parity between Vec.into_str_lossy, Bytes.into_str_lossy, and bytes_to_utf8_lossy" {
+    // Empty buffers
+    let empty_vec: Vec<u8> = []
+    let empty_bytes = std.bytes.Bytes.new()
+    assert empty_vec.into_str_lossy() == ""
+    assert empty_bytes.into_str_lossy() == ""
+    let empty_slice: Vec<u8> = []
+    assert bloodpad.buffer.bytes_to_utf8_lossy(empty_slice.view_of()) == ""
+
+    // Valid ASCII & multi-byte UTF-8 (2-, 3-, and 4-byte code points)
+    let valid_text = "Hello € café 😀"
+    let valid_raw = std.bytes.of_str(valid_text)
+    assert_lossy_parity(valid_raw.view_of(), valid_text)
+
+    // Invalid UTF-8 cases confirming Unicode §3.9 Table 3-7 maximal-subpart semantics
+    let lone_invalid: Vec<u8> = [0xFFu8]
+    assert_lossy_parity(lone_invalid.view_of(), "\u{FFFD}")
+
+    let trunc3: Vec<u8> = [0xE2u8, 0x82u8]
+    assert_lossy_parity(trunc3.view_of(), "\u{FFFD}")
+
+    let trunc4: Vec<u8> = [0xF0u8, 0x9Fu8, 0x98u8]
+    assert_lossy_parity(trunc4.view_of(), "\u{FFFD}")
+
+    let trunc3_then_ascii: Vec<u8> = [0xE2u8, 0x82u8, 'A']
+    assert_lossy_parity(trunc3_then_ascii.view_of(), "\u{FFFD}A")
+
+    let overlong: Vec<u8> = [0xC0u8, 0xAFu8]
+    assert_lossy_parity(overlong.view_of(), "\u{FFFD}\u{FFFD}")
+
+    let surrogate: Vec<u8> = [0xEDu8, 0xA0u8, 0x80u8]
+    assert_lossy_parity(surrogate.view_of(), "\u{FFFD}\u{FFFD}\u{FFFD}")
+
+    let mixed: Vec<u8> = ['h', 'i', 0xFFu8, 0xE2u8, 0x82u8, 0xACu8]
+    assert_lossy_parity(mixed.view_of(), "hi\u{FFFD}€")
 }

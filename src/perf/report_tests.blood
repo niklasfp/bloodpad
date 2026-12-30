@@ -125,7 +125,7 @@ test "perf report time-series history isolates machines, pins baseline, deduplic
 
         let html = std.bytes.Bytes.with_capacity(4096u64)
         bloodpad.perf_report.push_timeseries_section(mut html, loaded, 0u64)
-        let html_s = bloodpad.buffer.bytes_to_utf8_lossy(html.view_of())
+        let html_s = html.into_str_lossy()
         assert html_s.contains("Performance Time Series")
         assert html_s.contains("Primary Reference Machine")
         assert html_s.contains("<polyline")

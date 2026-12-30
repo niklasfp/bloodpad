@@ -500,7 +500,7 @@ pub fn remove_installed_grammar(mut s: bloodpad.model.EditorState, scope_name: s
             safe.push_byte(if ok_ch { b } else { '-' })
         }
         safe.push_str(".tmLanguage.json")
-        let fname = bloodpad.buffer.bytes_to_utf8_lossy(safe.view_of())
+        let fname = safe.into_str_lossy()
         if !fname.is_empty() {
             let std_dest = std.path.join(dir, fname)
             let _ = try { std.sys.Fs.remove(std_dest)?; true } catch { std.sys.IoError { .. } => false }

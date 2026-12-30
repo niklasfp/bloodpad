@@ -799,7 +799,7 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
                 return
             }
             let raw = s.tabs[idx].buf.read_range_cached(0u64, s.tabs[idx].buf.total_bytes)
-            let txt = bloodpad.buffer.bytes_to_utf8_lossy(raw.view_of())
+            let txt = raw.into_str_lossy()
             let lines = txt.lines()
             let eol_s = s.tabs[idx].buf.eol.bytes()
             let out = std.bytes.Bytes.with_capacity(txt.len())

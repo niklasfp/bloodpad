@@ -179,7 +179,7 @@ priv fn read_cstr_field(raw: [u8], off: u64, len: u64) -> str {
     for i in off..end {
         out.push_byte(raw[i])
     }
-    bloodpad.buffer.bytes_to_utf8_lossy(out.view_of())
+    out.into_str_lossy()
 }
 
 priv fn is_zero_block(raw: [u8], off: u64) -> bool {

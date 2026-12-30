@@ -323,7 +323,7 @@ priv fn full_line_text(buf: bloodpad.buffer.TextBuffer, line_idx: u64) -> str {
     if e <= s { return "" }
     let span = if e - s > MAX_LUA_LINE_BYTES { MAX_LUA_LINE_BYTES } else { e - s }
     let raw = buf.read_range_cached(s, span)
-    bloodpad.buffer.bytes_to_utf8_lossy(raw.view_of())
+    raw.into_str_lossy()
 }
 
 priv fn selection_bounds(st: MacroRuntime) -> (u64, u64) {
@@ -581,7 +581,7 @@ priv fn apply_macro_case(mut st: MacroRuntime, op: bloodpad.ops.CaseOp) {
 
     if hi <= lo || hi - lo > MAX_LUA_CASE_BYTES { return }
     let raw = st.buf.read_range_cached(lo, hi - lo)
-    let orig = bloodpad.buffer.bytes_to_utf8_lossy(raw.view_of())
+    let orig = raw.into_str_lossy()
     let replaced = bloodpad.ops.transform_case_str(orig, op)
     if replaced == orig { return }
 
@@ -893,12 +893,12 @@ priv fn dispatch_editor_call(mut st: MacroRuntime, args: [lua.Value]) -> Vec<lua
         }
         let span = if hi - lo > MAX_LUA_LINE_BYTES { MAX_LUA_LINE_BYTES } else { hi - lo }
         let raw = st.buf.read_range_cached(lo, span)
-        let sel = bloodpad.buffer.bytes_to_utf8_lossy(raw.view_of())
+        let sel = raw.into_str_lossy()
         return [lua.Value.from_str(sel)]
     }
     if cmd == "get_text" {
         let raw = st.buf.read_range_cached(0u64, st.buf.total_bytes)
-        let txt = bloodpad.buffer.bytes_to_utf8_lossy(raw.view_of())
+        let txt = raw.into_str_lossy()
         return [lua.Value.from_str(txt)]
     }
     if cmd == "get_caret" {
@@ -1152,7 +1152,7 @@ priv fn dispatch_editor_call(mut st: MacroRuntime, args: [lua.Value]) -> Vec<lua
             return [.Bool(false)]
         }
         let raw = st.buf.read_range_cached(0u64, st.buf.total_bytes)
-        let full = bloodpad.buffer.bytes_to_utf8_lossy(raw.view_of())
+        let full = raw.into_str_lossy()
         let start_at = if st.caret <= full.len() { full.floor_char_boundary(st.caret) } else { full.len() }
         let hit_opt: Option<u64> = try {
             .Some(full.find_from(query, start_at)?)
@@ -1324,7 +1324,7 @@ pub fn run_lua_macro(
 
     let (mutated, final_text, final_caret, final_anchor, bookmarks, toasts, prints) = state.with_mutex { mut st =>
         let raw = st.buf.read_range_cached(0u64, st.buf.total_bytes)
-        let txt = bloodpad.buffer.bytes_to_utf8_lossy(raw.view_of())
+        let txt = raw.into_str_lossy()
         (
             st.mutated,
             move txt,

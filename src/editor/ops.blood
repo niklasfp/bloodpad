@@ -340,7 +340,7 @@ pub fn apply_case_op(mut tab: bloodpad.model.TabDoc, op: CaseOp) -> str {
             return "Line too large (>4 MiB) for case transform"
         }
         let raw_line = tab.buf.read_range_cached(line_start, line_end - line_start)
-        let line_str = bloodpad.buffer.bytes_to_utf8_lossy(raw_line.view_of())
+        let line_str = raw_line.into_str_lossy()
         let line_len = line_str.len()
         let on_right = col < line_len && is_word_byte(line_str.byte(col))
         let on_left = col > 0u64 && col <= line_len && is_word_byte(line_str.byte(col - 1u64))
@@ -372,7 +372,7 @@ pub fn apply_case_op(mut tab: bloodpad.model.TabDoc, op: CaseOp) -> str {
     }
 
     let raw = tab.buf.read_range_cached(lo, hi - lo)
-    let orig = bloodpad.buffer.bytes_to_utf8_lossy(raw.view_of())
+    let orig = raw.into_str_lossy()
     let replaced = transform_case_str(orig, op)
     let label = case_op_label(op)
     if replaced == orig {
@@ -624,7 +624,7 @@ pub fn apply_line_op(mut tab: bloodpad.model.TabDoc, op: LineOp) -> str {
     }
 
     let raw_bytes = tab.buf.read_range_cached(rep_start, rep_end - rep_start)
-    let raw_span = bloodpad.buffer.bytes_to_utf8_lossy(raw_bytes.view_of())
+    let raw_span = raw_bytes.into_str_lossy()
     let (body, has_trailing_nl) = strip_trailing_eol(raw_span)
     let orig_lines = split_lines_exact(body)
     let orig_count = orig_lines.len()
@@ -678,7 +678,7 @@ priv fn remove_bookmarked_lines_inner(mut tab: bloodpad.model.TabDoc) -> Result<
 
     let total_bytes = tab.buf.total_bytes
     let raw_bytes = tab.buf.read_range_cached(0u64, total_bytes)
-    let raw_text = bloodpad.buffer.bytes_to_utf8_lossy(raw_bytes.view_of())
+    let raw_text = raw_bytes.into_str_lossy()
     let (body, has_trailing_nl) = strip_trailing_eol(raw_text)
     let lines = split_lines_exact(body)
     let eol_s = tab.buf.eol.bytes()
@@ -754,7 +754,7 @@ pub fn remove_unmarked_lines(mut tab: bloodpad.model.TabDoc) -> str {
 
     let total_bytes = tab.buf.total_bytes
     let raw_bytes = tab.buf.read_range_cached(0u64, total_bytes)
-    let raw_text = bloodpad.buffer.bytes_to_utf8_lossy(raw_bytes.view_of())
+    let raw_text = raw_bytes.into_str_lossy()
     let (body, has_trailing_nl) = strip_trailing_eol(raw_text)
     let lines = split_lines_exact(body)
 

@@ -3,7 +3,7 @@ namespace bloodpad.state_tests
 
 priv fn buf_to_str(b: bloodpad.buffer.TextBuffer) -> str {
     let raw = b.read_range_cached(0u64, b.total_bytes)
-    bloodpad.buffer.bytes_to_utf8_lossy(raw.view_of())
+    raw.into_str_lossy()
 }
 
 // =============================================================================

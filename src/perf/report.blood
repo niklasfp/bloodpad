@@ -653,7 +653,7 @@ pub fn detect_machine_identity() -> (str, str) needs { SysTelemetry } {
             prev_dash = true
         }
     }
-    let slug_s = bloodpad.buffer.bytes_to_utf8_lossy(slug_b.view_of())
+    let slug_s = slug_b.into_str_lossy()
     let id = "${slug_s}:${cores}c:${ram_gb}gb"
     let label = "${eff_brand} (${cores} cores, ${ram_gb} GiB, ${os_pretty})"
     (move id, move label)
@@ -969,7 +969,7 @@ pub fn push_timeseries_chart_svg(
             if i > 0u64 { pts.push_byte(' ') }
             pts.push_str("${x},${y}")
         }
-        let pts_s = bloodpad.buffer.bytes_to_utf8_lossy(pts.view_of())
+        let pts_s = pts.into_str_lossy()
         if ser.vals.len() >= 2u64 {
             if si == 0u64 {
                 let bot_y = pad_t + plot_h

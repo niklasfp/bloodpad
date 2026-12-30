@@ -262,7 +262,7 @@ pub fn selected_text(tab: bloodpad.model.TabDoc) -> str {
     if hi <= lo { return "" }
     let len = if hi - lo > 1_048_576u64 { 1_048_576u64 } else { hi - lo }
     let raw = tab.buf.read_range_cached(lo, len)
-    bloodpad.buffer.bytes_to_utf8_lossy(raw.view_of())
+    raw.into_str_lossy()
 }
 
 /// Returns true if `line` is bookmarked in `tab`.
@@ -885,7 +885,7 @@ priv fn snapshot_tab_for_lua(s: bloodpad.model.EditorState) -> Option<bloodpad.m
     let idx = s.active_tab
     if s.tabs[idx].buf.is_paged() { return .None }
     let raw = s.tabs[idx].buf.read_range_cached(0u64, s.tabs[idx].buf.total_bytes)
-    let text = bloodpad.buffer.bytes_to_utf8_lossy(raw.view_of())
+    let text = raw.into_str_lossy()
     let g_idx = if s.tabs[idx].grammar_idx < s.grammars.len() { s.tabs[idx].grammar_idx } else { 0u64 }
     let lang_name = if g_idx < s.grammars.len() { s.grammars[g_idx].name.clone() } else { "Plain Text" }
     let g_scope = if g_idx < s.grammars.len() { s.grammars[g_idx].scope_name.clone() } else { "text.plain" }
@@ -1235,7 +1235,7 @@ priv fn push_recent_file(mut s: bloodpad.model.EditorState, path: str) {
 priv fn remember_closed_tab(mut s: bloodpad.model.EditorState, tab: bloodpad.model.TabDoc) {
     let content = if !tab.buf.is_paged() && tab.buf.total_bytes <= 262_144u64 {
         let raw = tab.buf.read_range_cached(0u64, tab.buf.total_bytes)
-        bloodpad.buffer.bytes_to_utf8_lossy(raw.view_of())
+        raw.into_str_lossy()
     } else {
         ""
     }
