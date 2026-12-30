@@ -23,9 +23,110 @@ pub shareable extern service WindowWakeSys {
     fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
 }
 
+/// Centralized path opener shared by Open File dialog, Recent/Workspace click, Finder drag-and-drop,
+/// and CLI positional files. Routes raster images (by extension or magic bytes) to `TabKind.Image`,
+/// `.svg` files to `TabKind.Svg` (editable XML + live preview), and everything else to `TextBuffer`.
+pub fn open_path_into_state(
+    mut state: bloodpad.model.EditorState,
+    path: str,
+    threshold: u64,
+    replace_active: bool = false,
+) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    if !replace_active {
+        for ti in 0u64..state.tabs.len() {
+            if state.tabs[ti].path == path {
+                bloodpad.state.reduce(mut state, .SelectTab { idx: ti })
+                bloodpad.state.reduce(mut state, .SetToast { text: "Switched to ${state.tabs[ti].title}" })
+                return true
+            }
+        }
+    }
+
+    let is_raster_ext = bloodpad.preview.is_raster_image_path(path)
+    let is_svg_ext = bloodpad.preview.is_svg_path(path)
+
+    // Probe file magic for extensionless/unknown binary raster images (read first 64 bytes only).
+    let is_raster = is_raster_ext
+    if !is_raster && !is_svg_ext {
+        let head_opt: Option<Vec<u8>> = try {
+            let f = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+            defer { let _ = try { std.sys.Fs.close(move f)?; true } catch { std.sys.IoError { .. } => false } }
+            let buf = std.bytes.Bytes.with_capacity(64u64)
+            let n = std.sys.Fs.read_at(f, 0u64, 64u64, mut buf)?
+            if n > 0u64 {
+                .Some(std.bytes.Bytes.into_vec(move buf))
+            } else {
+                .None
+            }
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if head_opt is .Some(head) {
+            if bloodpad.preview.probe_raster_magic(head.view_of(), path).is_some() {
+                is_raster = true
+            }
+        }
+    }
+
+    if is_raster {
+        let dec = bloodpad.preview.decode_raster_file(path, bloodpad.preview.MAX_PREVIEW_TEX_EDGE)
+        bloodpad.state.reduce(mut state, .OpenMediaLoaded {
+            title: bloodpad.state.basename_of(path)
+            path: path.clone()
+            meta: move dec.meta
+            rgba: move dec.texture
+            replace_active
+        })
+        if state.active_tab < state.tabs.len() {
+            state.tabs[state.active_tab].disk_stamp = bloodpad.watch.stat_file(path)
+        }
+        return true
+    }
+
+    let opened: Result<bloodpad.buffer.TextBuffer, str> = try {
+        let b = bloodpad.buffer.TextBuffer.open_file_with_threshold(path, threshold)?
+        Result.Ok(move b)
+    } catch {
+        std.sys.IoError { .. } => Result.Err("Could not open file: ${bloodpad.state.basename_of(path)}")
+    }
+    match move opened {
+        .Ok(buf) => {
+            let enc = buf.encoding
+            if replace_active {
+                bloodpad.state.reduce(mut state, .ReloadLoaded { buf: move buf })
+                if state.active_tab < state.tabs.len() {
+                    state.tabs[state.active_tab].disk_stamp = bloodpad.watch.stat_file(path)
+                }
+            } else {
+                bloodpad.state.reduce(mut state, .OpenFileLoaded {
+                    title: bloodpad.state.basename_of(path)
+                    path: path.clone()
+                    buf: move buf
+                })
+                if state.active_tab < state.tabs.len() {
+                    state.tabs[state.active_tab].disk_stamp = bloodpad.watch.stat_file(path)
+                }
+            }
+            if state.active_tab < state.tabs.len() {
+                let tab_idx = state.active_tab
+                let ginfo = bloodpad.diff_git.probe_tab_git_info(path, enc)
+                bloodpad.state.reduce(mut state, .ApplyTabGitInfo { tab_idx, info: move ginfo })
+            }
+            bloodpad.state.sync_host_buffers(mut state)
+            true
+        }
+        .Err(err) => {
+            bloodpad.state.reduce(mut state, .SetToast { text: err })
+            false
+        }
+    }
+}
+
 /// Handles a file dropped onto the BloodPad window from Finder / OS file manager:
 /// - `.tmLanguage.json` / `.tmLanguage` grammar files are installed into the pluggable grammars folder & loaded immediately.
-/// - Any source/text/log file is opened in a tab (using 64 KiB paged mode for large files) or focused if already open.
+/// - Raster images open in native `TabKind.Image` preview tabs; `.svg` files open with live SVG preview;
+///   source/text/log files open in a tab (using 64 KiB paged mode for large files).
 pub fn handle_dropped_file(mut state: bloodpad.model.EditorState, path: str) -> bool
     needs { std.sys.Fs, std.sys.Env }
 {
@@ -60,41 +161,8 @@ pub fn handle_dropped_file(mut state: bloodpad.model.EditorState, path: str) -> 
         return false
     }
 
-    // If this exact path is already open in a tab, focus it instead of opening a duplicate.
-    for ti in 0u64..state.tabs.len() {
-        if state.tabs[ti].path == path {
-            bloodpad.state.reduce(mut state, .SelectTab { idx: ti })
-            bloodpad.state.reduce(mut state, .SetToast { text: "Switched to ${state.tabs[ti].title}" })
-            return true
-        }
-    }
-
     let thresh = state.settings.paged_threshold_mb * 1_048_576u64
-    let opened: Result<bloodpad.buffer.TextBuffer, str> = try {
-        let b = bloodpad.buffer.TextBuffer.open_file_with_threshold(path, thresh)?
-        Result.Ok(move b)
-    } catch {
-        std.sys.IoError { .. } => Result.Err("Could not open dropped file: ${bloodpad.state.basename_of(path)}")
-    }
-    match move opened {
-        .Ok(buf) => {
-            let enc = buf.encoding
-            bloodpad.state.reduce(mut state, .OpenFileLoaded {
-                title: bloodpad.state.basename_of(path)
-                path: path.clone()
-                buf: move buf
-            })
-            let tab_idx = state.active_tab
-            let ginfo = bloodpad.diff_git.probe_tab_git_info(path, enc)
-            bloodpad.state.reduce(mut state, .ApplyTabGitInfo { tab_idx, info: move ginfo })
-            bloodpad.state.sync_host_buffers(mut state)
-            true
-        }
-        .Err(err) => {
-            bloodpad.state.reduce(mut state, .SetToast { text: err })
-            false
-        }
-    }
+    open_path_into_state(mut state, path, thresh, false)
 }
 
 /// Populates `s.system_fonts` from the native OS font catalog (`NSFontManager` on macOS),
@@ -161,16 +229,24 @@ priv fn active_has_selection(s: bloodpad.model.EditorState) -> bool {
 /// - Disables code-folding commands when `settings.code_folding == false`.
 pub fn is_menu_tag_enabled(s: bloodpad.model.EditorState, tag: u32) -> bool {
     let has_doc = !s.tabs.is_empty() && s.active_tab < s.tabs.len()
+    let is_image_doc = has_doc && (s.tabs[s.active_tab].preview.kind is .Image)
+    let is_text_doc = has_doc && !is_image_doc
+    let source_visible = bloodpad.state.is_source_visible(s)
+    let any_text_tab = bloodpad.state.has_any_text_tab(s)
+    let is_md_doc = is_text_doc && bloodpad.state.is_markdown_tab(s.tabs[s.active_tab], s.grammars.view_of())
+    let is_svg_doc = is_text_doc && (s.tabs[s.active_tab].preview.kind is .Svg)
+    let can_preview = is_md_doc || is_svg_doc
+    let is_media_preview = has_doc && bloodpad.state.is_media_preview_active(s.tabs[s.active_tab])
     let has_file = has_doc && !s.tabs[s.active_tab].path.is_empty()
-    let is_paged = has_doc && s.tabs[s.active_tab].buf.is_paged()
-    let has_text = has_doc && s.tabs[s.active_tab].buf.total_bytes > 0u64
-    let multi_line = has_doc && s.tabs[s.active_tab].buf.total_lines > 1u64
+    let is_paged = is_text_doc && s.tabs[s.active_tab].buf.is_paged()
+    let has_text = source_visible && s.tabs[s.active_tab].buf.total_bytes > 0u64
+    let multi_line = source_visible && s.tabs[s.active_tab].buf.total_lines > 1u64
     let is_diff = bloodpad.state.diff_is_active(s)
-    let can_save = has_doc && !s.tabs[s.active_tab].read_only
-    let can_edit = can_save && !is_diff
+    let can_save = is_text_doc && !s.tabs[s.active_tab].read_only
+    let can_edit = source_visible && !s.tabs[s.active_tab].read_only && !is_diff
     let can_edit_mem = can_edit && !is_paged
-    let has_sel = active_has_selection(s)
-    let (cur_ln, _) = if has_doc {
+    let has_sel = source_visible && active_has_selection(s)
+    let (cur_ln, _) = if source_visible {
         s.tabs[s.active_tab].buf.offset_to_line_col(s.tabs[s.active_tab].cursor)
     } else {
         (0u64, 0u64)
@@ -179,23 +255,23 @@ pub fn is_menu_tag_enabled(s: bloodpad.model.EditorState, tag: u32) -> bool {
     let can_move_dn = can_edit && (cur_ln + 1u64 < s.tabs[s.active_tab].buf.total_lines)
     let has_undo = can_edit && !s.tabs[s.active_tab].buf.undo_stack.is_empty()
     let has_redo = can_edit && !s.tabs[s.active_tab].buf.redo_stack.is_empty()
-    let has_bms = has_doc && !s.tabs[s.active_tab].bookmarks.is_empty()
-    let has_extra = has_doc && !s.tabs[s.active_tab].extra_carets.is_empty()
+    let has_bms = source_visible && !s.tabs[s.active_tab].bookmarks.is_empty()
+    let has_extra = source_visible && !s.tabs[s.active_tab].extra_carets.is_empty()
     let has_pen = for pi in 0u64..s.pens.len() {
         if !s.pens[pi].is_empty() { break true }
     } else {
         false
     }
-    let has_query = has_doc && !s.find_query.is_empty()
+    let has_query = source_visible && !s.find_query.is_empty()
     let has_macro = !s.macro_last_lua.is_empty() && !s.macro_recording
-    let can_fold = has_doc && s.settings.code_folding
+    let can_fold = source_visible && s.settings.code_folding
     let has_folds = can_fold && !s.tabs[s.active_tab].fold_ranges.is_empty()
     let has_folded = can_fold && !s.tabs[s.active_tab].folded_starts.is_empty()
     let has_ws = !s.workspace.root_path.is_empty()
     let can_check_updates = bloodpad.model.has_embedded_update_keys() && !(s.update_status is .Checking { .. }) && !(s.update_status is .Staging { .. })
-    let can_diff_saved = has_doc && has_file && !is_paged && s.tabs[s.active_tab].buf.total_bytes <= bloodpad.diff_git.DIFF_MAX_BYTES
+    let can_diff_saved = is_text_doc && has_file && !is_paged && s.tabs[s.active_tab].buf.total_bytes <= bloodpad.diff_git.DIFF_MAX_BYTES
     let can_diff_git = can_diff_saved && s.tabs[s.active_tab].git.in_repo && s.tabs[s.active_tab].git.has_head_blob
-    let can_hunk_nav = (is_diff && !s.diff_doc.hunk_row_starts.is_empty()) || (!is_diff && has_doc && !s.tabs[s.active_tab].git.gutter_spans.is_empty())
+    let can_hunk_nav = (is_diff && !s.diff_doc.hunk_row_starts.is_empty()) || (!is_diff && is_text_doc && !s.tabs[s.active_tab].git.gutter_spans.is_empty())
     let can_copy_patch = is_diff && !s.diff_doc.is_binary && !s.diff_doc.too_large && s.diff_doc.has_exact_diff
     match tag {
         // App-level & global preferences — always enabled
@@ -213,16 +289,26 @@ pub fn is_menu_tag_enabled(s: bloodpad.model.EditorState, tag: u32) -> bool {
         12u32 => !s.closed_tabs.is_empty()
         19u32 => s.tabs.len() > 1u64
         181u32 => has_ws
-        // File-backed document required
-        16u32 | 17u32 | 158u32 | 169u32 => has_file
-        // Save requires non-read-only open doc (Save As always available for any open doc)
+        // Tab-level actions valid for ALL open tabs (including binary `Image` tabs!)
+        18u32 | 20u32 | 168u32 => has_doc
+        // File-backed actions valid for ALL file-backed tabs (including binary `Image` tabs!)
+        16u32 | 17u32 | 169u32 => has_file
+        // File-backed text-only action (Live Tail -f)
+        158u32 => has_file && is_text_doc
+        // Rich Preview actions (tags 193..197 & submenu 537)
+        193u32 | 194u32 => can_preview
+        195u32 | 196u32 | 197u32 => is_media_preview
+        537u32 => can_preview || is_media_preview
+        // Save requires editable open text doc; Save As requires open text doc; Save All requires any open text tab
         13u32 => can_save
-        // Undo / Redo require non-empty stacks
+        14u32 => is_text_doc
+        15u32 => any_text_tab
+        // Undo / Redo require non-empty stacks & visible source editor
         30u32 => has_undo
         31u32 => has_redo
         // Selection-dependent Edit commands (`Cut`, `Copy`, `Convert Case` items & submenu)
         32u32 => can_edit && has_sel
-        33u32 => has_doc && has_sel
+        33u32 => source_visible && has_sel
         t if (t >= 130u32 && t <= 133u32) || t == 530u32 => can_edit_mem && has_sel
         // Line movement boundaries
         37u32 => can_move_up
@@ -232,30 +318,32 @@ pub fn is_menu_tag_enabled(s: bloodpad.model.EditorState, tag: u32) -> bool {
         160u32 => has_extra
         55u32 | 56u32 | 57u32 | 143u32 => has_bms
         144u32 | 145u32 | 146u32 => can_edit_mem && has_bms
-        65u32 => has_doc && has_pen
+        65u32 => source_visible && has_pen
         72u32 | 73u32 | 149u32 => has_query
-        163u32 | 164u32 => has_doc && s.split_open
+        163u32 | 164u32 => source_visible && s.split_open
         172u32 => s.macro_recording || can_edit_mem
         173u32 | 174u32 => can_edit_mem && has_macro
         175u32 | 176u32 => has_macro
         177u32 => can_edit_mem && has_text
-        // Line Operations & Trim & EOL conversion (require in-memory editable doc)
+        // Line Operations & Trim & EOL conversion (require in-memory editable visible text doc)
         42u32 => can_edit_mem && has_text
         44u32 | 45u32 => can_edit_mem
         43u32 | 531u32 => can_edit_mem && multi_line
         t if t >= 134u32 && t <= 142u32 => can_edit_mem && multi_line
-        // Other mutating document edits (require open editable tab)
+        // Other mutating document edits (require open editable visible text tab)
         34u32 | 35u32 | 36u32 | 39u32 | 40u32 | 41u32 => can_edit
-        // Code folding (requires open doc AND settings.code_folding enabled AND relevant ranges)
+        // Code folding (requires visible text doc AND settings.code_folding enabled AND relevant ranges)
         151u32 | 535u32 => can_fold
         152u32 | 154u32 | 155u32 | 156u32 | 157u32 => has_folds
         153u32 => has_folded
-        // Open document required (read or doc-level action)
-        14u32 | 15u32 | 18u32 | 20u32 | 89u32 | 147u32 | 159u32 | 161u32 | 162u32 | 165u32 | 166u32 | 167u32 | 168u32 | 170u32 | 178u32 | 179u32 | 532u32 | 533u32 | 534u32 => has_doc
-        51u32 | 52u32 | 53u32 | 54u32 => has_doc
-        t if t >= 60u32 && t <= 64u32 => has_doc
-        70u32 | 71u32 | 74u32 | 75u32 | 76u32 | 77u32 | 78u32 => has_doc
-        t if t >= 200u32 && t <= 455u32 => has_doc
+        // Text-document metadata / view actions (valid even in Full Markdown/SVG preview)
+        165u32 | 166u32 | 167u32 | 179u32 => is_text_doc
+        t if t >= 200u32 && t <= 455u32 => is_text_doc
+        // Source-editor surface actions (disabled on binary Image tabs AND in `.Full` preview mode!)
+        89u32 | 147u32 | 159u32 | 161u32 | 162u32 | 170u32 | 178u32 | 532u32 | 533u32 | 534u32 => source_visible
+        51u32 | 52u32 | 53u32 | 54u32 => source_visible
+        t if t >= 60u32 && t <= 64u32 => source_visible
+        70u32 | 71u32 | 74u32 | 75u32 | 76u32 | 77u32 | 78u32 => source_visible
         _ => false
     }
 }
@@ -408,6 +496,11 @@ pub fn map_macos_menu_cmd(cmd: u32, s: bloodpad.model.EditorState) -> Option<blo
         190u32 => .Some(.ToggleGitGutter)
         191u32 => .Some(.CopyUnifiedDiffPatch)
         192u32 => .Some(.CloseDiffView)
+        193u32 => .Some(.ToggleMarkdownPreview)
+        194u32 => .Some(.SetPreviewLayout { layout: .Full })
+        195u32 => .Some(.PreviewZoomFit)
+        196u32 => .Some(.PreviewZoomReset)
+        197u32 => .Some(.CyclePreviewBackdrop)
         c if c >= 200u32 && c <= 455u32 => .Some(.SelectGrammar { idx: (c - 200u32).to_u64() })
         c if c >= 500u32 && c <= 511u32 => {
             let ri = (c - 500u32).to_u64()
@@ -476,8 +569,16 @@ priv fn sync_macos_menu_checks(s: bloodpad.model.EditorState) needs { MacMenuSys
     MacMenuSys.set_check(188u32, if s.diff_ignore_ws { 1u32 } else { 0u32 })
     MacMenuSys.set_check(189u32, if s.diff_changes_only { 1u32 } else { 0u32 })
     MacMenuSys.set_check(190u32, if s.settings.show_git_gutter { 1u32 } else { 0u32 })
+    let can_prev_chk = has_doc_chk && bloodpad.state.can_preview_tab(s.tabs[s.active_tab], s.grammars.view_of())
+    let is_media_chk = has_doc_chk && bloodpad.state.is_media_preview_active(s.tabs[s.active_tab])
+    let prev_open = can_prev_chk && !(s.tabs[s.active_tab].preview.preview_layout is .Off)
+    let prev_full = can_prev_chk && (s.tabs[s.active_tab].preview.preview_layout is .Full)
+    let prev_fit = is_media_chk && s.tabs[s.active_tab].preview.preview_fit
+    MacMenuSys.set_check(193u32, if prev_open { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(194u32, if prev_full { 1u32 } else { 0u32 })
+    MacMenuSys.set_check(195u32, if prev_fit { 1u32 } else { 0u32 })
     // Synchronize enabled/disabled state for every document-dependent menu item & submenu
-    for t in 1u32..=192u32 {
+    for t in 1u32..=197u32 {
         MacMenuSys.set_enabled(t, if is_menu_tag_enabled(s, t) { 1u32 } else { 0u32 })
     }
     let lang_end: u32 = 200u32 + s.grammars.len().to_u32()
@@ -487,7 +588,7 @@ priv fn sync_macos_menu_checks(s: bloodpad.model.EditorState) needs { MacMenuSys
         MacMenuSys.set_enabled(lt, if is_menu_tag_enabled(s, lt) { 1u32 } else { 0u32 })
         MacMenuSys.set_check(lt, if has_doc_chk && lt == active_g_tag { 1u32 } else { 0u32 })
     }
-    for st in 530u32..=536u32 {
+    for st in 530u32..=537u32 {
         MacMenuSys.set_enabled(st, if is_menu_tag_enabled(s, st) { 1u32 } else { 0u32 })
     }
     MacMenuSys.set_check(80u32, if s.word_wrap { 1u32 } else { 0u32 })

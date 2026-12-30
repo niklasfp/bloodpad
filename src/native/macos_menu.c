@@ -507,6 +507,15 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     bp_add_item(split_menu, "Synchronize Horizontal Scroll", "", 0UL, 164u);
     bp_attach_submenu_tagged(view_menu, "Split View", split_menu, 534u);
     bp_add_sep(view_menu);
+    id preview_menu = bp_make_menu("Rich Preview");
+    bp_add_item(preview_menu, "Toggle Markdown / SVG Preview", "v", BP_MOD_COMMAND | BP_MOD_SHIFT, 193u);
+    bp_add_item(preview_menu, "Preview: Full View", "", 0UL, 194u);
+    bp_add_sep(preview_menu);
+    bp_add_item(preview_menu, "Preview: Fit to Window", "", 0UL, 195u);
+    bp_add_item(preview_menu, "Preview: Actual Size (100%)", "", 0UL, 196u);
+    bp_add_item(preview_menu, "Preview: Cycle Background", "", 0UL, 197u);
+    bp_attach_submenu_tagged(view_menu, "Rich Preview", preview_menu, 537u);
+    bp_add_sep(view_menu);
     id fold_menu = bp_make_menu("Code Folding");
     bp_add_item(fold_menu, "Toggle Fold at Line", "[", BP_MOD_COMMAND | BP_MOD_OPTION, 151u);
     bp_add_sep(fold_menu);

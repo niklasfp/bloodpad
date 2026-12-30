@@ -1,0 +1,387 @@
+/// Pure-Blood unit tests for `bloodpad.preview` (`pkg/md` EventStream + Bookmark replay,
+/// `pkg/svg` rasterizer & feature detection, `pkg/image` 8-bit/16-bit/TGA 1.0 & 2.0/TIFF/GIF decoders).
+namespace bloodpad.preview_tests
+
+priv fn make_test_rgba_image(w: u32, h: u32) -> image.Image {
+    let px = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4u64, 0u8)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let off = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+            px[off] = ((x * 23u32) % 256u32).to_u8()
+            px[off + 1u64] = ((y * 37u32) % 256u32).to_u8()
+            px[off + 2u64] = 180u8
+            px[off + 3u64] = if x == 0u32 && y == 0u32 { 128u8 } else { 255u8 }
+        }
+    }
+    image.Image { w, h, pixels: move px }
+}
+
+priv fn make_test_image16(w: u32, h: u32, color: image.ColorType) -> image.Image16 {
+    let ch = color.channels().to_u64()
+    let samples = Vec.filled<u16>(w.to_u64() * h.to_u64() * ch, 0u16)
+    for i in 0u64..(w.to_u64() * h.to_u64()) {
+        for c in 0u64..ch {
+            let val = ((i * 1024u64 + c * 8192u64) % 65536u64).to_u16()
+            samples[i * ch + c] = if c == 3u64 { 65535u16 } else { val }
+        }
+    }
+    image.Image16 { width: w, height: h, color, samples: move samples }
+}
+
+/// Minimal valid 2-frame animated GIF89a (1x1 canvas, 2 frames with 50ms & 80ms delays).
+priv fn make_animated_2frame_gif() -> Vec<u8> {
+    [
+        // Header: GIF89a
+        0x47u8, 0x49u8, 0x46u8, 0x38u8, 0x39u8, 0x61u8,
+        // Logical Screen Descriptor: 1x1, GCT flag (2 entries), bg=0, aspect=0
+        0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x80u8, 0x00u8, 0x00u8,
+        // Global Color Table: index 0 = red, index 1 = blue
+        0xFFu8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0xFFu8,
+        // Frame 1 Graphic Control Extension (delay = 5 * 10ms = 50ms)
+        0x21u8, 0xF9u8, 0x04u8, 0x00u8, 0x05u8, 0x00u8, 0x00u8, 0x00u8,
+        // Frame 1 Image Descriptor: (0,0) 1x1
+        0x2Cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8,
+        // LZW min code size = 2; codes (3-bit): clear(4), 0, eoi(5) -> 0x44, 0x01
+        0x02u8, 0x02u8, 0x44u8, 0x01u8, 0x00u8,
+        // Frame 2 Graphic Control Extension (delay = 8 * 10ms = 80ms)
+        0x21u8, 0xF9u8, 0x04u8, 0x00u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8,
+        // Frame 2 Image Descriptor: (0,0) 1x1
+        0x2Cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8,
+        // LZW min code size = 2; codes (3-bit): clear(4), 1, eoi(5) -> 0x4C, 0x01
+        0x02u8, 0x02u8, 0x4Cu8, 0x01u8, 0x00u8,
+        // Trailer
+        0x3Bu8,
+    ]
+}
+
+test "markdown parser handles GFM headings, tasks, tables, code highlighting, and source offsets" {
+    let md_src = "# Overview\n\nParagraph with **bold**, *italic*, ~~strike~~, `code`, and [link](https://example.com).\n\n- [x] Done item\n- [ ] Todo item\n\n> Quoted line\n\n| Name | Align | Value |\n| :--- | :---: | ---: |\n| Alpha | Mid | 42 |\n\n```blood\npub fn add(a: u64, b: u64) -> u64 { a + b }\n```\n\n---\n\n![Logo](images/logo.png)\n"
+    let buf = bloodpad.buffer.TextBuffer.from_str(md_src)
+    let grammars = bloodpad.textmate.builtin_grammars()
+    let doc = bloodpad.preview.parse_markdown_doc(buf, grammars.view_of(), 524_288u64)
+
+    assert !doc.truncated
+    assert doc.blocks.len() >= 8u64
+    assert doc.local_images.len() == 1u64
+    assert doc.local_images[0] == "images/logo.png"
+
+    let saw_h1 = false
+    let saw_task_checked = false
+    let saw_task_unchecked = false
+    let saw_quote = false
+    let saw_table = false
+    let saw_code_hl = false
+    let saw_hr = false
+    let saw_img = false
+
+    for i in 0u64..doc.blocks.len() {
+        match doc.blocks[i] {
+            .Heading { level, src_line, runs, .. } => {
+                if level == 1u64 {
+                    saw_h1 = true
+                    assert src_line == 0u64
+                    assert runs.len() == 1u64 && runs[0].text == "Overview"
+                }
+            }
+            .ListItem { task, .. } => {
+                if task is .Checked { saw_task_checked = true }
+                if task is .Unchecked { saw_task_unchecked = true }
+            }
+            .BlockQuote { blocks, .. } => {
+                saw_quote = !blocks.is_empty()
+            }
+            .Table { headers, aligns, rows, .. } => {
+                saw_table = true
+                assert headers.len() == 3u64
+                assert aligns.len() == 3u64
+                assert aligns[0] is .Left
+                assert aligns[1] is .Center
+                assert aligns[2] is .Right
+                assert rows.len() == 1u64
+                assert rows[0].len() == 3u64
+            }
+            .CodeBlock { lang, hl_lines, src_line, .. } => {
+                assert lang == "blood"
+                assert src_line > 10u64
+                assert hl_lines.len() == 1u64
+                assert !hl_lines[0].spans.is_empty()
+                saw_code_hl = true
+            }
+            .HorizontalRule { .. } => { saw_hr = true }
+            .ImageBlock { dest, alt, .. } => {
+                assert dest == "images/logo.png"
+                assert alt == "Logo"
+                saw_img = true
+            }
+            _ => {}
+        }
+    }
+    assert saw_h1 && saw_task_checked && saw_task_unchecked && saw_quote && saw_table && saw_code_hl && saw_hr && saw_img
+}
+
+test "markdown EventStream uses Bookmark index/rewind on >64 KiB forward-referenced document" {
+    let b = std.bytes.Bytes.with_capacity(90_000u64)
+    b.push_str("# Forward Reference Benchmark\n\nSee the [forward reference][target-ref] defined at the very end.\n\n")
+    // Append > 72 KiB of prose paragraphs so deferral exceeds the 64 KiB bookmark threshold.
+    for i in 0u64..1100u64 {
+        b.push_str("Paragraph line $i with plenty of Markdown text to exceed sixty-four kilobytes before the link definition.\n\n")
+    }
+    b.push_str("[target-ref]: https://blood-lang.org/docs\n")
+    let big_md = b.to_str()?
+    assert big_md.len() > 75_000u64
+
+    let buf = bloodpad.buffer.TextBuffer.from_str(big_md)
+    let gs: Vec<bloodpad.textmate.TmGrammar> = []
+    let doc = bloodpad.preview.parse_markdown_doc(buf, gs.view_of(), 524_288u64)
+    assert doc.used_bookmark_index
+    assert !doc.truncated
+
+    let resolved_link = false
+    for bi in 0u64..doc.blocks.len() {
+        if doc.blocks[bi] is .Paragraph { runs, .. } {
+            for ri in 0u64..runs.len() {
+                if runs[ri].kind is .Link && runs[ri].href == "https://blood-lang.org/docs" {
+                    resolved_link = true
+                }
+            }
+        }
+    }
+    assert resolved_link
+}
+
+test "markdown local image path security rejects remote, absolute, and traversal paths" {
+    assert bloodpad.preview.is_safe_relative_local_image("assets/logo.png")
+    assert bloodpad.preview.is_safe_relative_local_image("./diagram.svg")
+    assert !bloodpad.preview.is_safe_relative_local_image("https://example.com/a.png")
+    assert !bloodpad.preview.is_safe_relative_local_image("http://example.com/a.png")
+    assert !bloodpad.preview.is_safe_relative_local_image("file:///etc/passwd")
+    assert !bloodpad.preview.is_safe_relative_local_image("/etc/passwd")
+    assert !bloodpad.preview.is_safe_relative_local_image("../secret.png")
+    assert !bloodpad.preview.is_safe_relative_local_image("sub/../../secret.png")
+    assert !bloodpad.preview.is_safe_relative_local_image("C:\\Windows\\win.ini")
+}
+
+test "raster decoder round-trips PNG, JPEG, WebP, BMP, QOI, PPM, TGA 2.0, TGA 1.0 footerless, and TIFF" {
+    let base = make_test_rgba_image(16u32, 12u32)
+
+    // PNG 8-bit
+    let png_b = image.png_encode(image.Image { w: base.w, h: base.h, pixels: base.pixels.clone() })?
+    let dec_png = bloodpad.preview.decode_raster_bytes(png_b.view_of(), "a.png", 4096u32)
+    assert dec_png.meta.error.is_empty()
+    assert dec_png.meta.src_w == 16u32 && dec_png.meta.src_h == 12u32
+    assert dec_png.texture.is_some()
+    assert dec_png.meta.kind is .Raster { format: .Png, bit_depth: 8u8, .. }
+
+    // JPEG
+    let jpg_b = image.jpeg_encode(image.Image { w: base.w, h: base.h, pixels: base.pixels.clone() }, 85u32)?
+    let dec_jpg = bloodpad.preview.decode_raster_bytes(jpg_b.view_of(), "a.jpg", 4096u32)
+    assert dec_jpg.meta.error.is_empty()
+    assert dec_jpg.meta.src_w == 16u32 && dec_jpg.meta.src_h == 12u32
+    assert dec_jpg.meta.kind is .Raster { format: .Jpeg, .. }
+
+    // WebP
+    let webp_b = image.webp_encode(base)?
+    let dec_webp = bloodpad.preview.decode_raster_bytes(webp_b.view_of(), "a.webp", 4096u32)
+    assert dec_webp.meta.error.is_empty()
+    assert dec_webp.meta.kind is .Raster { format: .Webp, .. }
+
+    // BMP
+    let bmp_b = image.bmp_encode(base)?
+    let dec_bmp = bloodpad.preview.decode_raster_bytes(bmp_b.view_of(), "a.bmp", 4096u32)
+    assert dec_bmp.meta.error.is_empty()
+    assert dec_bmp.meta.kind is .Raster { format: .Bmp, .. }
+
+    // QOI
+    let qoi_b = image.qoi_encode(base)?
+    let dec_qoi = bloodpad.preview.decode_raster_bytes(qoi_b.view_of(), "a.qoi", 4096u32)
+    assert dec_qoi.meta.error.is_empty()
+    assert dec_qoi.meta.kind is .Raster { format: .Qoi, .. }
+
+    // PPM
+    let ppm_b = image.ppm_encode(base)?
+    let dec_ppm = bloodpad.preview.decode_raster_bytes(ppm_b.view_of(), "a.ppm", 4096u32)
+    assert dec_ppm.meta.error.is_empty()
+    assert dec_ppm.meta.kind is .Raster { format: .Ppm, .. }
+
+    // TGA 2.0 (with 26-byte footer)
+    let tga2_b = image.tga_encode(base, image.TgaEncodeOptions {})?
+    let dec_tga2 = bloodpad.preview.decode_raster_bytes(tga2_b.view_of(), "a.tga", 4096u32)
+    assert dec_tga2.meta.error.is_empty()
+    assert dec_tga2.meta.kind is .Raster { format: .Tga, .. }
+
+    // TGA 1.0 footerless fallback (strip trailing 26-byte TRUEVISION-XFILE footer)
+    assert tga2_b.len() > 26u64
+    let tga1_b = tga2_b.slice(0u64, tga2_b.len() - 26u64)
+    let dec_tga1 = bloodpad.preview.decode_raster_bytes(tga1_b.view_of(), "legacy.tga", 4096u32)
+    assert dec_tga1.meta.error.is_empty()
+    assert dec_tga1.meta.src_w == 16u32 && dec_tga1.meta.src_h == 12u32
+    assert dec_tga1.meta.kind is .Raster { format: .Tga, .. }
+
+    // TIFF 8-bit
+    let tiff8_b = image.tiff_encode(base, .Rgba, image.TiffEncodeOptions {})?
+    let dec_tiff8 = bloodpad.preview.decode_raster_bytes(tiff8_b.view_of(), "a.tiff", 4096u32)
+    assert dec_tiff8.meta.error.is_empty()
+    assert dec_tiff8.meta.kind is .Raster { format: .Tiff, bit_depth: 8u8, .. }
+}
+
+test "raster decoder handles 16-bit PNG & TIFF via Image16, animated GIF frames, downscaling, and corrupt input" {
+    // 16-bit PNG
+    let p16 = make_test_image16(12u32, 10u32, .Rgba)
+    let png16_b = image.png_encode_16(p16)?
+    let dec_p16 = bloodpad.preview.decode_raster_bytes(png16_b.view_of(), "hdr.png", 4096u32)
+    assert dec_p16.meta.error.is_empty()
+    assert dec_p16.meta.src_w == 12u32 && dec_p16.meta.src_h == 10u32
+    assert dec_p16.meta.kind is .Raster { format: .Png, bit_depth: 16u8, .. }
+    if dec_p16.meta.kind is .Raster { color_type, .. } {
+        assert color_type == "RGBA16"
+    }
+
+    // 16-bit TIFF (Gray16)
+    let g16 = make_test_image16(14u32, 8u32, .Gray)
+    let tiff16_b = image.tiff_encode_16(g16, image.TiffEncodeOptions {})?
+    let dec_t16 = bloodpad.preview.decode_raster_bytes(tiff16_b.view_of(), "depth.tiff", 4096u32)
+    assert dec_t16.meta.error.is_empty()
+    assert dec_t16.meta.kind is .Raster { format: .Tiff, bit_depth: 16u8, .. }
+    if dec_t16.meta.kind is .Raster { color_type, .. } {
+        assert color_type == "Gray16"
+    }
+
+    // Animated 2-frame GIF + frame stepping
+    let gif_b = make_animated_2frame_gif()
+    let dec_gif = bloodpad.preview.decode_raster_bytes(gif_b.view_of(), "anim.gif", 4096u32)
+    assert dec_gif.meta.error.is_empty()
+    assert dec_gif.meta.kind is .Raster { format: .Gif, is_animated: true, frame_count: 2u64, .. }
+    assert dec_gif.meta.gif_playing
+    let fr1 = bloodpad.preview.decode_gif_frame(gif_b.view_of(), 1u64, 4096u32)
+    assert fr1.is_some()
+    if fr1 is .Some((tex, delay_ms)) {
+        assert tex.w == 1u32 && tex.h == 1u32
+        assert delay_ms == 80u32
+    }
+
+    // Downscaling cap preserves original src_w x src_h while capping texture edge
+    let big = make_test_rgba_image(64u32, 32u32)
+    let big_png = image.png_encode(big)?
+    let dec_cap = bloodpad.preview.decode_raster_bytes(big_png.view_of(), "wide.png", 16u32)
+    assert dec_cap.meta.error.is_empty()
+    assert dec_cap.meta.src_w == 64u32 && dec_cap.meta.src_h == 32u32
+    assert dec_cap.meta.tex_w == 16u32 && dec_cap.meta.tex_h == 8u32
+
+    // Corrupt bytes never crash and produce a diagnostic error message
+    let bad: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0x00u8]
+    let dec_bad = bloodpad.preview.decode_raster_bytes(bad.view_of(), "corrupt.png", 4096u32)
+    assert !dec_bad.meta.error.is_empty()
+    assert dec_bad.texture.is_none()
+}
+
+test "SVG rasterizer handles zoom scaling, unsupported SVG 1.1 notices, and invalid XML gracefully" {
+    let svg_src = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"50\" viewBox=\"0 0 100 50\"><rect width=\"100\" height=\"50\" fill=\"#f43f5e\"/><text x=\"10\" y=\"20\">Hi</text><filter id=\"f\"/></svg>"
+    let bytes = std.bytes.of_str(svg_src)
+
+    let d100 = bloodpad.preview.rasterize_svg_bytes(bytes.view_of(), 100u64, 1.0, 2048u32)
+    assert d100.meta.error.is_empty()
+    assert d100.meta.src_w == 100u32 && d100.meta.src_h == 50u32
+    assert d100.meta.tex_w == 100u32 && d100.meta.tex_h == 50u32
+    assert d100.texture.is_some()
+    assert d100.meta.kind is .Svg { has_unsupported_features: true, .. }
+    if d100.meta.kind is .Svg { unsupported_hint, .. } {
+        assert unsupported_hint.contains("<text>")
+        assert unsupported_hint.contains("<filter>")
+    }
+
+    // 200% zoom at 2x DPR scales target rasterization cleanly
+    let d200 = bloodpad.preview.rasterize_svg_bytes(bytes.view_of(), 200u64, 2.0, 2048u32)
+    assert d200.meta.error.is_empty()
+    assert d200.meta.tex_w == 400u32 && d200.meta.tex_h == 200u32
+
+    // Invalid XML produces graceful error without panicking
+    let bad_svg = std.bytes.of_str("not xml at all")
+    let dbad = bloodpad.preview.rasterize_svg_bytes(bad_svg.view_of(), 100u64, 1.0, 2048u32)
+    assert !dbad.meta.error.is_empty()
+    assert dbad.texture.is_none()
+}
+
+test "large edited Markdown piece table parses in linear time with exact post-edit line mapping and anchor/truncation metadata" {
+    let grammars = bloodpad.textmate.builtin_grammars()
+
+    // Build a ~150 KiB Markdown document with 500 sections (~5,000 lines)
+    let sb = std.bytes.Bytes.with_capacity(220_000u64)
+    sb.push_str("# Document Top\n\nIntro paragraph.\n\n")
+    for i in 0u64..500u64 {
+        sb.push_str("## Section Heading $i\n\nParagraph text for section $i with **bold** and `code` tokens to make the piece table realistic.\n\n- Item A for $i\n- Item B for $i\n\n```blood\nfn sec_$i() -> u64 { $i }\n```\n\n")
+    }
+    let raw_md = sb.to_str()?
+    assert raw_md.len() > 80_000u64
+
+    let buf = bloodpad.buffer.TextBuffer.from_str(raw_md)
+    // Apply 2,000 scattered edits across the piece table (fragmenting pieces across top, middle, and bottom)
+    // — any return to quadratic per-event `offset_to_line_col` scanning would take many seconds!
+    buf.insert_str(0u64, "# Inserted Banner\n\nLine 3\nLine 4\n\n", 0u64, 0u64)
+    for ei in 0u64..2000u64 {
+        let off = (ei * 37u64) % (if buf.total_bytes > 64u64 { buf.total_bytes - 32u64 } else { 1u64 })
+        // Insert single ASCII chars or newlines at scattered offsets without corrupting `# Inserted Banner`
+        let safe_off = if off < 40u64 { 40u64 + (ei % 20u64) } else { off }
+        let piece = if (ei % 11u64) == 0u64 { "\n" } else { " " }
+        buf.insert_str(safe_off, piece, safe_off, safe_off)
+    }
+    let t0 = std.perf.now_ns()
+    let doc = bloodpad.preview.parse_markdown_doc(buf, grammars.view_of(), bloodpad.preview.MAX_PREVIEW_MARKDOWN_BYTES)
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    assert elapsed_ms < 500u64
+    assert doc.blocks.len() > 1000u64
+
+    // Verify exact post-edit src_line accuracy across early, quarter, middle, three-quarter, and late blocks
+    let bn = doc.blocks.len()
+    let check_indices: [u64; 7] = [0u64, 1u64, 2u64, bn / 4u64, bn / 2u64, (bn * 3u64) / 4u64, bn - 1u64]
+    for ci in 0u64..7u64 {
+        let b = doc.blocks[check_indices[ci]]
+        let (src_start, src_line): (u64, u64) = match b {
+            .Heading { src_start, src_line, .. } => (src_start, src_line)
+            .Paragraph { src_start, src_line, .. } => (src_start, src_line)
+            .CodeBlock { src_start, src_line, .. } => (src_start, src_line)
+            .BlockQuote { src_start, src_line, .. } => (src_start, src_line)
+            .ListItem { src_start, src_line, .. } => (src_start, src_line)
+            .Table { src_start, src_line, .. } => (src_start, src_line)
+            .HorizontalRule { src_start, src_line } => (src_start, src_line)
+            .ImageBlock { src_start, src_line, .. } => (src_start, src_line)
+            .RawHtmlNotice { src_start, src_line, .. } => (src_start, src_line)
+        }
+        let (expected_ln, _) = buf.offset_to_line_col(src_start)
+        assert src_line == expected_ln
+    }
+
+    // Verify heading anchor lookup (`#inserted-banner`, missing anchor)
+    assert bloodpad.preview.find_heading_line_for_anchor(doc, "#inserted-banner") == .Some(0u64)
+    assert bloodpad.preview.find_heading_line_for_anchor(doc, "#nonexistent-anchor").is_none()
+
+    // Verify CodeBlock.total_lines and Table.total_rows preserve true totals past preview caps
+    let big_b = std.bytes.Bytes.with_capacity(8192u64)
+    big_b.push_str("```blood\n")
+    for li in 0u64..95u64 {
+        big_b.push_str("let v_$li = $li\n")
+    }
+    big_b.push_str("```\n\n| K | V |\n| - | - |\n")
+    for ri in 0u64..72u64 {
+        big_b.push_str("| row_$ri | $ri |\n")
+    }
+    let big_src = big_b.to_str()?
+    let big_buf = bloodpad.buffer.TextBuffer.from_str(big_src)
+    let big_doc = bloodpad.preview.parse_markdown_doc(big_buf, grammars.view_of(), bloodpad.preview.MAX_PREVIEW_MARKDOWN_BYTES)
+    let saw_code = false
+    let saw_tbl = false
+    for bi in 0u64..big_doc.blocks.len() {
+        match big_doc.blocks[bi] {
+            .CodeBlock { total_lines, .. } => {
+                assert total_lines == 95u64
+                saw_code = true
+            }
+            .Table { total_rows, .. } => {
+                assert total_rows == 72u64
+                saw_tbl = true
+            }
+            _ => {}
+        }
+    }
+    assert saw_code && saw_tbl
+}

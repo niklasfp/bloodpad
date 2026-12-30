@@ -777,6 +777,8 @@ pub struct PersistedTabSession {
     pub scroll_line: u64 = 0u64
     pub scroll_col: u64 = 0u64
     pub bookmarks: Vec<u64> = []
+    pub tab_kind: str = "text"
+    pub preview_layout: str = "off"
 }
 
 /// Top-level persisted workspace session written atomically to `$CONFIG/bloodpad/session.json`.
@@ -806,8 +808,10 @@ pub fn save_session_to_dir(s: bloodpad.model.EditorState, base_dir: str) -> bool
             "text.plain"
         }
         let backup_name = ""
-        // Never copy paged large files; only persist unsaved untitled tabs or dirty in-memory buffers.
-        if !tab.buf.is_paged() && (tab.path.is_empty() || tab.buf.dirty) {
+        let is_image_tab = tab.preview.kind is .Image
+        // Never write `.bak` scratchpads for binary image tabs or paged large files;
+        // only persist unsaved untitled text/SVG tabs or dirty in-memory buffers.
+        if !is_image_tab && !tab.buf.is_paged() && (tab.path.is_empty() || tab.buf.dirty) {
             let bname = "tab_${tab.id}.bak"
             let bpath = std.path.join(backup_dir, bname)
             let raw = tab.buf.read_range_cached(0u64, tab.buf.total_bytes)
@@ -822,12 +826,22 @@ pub fn save_session_to_dir(s: bloodpad.model.EditorState, base_dir: str) -> bool
                 kept_backups.push(move bname)
             }
         }
+        let kind_str = match tab.preview.kind {
+            .Text => "text"
+            .Svg => "svg"
+            .Image => "image"
+        }
+        let layout_str = match tab.preview.preview_layout {
+            .Off => "off"
+            .Split => "split"
+            .Full => "full"
+        }
         persisted_tabs.push(PersistedTabSession {
             id: tab.id
             title: tab.title.clone()
             path: tab.path.clone()
             backup_file: move backup_name
-            dirty: tab.buf.dirty
+            dirty: if is_image_tab { false } else { tab.buf.dirty }
             grammar_scope: move scope
             eol: tab.buf.eol.label()
             cursor: tab.cursor
@@ -835,6 +849,8 @@ pub fn save_session_to_dir(s: bloodpad.model.EditorState, base_dir: str) -> bool
             scroll_line: tab.scroll_line
             scroll_col: tab.scroll_col
             bookmarks: tab.bookmarks.clone()
+            tab_kind: kind_str
+            preview_layout: layout_str
         })
     }
 
@@ -926,9 +942,41 @@ pub fn restore_session_from_dir(
     let threshold = s.settings.paged_threshold_mb * 1_048_576u64
     let restored: Vec<bloodpad.model.TabDoc> = Vec.with_capacity(ps.tabs.len())
     let max_id: u64 = 0u64
+    let restored_active: Option<u64> = .None
+    let active_fallback: u64 = 0u64
 
     for ti in 0u64..ps.tabs.len() {
         let ts = ps.tabs[ti]
+        let tid = if ts.id > 0u64 { ts.id } else { max_id + 1u64 }
+        if tid > max_id { max_id = tid }
+
+        // Restore raster Image tabs directly from disk without decoding binary bytes as UTF-8 text.
+        if ts.tab_kind == "image" || (!ts.path.is_empty() && bloodpad.preview.is_raster_image_path(ts.path)) {
+            let exists_ok = if ts.path.is_empty() {
+                false
+            } else {
+                try { std.sys.Fs.exists(ts.path)? } catch { std.sys.IoError { .. } => false }
+            }
+            if !exists_ok { continue }
+            let dec = bloodpad.preview.decode_raster_file(ts.path, bloodpad.preview.MAX_PREVIEW_TEX_EDGE)
+            let plain_g = if s.grammars.len() > 0u64 { s.grammars.len() - 1u64 } else { 0u64 }
+            let tab = bloodpad.state.make_tab(tid, ts.title, ts.path, bloodpad.buffer.TextBuffer.empty(), plain_g)
+            tab.read_only = true
+            tab.preview.kind = .Image
+            tab.preview.preview_layout = .Full
+            tab.preview.preview_fit = true
+            tab.preview.preview_zoom_pct = 100u64
+            tab.preview.media_meta = .Some(move dec.meta)
+            tab.preview.pending_rgba = move dec.texture
+            tab.preview.gpu_image_rev = 1u64
+            tab.disk_stamp = bloodpad.watch.stat_file(ts.path)
+            let new_idx = restored.len()
+            if ti == ps.active_tab { restored_active = .Some(new_idx) }
+            if ti <= ps.active_tab { active_fallback = new_idx }
+            restored.push(move tab)
+            continue
+        }
+
         let buf_opt: Option<bloodpad.buffer.TextBuffer> = .None
         if !ts.backup_file.is_empty() {
             let bpath = std.path.join(backup_dir, ts.backup_file)
@@ -972,8 +1020,6 @@ pub fn restore_session_from_dir(
         }
         let resolved_g = g_idx ?? bloodpad.textmate.detect_grammar_index(s.grammars.view_of(), ts.title)
 
-        let tid = if ts.id > 0u64 { ts.id } else { max_id + 1u64 }
-        if tid > max_id { max_id = tid }
         let tab = bloodpad.state.make_tab(tid, ts.title.clone(), ts.path.clone(), move buf, resolved_g)
         let max_off = tab.buf.total_bytes
         tab.cursor = if ts.cursor <= max_off { ts.cursor } else { max_off }
@@ -988,12 +1034,45 @@ pub fn restore_session_from_dir(
         }
         tab.bookmarks = move bms
         tab.needs_prefetch = tab.buf.is_paged()
+        let saved_layout: bloodpad.model.PreviewLayout = if ts.preview_layout == "full" {
+            .Full
+        } else if ts.preview_layout == "split" {
+            .Split
+        } else {
+            .Off
+        }
+        if ts.tab_kind == "svg" || bloodpad.preview.is_svg_path(ts.title) || bloodpad.preview.is_svg_path(ts.path) {
+            tab.preview.kind = .Svg
+            tab.preview.preview_layout = saved_layout
+            if !(saved_layout is .Off) {
+                if tab.buf.total_bytes > bloodpad.preview.MAX_SVG_FILE_BYTES {
+                    tab.preview.media_meta = .Some(bloodpad.preview.svg_size_limit_meta(tab.buf.total_bytes))
+                } else {
+                    let raw_svg = tab.buf.read_range_cached(0u64, tab.buf.total_bytes)
+                    let dec = bloodpad.preview.rasterize_svg_bytes(raw_svg.view_of(), 100u64, 2.0, 2048u32)
+                    tab.preview.media_meta = .Some(move dec.meta)
+                    tab.preview.pending_rgba = move dec.texture
+                }
+                tab.preview.svg_raster_zoom_pct = 100u64
+                tab.preview.svg_raster_rev = tab.buf.rev
+                tab.preview.gpu_image_rev = 1u64
+            }
+        } else if !(saved_layout is .Off) && bloodpad.state.is_markdown_tab(tab, s.grammars.view_of()) {
+            tab.preview.preview_layout = saved_layout
+            let _ = bloodpad.state.refresh_markdown_preview_if_needed(mut tab, s.grammars.view_of())
+        }
+        let new_idx = restored.len()
+        if ti == ps.active_tab { restored_active = .Some(new_idx) }
+        if ti <= ps.active_tab { active_fallback = new_idx }
         restored.push(move tab)
     }
 
     if restored.len() == 0u64 { return false }
     s.tabs = move restored
-    s.active_tab = if ps.active_tab < s.tabs.len() { ps.active_tab } else { 0u64 }
+    s.active_tab = match restored_active {
+        .Some(ai) => ai
+        .None => if active_fallback < s.tabs.len() { active_fallback } else { 0u64 }
+    }
     let min_next = max_id + 1u64
     s.next_tab_id = if ps.next_tab_id > min_next { ps.next_tab_id } else { min_next }
     if !ps.workspace_root.is_empty() {
@@ -1007,6 +1086,7 @@ pub fn restore_session_from_dir(
     }
     s.session_dirty = false
     bloodpad.state.refresh_active_highlights(mut s)
+    bloodpad.state.sync_active_markdown_preview(mut s)
     true
 }
 
@@ -1024,6 +1104,7 @@ pub struct SessionSyncState {
     pub prev_scr: u64 = 0u64
     pub prev_bms: u64 = 0u64
     pub prev_gram: u64 = 0u64
+    pub prev_preview_layout: bloodpad.model.PreviewLayout = bloodpad.model.PreviewLayout.Off
     pub prev_ws_root: str = ""
     pub prev_ws_open: bool = false
     pub discarded: bool = false
@@ -1044,6 +1125,7 @@ pub fn SessionSyncState.capture(s: bloodpad.model.EditorState, now_ns: u64) -> S
         prev_scr: if has_act { s.tabs[act].scroll_line } else { 0u64 }
         prev_bms: if has_act { s.tabs[act].bookmarks.len() } else { 0u64 }
         prev_gram: if has_act { s.tabs[act].grammar_idx } else { 0u64 }
+        prev_preview_layout: if has_act { s.tabs[act].preview.preview_layout } else { .Off }
         prev_ws_root: s.workspace.root_path.clone()
         prev_ws_open: s.workspace.open
         discarded: false
@@ -1070,6 +1152,7 @@ pub fn SessionSyncState.step_in_dir(
     let cur_scr = if has_act { s.tabs[cur_act].scroll_line } else { 0u64 }
     let cur_bms = if has_act { s.tabs[cur_act].bookmarks.len() } else { 0u64 }
     let cur_gram = if has_act { s.tabs[cur_act].grammar_idx } else { 0u64 }
+    let cur_playout: bloodpad.model.PreviewLayout = if has_act { s.tabs[cur_act].preview.preview_layout } else { .Off }
     let cur_ws_root = s.workspace.root_path.clone()
     let cur_ws_open = s.workspace.open
 
@@ -1083,6 +1166,7 @@ pub fn SessionSyncState.step_in_dir(
             || cur_tid != sync.prev_tab_id
             || cur_dirty != sync.prev_dirty
             || cur_gram != sync.prev_gram
+            || cur_playout != sync.prev_preview_layout
             || cur_bms != sync.prev_bms
             || cur_ws_root != sync.prev_ws_root
             || cur_ws_open != sync.prev_ws_open
@@ -1111,6 +1195,7 @@ pub fn SessionSyncState.step_in_dir(
     sync.prev_scr = cur_scr
     sync.prev_bms = cur_bms
     sync.prev_gram = cur_gram
+    sync.prev_preview_layout = cur_playout
     sync.prev_ws_root = move cur_ws_root
     sync.prev_ws_open = cur_ws_open
     saved

@@ -38,25 +38,32 @@ pub fn filter_palette_commands(
     let opt_k = if std.os.macos() { "⌥" } else { "Alt+" }
     let all: Vec<bloodpad.model.PaletteCommand> = []
 
+    let has_doc = !s.tabs.is_empty() && s.active_tab < s.tabs.len()
+    let is_image_doc = has_doc && (s.tabs[s.active_tab].preview.kind is .Image)
+    let is_text_doc = has_doc && !is_image_doc
+    let source_visible = is_source_visible(s)
+
     let trimmed = query.trim()
-    if trimmed.len() >= 2u64 && trimmed.byte(0u64) == ':' {
+    if source_visible && trimmed.len() >= 2u64 && trimmed.byte(0u64) == ':' {
         let arg_v: view str = trimmed[1u64..trimmed.len()]
         let arg = arg_v.to_owned()
         push_pal(mut all, "Go To", "Go to Line $arg", "↵", true, .OpenGoToLine)
         return all
     }
-
-    let has_doc = !s.tabs.is_empty() && s.active_tab < s.tabs.len()
+    let is_md_doc = is_text_doc && is_markdown_tab(s.tabs[s.active_tab], s.grammars.view_of())
+    let is_svg_doc = is_text_doc && (s.tabs[s.active_tab].preview.kind is .Svg)
+    let can_preview = is_md_doc || is_svg_doc
+    let is_media_preview = has_doc && is_media_preview_active(s.tabs[s.active_tab])
     let has_file = has_doc && !s.tabs[s.active_tab].path.is_empty()
-    let is_paged = has_doc && s.tabs[s.active_tab].buf.is_paged()
-    let has_text = has_doc && s.tabs[s.active_tab].buf.total_bytes > 0u64
-    let multi_line = has_doc && s.tabs[s.active_tab].buf.total_lines > 1u64
+    let is_paged = is_text_doc && s.tabs[s.active_tab].buf.is_paged()
+    let has_text = source_visible && s.tabs[s.active_tab].buf.total_bytes > 0u64
+    let multi_line = source_visible && s.tabs[s.active_tab].buf.total_lines > 1u64
     let is_diff = diff_is_active(s)
-    let can_save = has_doc && !s.tabs[s.active_tab].read_only
-    let can_edit = can_save && !is_diff
+    let can_save = is_text_doc && !s.tabs[s.active_tab].read_only
+    let can_edit = source_visible && !s.tabs[s.active_tab].read_only && !is_diff
     let can_edit_mem = can_edit && !is_paged
-    let has_sel = has_doc && (s.tabs[s.active_tab].cursor != s.tabs[s.active_tab].anchor)
-    let (cur_ln, _) = if has_doc {
+    let has_sel = source_visible && (s.tabs[s.active_tab].cursor != s.tabs[s.active_tab].anchor)
+    let (cur_ln, _) = if source_visible {
         s.tabs[s.active_tab].buf.offset_to_line_col(s.tabs[s.active_tab].cursor)
     } else {
         (0u64, 0u64)
@@ -69,9 +76,20 @@ pub fn filter_palette_commands(
         false
     }
     let has_macro = !s.macro_last_lua.is_empty() && !s.macro_recording
-    let can_fold = has_doc && s.settings.code_folding
+    let can_fold = source_visible && s.settings.code_folding
     let has_folds = can_fold && !s.tabs[s.active_tab].fold_ranges.is_empty()
     let has_folded = can_fold && !s.tabs[s.active_tab].folded_starts.is_empty()
+    let is_animated_gif = if is_media_preview {
+        match s.tabs[s.active_tab].preview.media_meta {
+            .Some(m) => match m.kind {
+                .Raster { is_animated, .. } => is_animated
+                _ => false
+            }
+            .None => false
+        }
+    } else {
+        false
+    }
 
     // Core File commands
     push_pal(mut all, "File", "New File", "${mk}N", false, .NewTab)
@@ -80,7 +98,7 @@ pub fn filter_palette_commands(
     push_pal(mut all, "File", "Open Folder as Workspace…", "", false, .RequestOpenWorkspaceFolder)
     if has_doc {
         if can_save { push_pal(mut all, "File", "Save", "${mk}S", false, .RequestSave) }
-        push_pal(mut all, "File", "Save As…", "${sh_k}${mk}S", false, .RequestSaveAs)
+        if is_text_doc { push_pal(mut all, "File", "Save As…", "${sh_k}${mk}S", false, .RequestSaveAs) }
         if has_file {
             push_pal(mut all, "File", "Reload File from Disk", "", false, .RequestReload)
             push_pal(mut all, "File", "Move File to Trash", "", false, .RequestTrashTab { idx: s.active_tab })
@@ -92,10 +110,12 @@ pub fn filter_palette_commands(
         if s.active_tab + 1u64 < s.tabs.len() { push_pal(mut all, "File", "Close Tabs to the Right", "", false, .CloseTabsToRight { idx: s.active_tab }) }
         push_pal(mut all, "File", "Close All Tabs", "", false, .CloseAllTabs)
         push_pal(mut all, "File", "Rename File…", "", false, .OpenRenameFile { idx: s.active_tab })
-        push_pal(mut all, "File", "Document Summary…", "", false, .OpenDocumentSummary)
-        push_pal(mut all, "File", "Encoding… (Convert / Reload)", "", false, .OpenEncodingPicker)
-        let ro_on = s.tabs[s.active_tab].read_only
-        push_pal(mut all, "File", "Toggle Read-Only Lock", "", ro_on, .ToggleReadOnly)
+        if is_text_doc {
+            push_pal(mut all, "File", "Document Summary…", "", false, .OpenDocumentSummary)
+            push_pal(mut all, "File", "Encoding… (Convert / Reload)", "", false, .OpenEncodingPicker)
+            let ro_on = s.tabs[s.active_tab].read_only
+            push_pal(mut all, "File", "Toggle Read-Only Lock", "", ro_on, .ToggleReadOnly)
+        }
     }
     push_pal(mut all, "File", "Discard Session & Start Fresh", "", false, .RequestDiscardSession)
     if !s.closed_tabs.is_empty() {
@@ -105,8 +125,42 @@ pub fn filter_palette_commands(
         push_pal(mut all, "File", "Clear Recent Files", "", false, .ClearRecentFiles)
     }
 
-    // Search & Navigation
-    if has_doc {
+    // Rich Preview commands (Markdown, SVG, Raster Image)
+    if can_preview {
+        let p_open = !(s.tabs[s.active_tab].preview.preview_layout is .Off)
+        let p_full = s.tabs[s.active_tab].preview.preview_layout is .Full
+        let p_split = s.tabs[s.active_tab].preview.preview_layout is .Split
+        let p_lbl = if is_svg_doc { "Toggle SVG Preview" } else { "Toggle Markdown Preview" }
+        push_pal(mut all, "Preview", p_lbl, "${sh_k}${mk}V", p_open, .ToggleMarkdownPreview)
+        push_pal(mut all, "Preview", "Preview: Split View (Source + Preview)", "", p_split, .SetPreviewLayout { layout: .Split })
+        push_pal(mut all, "Preview", "Preview: Full View", "", p_full, .SetPreviewLayout { layout: .Full })
+        push_pal(mut all, "Preview", "Preview: Source Only", "", !p_open, .SetPreviewLayout { layout: .Off })
+        if is_md_doc && p_open {
+            push_pal(mut all, "Preview", "Preview: Toggle Scroll Sync", "", s.tabs[s.active_tab].preview.preview_sync_scroll, .TogglePreviewSyncScroll)
+        }
+    }
+    if is_media_preview {
+        push_pal(mut all, "Preview", "Preview: Fit to Window", "", s.tabs[s.active_tab].preview.preview_fit, .PreviewZoomFit)
+        push_pal(mut all, "Preview", "Preview: Actual Size (100%)", "${mk}0", !s.tabs[s.active_tab].preview.preview_fit && s.tabs[s.active_tab].preview.preview_zoom_pct == 100u64, .PreviewZoomReset)
+        push_pal(mut all, "Preview", "Preview: Zoom In", "${mk}=", false, .PreviewZoomIn)
+        push_pal(mut all, "Preview", "Preview: Zoom Out", "${mk}-", false, .PreviewZoomOut)
+        if s.tabs[s.active_tab].preview.preview_pan_x != 0.0 || s.tabs[s.active_tab].preview.preview_pan_y != 0.0 {
+            push_pal(mut all, "Preview", "Preview: Center View (Reset Pan)", "", false, .PreviewPanReset)
+        }
+        push_pal(mut all, "Preview", "Preview: Cycle Background (Checkerboard / Dark / Light)", "", false, .CyclePreviewBackdrop)
+        if is_animated_gif {
+            let playing = match s.tabs[s.active_tab].preview.media_meta {
+                .Some(m) => m.gif_playing
+                .None => false
+            }
+            push_pal(mut all, "Preview", if playing { "GIF: Pause Animation" } else { "GIF: Play Animation" }, "", playing, .GifTogglePlay)
+            push_pal(mut all, "Preview", "GIF: Next Frame", "", false, .GifStepFrame { delta: 1 })
+            push_pal(mut all, "Preview", "GIF: Previous Frame", "", false, .GifStepFrame { delta: -1 })
+        }
+    }
+
+    // Search & Navigation (only when a text editor surface is visible)
+    if source_visible {
         push_pal(mut all, "Search", "Find…", "${mk}F", s.find_open && !s.replace_open && (s.find_scope is .ActiveTab), .OpenFind { with_replace: false })
         push_pal(mut all, "Search", "Find and Replace…", if std.os.macos() { "${opt_k}${mk}F" } else { "${mk}H" }, s.find_open && s.replace_open, .OpenFind { with_replace: true })
         push_pal(mut all, "Search", "Find in All Open Tabs…", "${sh_k}${mk}F", s.find_open && (s.find_scope is .OpenTabs), .OpenFindInTabs)
@@ -136,8 +190,8 @@ pub fn filter_palette_commands(
     push_pal(mut all, "Search", "Find in Files…", "", s.find_open && (s.find_scope is .InFiles), .OpenFindInFiles)
     push_pal(mut all, "Search", "Toggle Search Results Drawer", "", s.search_drawer_open, .ToggleSearchDrawer)
 
-    // Edit & Selection (only when a document is open)
-    if has_doc {
+    // Edit & Selection (only when a text editor surface is visible)
+    if source_visible {
         if can_edit {
             if !s.tabs[s.active_tab].buf.undo_stack.is_empty() { push_pal(mut all, "Edit", "Undo", "${mk}Z", false, .Undo) }
             if !s.tabs[s.active_tab].buf.redo_stack.is_empty() { push_pal(mut all, "Edit", "Redo", "${sh_k}${mk}Z", false, .Redo) }
@@ -183,7 +237,7 @@ pub fn filter_palette_commands(
     // View & Editor toggles
     push_pal(mut all, "View", "Toggle Word Wrap", "${opt_k}Z", s.word_wrap, .ToggleWordWrap)
     push_pal(mut all, "View", "Toggle Workspace Sidebar", "${mk}B", s.workspace.open, .ToggleWorkspaceSidebar)
-    if has_doc { push_pal(mut all, "View", "Toggle Symbol Outline Sidebar", "${sh_k}${mk}O", s.outline_open, .ToggleOutlineSidebar) }
+    if is_text_doc { push_pal(mut all, "View", "Toggle Symbol Outline Sidebar", "${sh_k}${mk}O", s.outline_open, .ToggleOutlineSidebar) }
     if !s.workspace.root_path.is_empty() {
         push_pal(mut all, "View", "Workspace: Refresh Folder Tree", "", false, .RequestRefreshWorkspace)
         push_pal(mut all, "View", "Workspace: Collapse All Folders", "", false, .WorkspaceCollapseAll)
@@ -216,10 +270,10 @@ pub fn filter_palette_commands(
     push_pal(mut all, "View", "Toggle Line Numbers", "", s.settings.show_line_numbers, .ToggleShowLineNumbers)
     push_pal(mut all, "View", "Show Git & Change Gutter Indicators", "", s.settings.show_git_gutter, .ToggleGitGutter)
 
-    // Diff & Git integration (`pkg/diff`, `pkg/git`)
-    let can_diff_saved = has_doc && has_file && !is_paged && s.tabs[s.active_tab].buf.total_bytes <= bloodpad.diff_git.DIFF_MAX_BYTES
+    // Diff & Git integration (`pkg/diff`, `pkg/git`) — disabled on binary Image tabs
+    let can_diff_saved = is_text_doc && has_file && !is_paged && s.tabs[s.active_tab].buf.total_bytes <= bloodpad.diff_git.DIFF_MAX_BYTES
     let can_diff_git = can_diff_saved && s.tabs[s.active_tab].git.in_repo && s.tabs[s.active_tab].git.has_head_blob
-    let can_hunk_nav = (is_diff && !s.diff_doc.hunk_row_starts.is_empty()) || (!is_diff && has_doc && !s.tabs[s.active_tab].git.gutter_spans.is_empty())
+    let can_hunk_nav = (is_diff && !s.diff_doc.hunk_row_starts.is_empty()) || (!is_diff && is_text_doc && !s.tabs[s.active_tab].git.gutter_spans.is_empty())
     let can_copy_patch = is_diff && !s.diff_doc.is_binary && !s.diff_doc.too_large && s.diff_doc.has_exact_diff
     if can_diff_saved {
         push_pal(mut all, "Diff", "Compare with Saved", if std.os.macos() { "⌥⌘D" } else { "Ctrl+Alt+D" }, is_diff && (s.diff_doc.target is .Saved), .RequestCompareSaved)
@@ -252,11 +306,11 @@ pub fn filter_palette_commands(
         push_pal(mut all, "View", "Fold Level 4", "", false, .FoldLevel { level: 4u64 })
     }
     if has_folded { push_pal(mut all, "View", "Unfold All", "", false, .UnfoldAll) }
-    if has_file {
+    if has_file && is_text_doc {
         let tail_on = s.tabs[s.active_tab].tail_mode
         push_pal(mut all, "View", "Toggle Monitoring (Live Tail -f)", "", tail_on, .ToggleTailMode)
     }
-    if has_doc {
+    if source_visible {
         push_pal(mut all, "View", "Toggle Side-by-Side Split View", "${mk}\\", s.split_open, .ToggleSplitView)
         push_pal(mut all, "View", "Clone Active Tab to Right Split Pane", "", false, .CloneTabToSplit { idx: s.active_tab })
         if s.split_open {
@@ -270,7 +324,7 @@ pub fn filter_palette_commands(
     push_pal(mut all, "View", "Zoom In", "${mk}=", false, .ZoomIn)
     push_pal(mut all, "View", "Zoom Out", "${mk}-", false, .ZoomOut)
     push_pal(mut all, "View", "Reset Zoom (13.5 pt)", "${mk}0", false, .ZoomReset)
-    if has_doc { push_pal(mut all, "View", "Inspect Syntax Scope…", "", false, .OpenScopeInspector) }
+    if source_visible { push_pal(mut all, "View", "Inspect Syntax Scope…", "", false, .OpenScopeInspector) }
     push_pal(mut all, "View", "Toggle Developer Tools", if std.os.macos() { "${opt_k}${mk}I" } else { "${mk}${sh_k}I" }, s.devtools_open, .ToggleDevTools)
 
     // Settings, Tools & Info
@@ -298,8 +352,8 @@ pub fn filter_palette_commands(
         push_pal(mut all, "Theme", "${tid.label()}${tag}", "", s.theme == tid, .SetTheme { id: tid })
     }
 
-    // All active Syntax Languages (only when a document is open)
-    if has_doc {
+    // All active Syntax Languages (only when a text document is open)
+    if is_text_doc {
         let active_g = s.tabs[s.active_tab].grammar_idx
         for gi in 0u64..s.grammars.len() {
             push_pal(mut all, "Syntax", "Set Language: ${s.grammars[gi].name}", s.grammars[gi].scope_name.clone(), gi == active_g, .SelectGrammar { idx: gi })

@@ -748,7 +748,17 @@ priv fn draw_editor_pane(
         return
     }
     let tab = s.tabs[s.active_tab]
-    if bloodpad.state.diff_is_active(s) {
+    let ws_w_est: f32 = if s.workspace.open && !s.workspace.root_path.is_empty() { s.workspace_w + 5.0 } else { 0.0 }
+    let out_w_est: f32 = if s.outline_open && !(tab.preview.kind is .Image) { s.outline_w + 5.0 } else { 0.0 }
+    let avail_body_w: f32 = if s.viewport_w > ws_w_est + out_w_est + 160.0 { s.viewport_w - ws_w_est - out_w_est } else { 280.0 }
+    let avail_body_h: f32 = if s.viewport_h > 110.0 { s.viewport_h - 104.0 } else { 280.0 }
+
+    let is_image_tab = tab.preview.kind is .Image
+    let is_svg_tab = tab.preview.kind is .Svg
+    let is_md_tab = bloodpad.state.is_markdown_tab(tab, s.grammars.view_of())
+
+    // In-Editor Diff View takes precedence for text/Markdown/SVG tabs when open
+    if !is_image_tab && bloodpad.state.diff_is_active(s) {
         v.row("editor_body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
             if s.workspace.open && !s.workspace.root_path.is_empty() {
                 draw_workspace_sidebar(mut v, p, s)
@@ -762,6 +772,28 @@ priv fn draw_editor_pane(
         }
         return
     }
+
+    // Native Raster Image tab OR Full-Width SVG/Markdown Preview tab (no code gutter, minimap, or Find bar)
+    let is_full_preview = is_image_tab || ((is_svg_tab || is_md_tab) && (tab.preview.preview_layout is .Full))
+    if is_full_preview {
+        v.row("editor_body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            if s.workspace.open && !s.workspace.root_path.is_empty() {
+                draw_workspace_sidebar(mut v, p, s)
+                draw_v_splitter(mut v, p, "ws_splitter", 2u8, s.drag_splitter == 2u8, false)
+            }
+            if is_image_tab || is_svg_tab {
+                draw_media_preview_pane(mut v, p, s, tab, avail_body_w, avail_body_h)
+            } else {
+                draw_markdown_preview_pane(mut v, p, s, tab, avail_body_w)
+            }
+            if s.outline_open && !is_image_tab {
+                draw_v_splitter(mut v, p, "out_splitter", 3u8, s.drag_splitter == 3u8, false)
+                draw_outline_sidebar(mut v, p, s)
+            }
+        }
+        return
+    }
+    let has_preview_split = (is_svg_tab || is_md_tab) && (tab.preview.preview_layout is .Split)
     let (cur_line, cur_col) = tab.buf.offset_to_line_col(tab.cursor)
     let (sel_lo, sel_hi) = bloodpad.state.selection_range(tab)
     let gutter_w = if s.settings.show_line_numbers { gutter_width_pt(tab.buf.total_lines, s.font_pt, s.settings.show_git_gutter) } else { 0.0 }
@@ -855,7 +887,7 @@ priv fn draw_editor_pane(
         }
     }
 
-    let has_split = s.split_open && s.split_tab < s.tabs.len()
+    let has_split = (s.split_open && s.split_tab < s.tabs.len()) || has_preview_split
     let code_col_fixed: f32 = if has_split {
         let ws_w: f32 = if s.workspace.open && !s.workspace.root_path.is_empty() { s.workspace_w + 5.0 } else { 0.0 }
         let out_w: f32 = if s.outline_open { s.outline_w + 5.0 } else { 0.0 }
@@ -865,6 +897,13 @@ priv fn draw_editor_pane(
         if left_tot > right_rail + 140.0 { left_tot - right_rail } else { 140.0 }
     } else {
         0.0
+    }
+    let preview_pane_w: f32 = if has_preview_split {
+        let avail = if avail_body_w > 260.0 { avail_body_w - 5.0 } else { 260.0 }
+        let rw = avail * (1.0 - s.split_ratio)
+        if rw > 220.0 { rw } else { 220.0 }
+    } else {
+        avail_body_w
     }
 
     v.row("editor_body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
@@ -1242,7 +1281,7 @@ priv fn draw_editor_pane(
                                         else if ch == 'a' { .Send(.SelectAll) }
                                         else if ch == 'c' { .Send(.RequestCopy) }
                                         else if ch == 'x' { .Send(.RequestCut) }
-                                        else if ch == 'v' { .Send(.RequestPaste) }
+                                        else if ch == 'v' { if sh { .Send(.ToggleMarkdownPreview) } else { .Send(.RequestPaste) } }
                                         else if ch == 'd' {
                                             if opt {
                                                 if sh { .Send(.RequestCompareGitHead) } else { .Send(.RequestCompareSaved) }
@@ -1300,8 +1339,18 @@ priv fn draw_editor_pane(
 
         draw_minimap_and_scrollbar(mut v, p, s, tab)
 
+        // Optional Right-Hand Rich Preview Pane (Split Markdown or Split SVG — shares `split_ratio` & splitter!)
+        if has_preview_split {
+            draw_v_splitter(mut v, p, "split_splitter", 4u8, s.drag_splitter == 4u8, true)
+            if is_svg_tab {
+                draw_media_preview_pane(mut v, p, s, tab, preview_pane_w, avail_body_h)
+            } else {
+                draw_markdown_preview_pane(mut v, p, s, tab, preview_pane_w)
+            }
+        }
+
         // Optional Right-Hand Side-by-Side Split View Pane
-        if s.split_open && s.split_tab < s.tabs.len() {
+        if !has_preview_split && s.split_open && s.split_tab < s.tabs.len() {
             let stab = s.tabs[s.split_tab]
             let (s_cur_line, s_cur_col) = stab.buf.offset_to_line_col(s.split_cursor)
             let s_sel_lo = if s.split_anchor <= s.split_cursor { s.split_anchor } else { s.split_cursor }
@@ -1504,8 +1553,17 @@ priv fn draw_workspace_sidebar(
                                 sf_icon(mut v, "ws_fi_$ri", if row.expanded { "folder.fill" } else { "folder" }, 11.5, p.accent.with_alpha(0.85))
                                 v.text("ws_nm_$ri", row.name, dir_txt_st)
                             } else {
+                                let file_icon = if bloodpad.preview.is_raster_image_path(row.name) {
+                                    "photo"
+                                } else if bloodpad.preview.is_svg_path(row.name) {
+                                    "square.on.circle"
+                                } else if bloodpad.preview.is_markdown_path(row.name) {
+                                    "doc.richtext"
+                                } else {
+                                    "doc.text"
+                                }
                                 v.rect("ws_bar_$ri", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: 12.0 }, style: v.style(ui.Style { bg: .Some(if row.is_active { p.accent } else { ui.Color.clear() }), radius: 1.0 }) })
-                                sf_icon(mut v, "ws_di_$ri", "doc.text", 11.0, if row.is_active { p.accent } else { p.muted })
+                                sf_icon(mut v, "ws_di_$ri", file_icon, 11.0, if row.is_active { p.accent } else { p.muted })
                                 v.text("ws_nm_$ri", row.name, if row.is_active { act_txt_st } else { file_txt_st })
                             }
                         }

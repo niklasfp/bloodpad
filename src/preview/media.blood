@@ -1,0 +1,748 @@
+/// Pure-Blood Raster Image & SVG preview decoder/rasterizer backed by `pkg/image` and `pkg/svg`.
+/// Completely decoupled from `ui.WindowHost` so all decoding, 16-bit `Image16` inspection,
+/// footerless TGA 1.0 fallback, animated GIF frame stepping, and SVG rasterization run in `blood test`.
+namespace bloodpad.preview
+
+/// Maximum raw file bytes read when decoding a raster image preview (64 MiB).
+pub const MAX_IMAGE_FILE_BYTES: u64 = 67_108_864u64
+
+/// Maximum raw XML bytes read/rasterized for an SVG preview (16 MiB).
+pub const MAX_SVG_FILE_BYTES: u64 = 16_777_216u64
+
+/// Builds a diagnostic `MediaMeta` when an SVG file exceeds `MAX_SVG_FILE_BYTES`.
+pub fn svg_size_limit_meta(file_bytes: u64) -> MediaMeta {
+    MediaMeta {
+        kind: .Svg { has_unsupported_features: false, unsupported_hint: "" }
+        src_w: 0u32
+        src_h: 0u32
+        tex_w: 0u32
+        tex_h: 0u32
+        file_bytes
+        has_alpha: false
+        error: "SVG exceeds 16 MiB preview limit — open in Source view"
+    }
+}
+
+/// Safe decoder caps checked before raster allocation.
+pub const DEFAULT_IMAGE_CAPS: image.Caps = image.Caps {
+    max_pixels: 32_000_000u64
+    max_chunks: 4096u64
+}
+
+/// Default maximum GPU texture edge for full preview tabs (4096 px).
+pub const MAX_PREVIEW_TEX_EDGE: u32 = 4096u32
+
+/// Maximum GPU texture edge for inline Markdown images (1024 px).
+pub const MAX_INLINE_TEX_EDGE: u32 = 1024u32
+
+/// Maximum animated GIF frames indexed per file to keep playback bounded.
+pub const MAX_GIF_FRAMES: u64 = 120u64
+
+/// Media format classification stored in `MediaMeta`.
+@derive(Eq, Show)
+pub enum MediaKind {
+    Raster {
+        format: image.Format
+        bit_depth: u8
+        color_type: str
+        is_animated: bool
+        frame_count: u64
+    }
+    Svg {
+        has_unsupported_features: bool
+        unsupported_hint: str
+    }
+}
+
+/// Display metadata & GIF playback state for a decoded image or SVG preview.
+@derive(Eq)
+pub struct MediaMeta {
+    pub kind: MediaKind
+    pub src_w: u32
+    pub src_h: u32
+    pub tex_w: u32
+    pub tex_h: u32
+    pub file_bytes: u64
+    pub has_alpha: bool
+    pub error: str = ""
+    pub gif_frame_idx: u64 = 0u64
+    pub gif_frame_delay_ms: u32 = 100u32
+    pub gif_playing: bool = false
+}
+
+/// Straight-alpha sRGB RGBA8 pixel payload staged for one-shot GPU upload (immediately dropped after upload).
+pub struct PendingTexture {
+    pub w: u32
+    pub h: u32
+    pub rgba: Vec<u8>
+}
+
+/// Output of raster decoding or SVG rasterization.
+pub struct DecodedMedia {
+    pub meta: MediaMeta
+    pub texture: Option<PendingTexture>
+}
+
+/// Returns a short uppercase format badge label (e.g. `"PNG"`, `"TIFF"`, `"TGA"`, `"SVG"`).
+pub fn format_label(fmt: image.Format) -> str {
+    match fmt {
+        .Png => "PNG"
+        .Jpeg => "JPEG"
+        .Gif => "GIF"
+        .Webp => "WebP"
+        .Bmp => "BMP"
+        .Qoi => "QOI"
+        .Ppm => "PPM"
+        .Tga => "TGA"
+        .Tiff => "TIFF"
+    }
+}
+
+/// Returns `true` if `path` has a supported raster image filename extension.
+pub fn is_raster_image_path(path: str) -> bool {
+    let lo = path.lower()
+    lo.ends_with(".png")
+        || lo.ends_with(".jpg")
+        || lo.ends_with(".jpeg")
+        || lo.ends_with(".webp")
+        || lo.ends_with(".gif")
+        || lo.ends_with(".bmp")
+        || lo.ends_with(".qoi")
+        || lo.ends_with(".ppm")
+        || lo.ends_with(".tga")
+        || lo.ends_with(".tif")
+        || lo.ends_with(".tiff")
+}
+
+/// Returns `true` if `path` has an `.svg` filename extension.
+pub fn is_svg_path(path: str) -> bool {
+    path.lower().ends_with(".svg")
+}
+
+/// Returns `true` if `name_or_path` has a Markdown filename extension (`.md`, `.markdown`, `.mdx`).
+pub fn is_markdown_path(name_or_path: str) -> bool {
+    let lo = name_or_path.lower()
+    lo.ends_with(".md") || lo.ends_with(".markdown") || lo.ends_with(".mdx")
+}
+
+/// Returns `true` if a tab should expose Markdown preview (either Markdown grammar scope or `.md`/`.markdown`/`.mdx` filename).
+pub fn is_markdown_tab_info(title: str, path: str, scope_name: str) -> bool {
+    scope_name == "text.html.markdown" || is_markdown_path(title) || is_markdown_path(path)
+}
+
+/// Returns `true` if raw file bytes have a recognized raster image magic header via `image.probe`
+/// (or valid TGA header when `path_hint` ends in `.tga`).
+pub fn probe_raster_magic(bytes: [u8], path_hint: str) -> Option<image.Header> {
+    if image.probe(bytes, DEFAULT_IMAGE_CAPS) is .Some(hdr) {
+        return .Some(hdr)
+    }
+    if path_hint.lower().ends_with(".tga") {
+        let tga_opt: Option<image.Header> = try {
+            .Some(image.tga_inspect(bytes, DEFAULT_IMAGE_CAPS)?)
+        } catch {
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None
+        }
+        return tga_opt
+    }
+    .None
+}
+
+priv fn color_type_label_16(c: image.ColorType) -> str {
+    match c {
+        .Gray => "Gray16"
+        .GrayAlpha => "GrayAlpha16"
+        .Rgb => "RGB16"
+        .Rgba => "RGBA16"
+    }
+}
+
+priv fn color_type_label_8(channels: u8, has_alpha: bool) -> str {
+    if channels == 1u8 {
+        if has_alpha { "Indexed+Alpha" } else { "Gray/Indexed" }
+    } else if channels == 2u8 {
+        "GrayAlpha"
+    } else if channels == 3u8 {
+        if has_alpha { "RGB+tRNS" } else { "RGB" }
+    } else if has_alpha {
+        "RGBA"
+    } else {
+        "RGBX"
+    }
+}
+
+priv fn image_error_message(e: image.Error) -> str {
+    match e {
+        .Malformed => "Image data is malformed or truncated."
+        .Unsupported => "Unsupported image variant or compression (e.g. multi-page/tiled/BigTIFF)."
+        .PixelLimit { w, h } => "Image dimensions (${w}×${h}) exceed the 32 MP preview safety cap."
+    }
+}
+
+priv fn svg_error_message(e: svg.Error) -> str {
+    match e {
+        .CanvasTooLarge { width, height } => "SVG canvas (${width}×${height}) exceeds rasterizer limits."
+        .InvalidDimension => "SVG has invalid or zero viewport dimensions."
+        .LimitExceeded => "SVG exceeds parser complexity limits (2M XML events)."
+    }
+}
+
+/// Computes downscaled dimensions preserving aspect ratio so `max(w, h) <= max_edge`.
+pub fn fit_edge_dims(w: u32, h: u32, max_edge: u32) -> (u32, u32) {
+    if w == 0u32 || h == 0u32 || max_edge == 0u32 { return (w, h) }
+    let longest = if w >= h { w } else { h }
+    if longest <= max_edge { return (w, h) }
+    let scale = max_edge.to_f64() / longest.to_f64()
+    let nw = (w.to_f64() * scale + 0.5).to_u64()
+    let nh = (h.to_f64() * scale + 0.5).to_u64()
+    let cw = if nw < 1u64 { 1u32 } else if nw > max_edge.to_u64() { max_edge } else { nw.to_u32() }
+    let ch = if nh < 1u64 { 1u32 } else if nh > max_edge.to_u64() { max_edge } else { nh.to_u32() }
+    (cw, ch)
+}
+
+/// Downscales `img` via `image.resize` when either edge exceeds `max_edge`.
+priv fn cap_image_texture(move img: image.Image, max_edge: u32) -> PendingTexture {
+    let (dw, dh) = fit_edge_dims(img.w, img.h, max_edge)
+    if dw == img.w && dh == img.h {
+        return PendingTexture { w: img.w, h: img.h, rgba: move img.pixels }
+    }
+    let resized_opt: Option<image.Image> = try {
+        .Some(image.resize(img, dw, dh)?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None
+    }
+    match move resized_opt {
+        .Some(r) => PendingTexture { w: r.w, h: r.h, rgba: move r.pixels }
+        .None => PendingTexture { w: img.w, h: img.h, rgba: move img.pixels }
+    }
+}
+
+/// Decodes one specific frame index (`0`-based) of an animated GIF and returns `(PendingTexture, delay_ms)`.
+pub fn decode_gif_frame(
+    bytes: [u8],
+    target_frame: u64,
+    max_tex_edge: u32,
+) -> Option<(PendingTexture, u32)> {
+    let r_opt: Option<image.GifReader> = try {
+        .Some(image.gif_open(bytes, DEFAULT_IMAGE_CAPS)?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None
+    }
+    let .Some(r) = move r_opt else { return .None }
+    let idx: u64 = 0u64
+    let last_delay: u32 = 100u32
+    let got_any = false
+    while idx <= target_frame && idx < MAX_GIF_FRAMES {
+        let step: Option<Option<image.GifFrame>> = try {
+            .Some(image.gif_next(bytes, mut r)?)
+        } catch {
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None
+        }
+        match step {
+            .Some(.Some(gf)) => {
+                got_any = true
+                last_delay = if gf.delay_ms >= 20u32 { gf.delay_ms } else { 100u32 }
+                if idx == target_frame { break }
+                idx += 1u64
+            }
+            _ => break
+        }
+    }
+    if !got_any { return .None }
+    let fr_v = r.frame()
+    let cloned = image.Image {
+        w: fr_v.w
+        h: fr_v.h
+        pixels: fr_v.pixels.clone()
+    }
+    let tex = cap_image_texture(move cloned, max_tex_edge)
+    .Some((move tex, last_delay))
+}
+
+/// Decodes raster image bytes across PNG, JPEG, WebP, GIF (detecting animation), BMP, QOI, PPM,
+/// TGA (1.0 footerless & 2.0), and TIFF (8-bit & 16-bit via `image.Image16`).
+pub fn decode_raster_bytes(
+    bytes: [u8],
+    path_hint: str,
+    max_tex_edge: u32 = MAX_PREVIEW_TEX_EDGE,
+) -> DecodedMedia {
+    let file_bytes = bytes.len()
+    let is_tga_ext = path_hint.lower().ends_with(".tga")
+
+    let use_tga_fallback = false
+    let hdr_res: Result<image.Header, image.Error> = try {
+        Result.Ok(image.inspect(bytes, DEFAULT_IMAGE_CAPS)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let hdr_opt: Result<image.Header, image.Error> = match hdr_res {
+        .Ok(h) => Result.Ok(h)
+        .Err(e) => {
+            if is_tga_ext && (e is .Unsupported) {
+                use_tga_fallback = true
+                try {
+                    Result.Ok(image.tga_inspect(bytes, DEFAULT_IMAGE_CAPS)?)
+                } catch {
+                    te => Result.Err(te)
+                }
+            } else {
+                Result.Err(e)
+            }
+        }
+    }
+
+    let hdr = match hdr_opt {
+        .Ok(h) => h
+        .Err(e) => {
+            return DecodedMedia {
+                meta: MediaMeta {
+                    kind: .Raster {
+                        format: if is_tga_ext { .Tga } else { .Png }
+                        bit_depth: 8u8
+                        color_type: "Unknown"
+                        is_animated: false
+                        frame_count: 1u64
+                    }
+                    src_w: 0u32
+                    src_h: 0u32
+                    tex_w: 0u32
+                    tex_h: 0u32
+                    file_bytes
+                    has_alpha: false
+                    error: image_error_message(e)
+                }
+                texture: .None
+            }
+        }
+    }
+
+    // 1. GIF path: open streaming reader to inspect animation frame count & first frame timing.
+    if hdr.format is .Gif {
+        let gif_res: Result<(PendingTexture, u64, u32), image.Error> = try {
+            let reader = image.gif_open(bytes, DEFAULT_IMAGE_CAPS)?
+            let count: u64 = 0u64
+            let first_delay: u32 = 100u32
+            let first_img: Option<image.Image> = .None
+            while count < MAX_GIF_FRAMES {
+                let next_opt = image.gif_next(bytes, mut reader)?
+                let .Some(gf) = next_opt else { break }
+                if count == 0u64 {
+                    first_delay = if gf.delay_ms >= 20u32 { gf.delay_ms } else { 100u32 }
+                    let fv = reader.frame()
+                    first_img = .Some(image.Image {
+                        w: fv.w
+                        h: fv.h
+                        pixels: fv.pixels.clone()
+                    })
+                }
+                count += 1u64
+            }
+            match move first_img {
+                .Some(img0) => {
+                    let tex = cap_image_texture(move img0, max_tex_edge)
+                    Result.Ok((move tex, count, first_delay))
+                }
+                .None => Result.Err(.Malformed)
+            }
+        } catch {
+            e => Result.Err(e)
+        }
+        return match move gif_res {
+            .Ok((tex, frame_count, first_delay)) => {
+                let tw = tex.w
+                let th = tex.h
+                let anim = frame_count > 1u64
+                DecodedMedia {
+                    meta: MediaMeta {
+                        kind: .Raster {
+                            format: .Gif
+                            bit_depth: 8u8
+                            color_type: color_type_label_8(hdr.channels, hdr.has_alpha)
+                            is_animated: anim
+                            frame_count: if frame_count > 0u64 { frame_count } else { 1u64 }
+                        }
+                        src_w: hdr.w
+                        src_h: hdr.h
+                        tex_w: tw
+                        tex_h: th
+                        file_bytes
+                        has_alpha: hdr.has_alpha
+                        gif_frame_idx: 0u64
+                        gif_frame_delay_ms: first_delay
+                        gif_playing: anim
+                    }
+                    texture: .Some(move tex)
+                }
+            }
+            .Err(e) => DecodedMedia {
+                meta: MediaMeta {
+                    kind: .Raster {
+                        format: .Gif
+                        bit_depth: 8u8
+                        color_type: color_type_label_8(hdr.channels, hdr.has_alpha)
+                        is_animated: false
+                        frame_count: 1u64
+                    }
+                    src_w: hdr.w
+                    src_h: hdr.h
+                    tex_w: 0u32
+                    tex_h: 0u32
+                    file_bytes
+                    has_alpha: hdr.has_alpha
+                    error: image_error_message(e)
+                }
+                texture: .None
+            }
+        }
+    }
+
+    // 2. 16-bit probe for PNG and TIFF via `Image16` + `Image16.to_rgba8`
+    if hdr.format is .Png || hdr.format is .Tiff {
+        let img16_opt: Option<image.Image16> = try {
+            if hdr.format is .Png {
+                .Some(image.png_decode_16(bytes, DEFAULT_IMAGE_CAPS)?)
+            } else {
+                .Some(image.tiff_decode_16(bytes, DEFAULT_IMAGE_CAPS)?)
+            }
+        } catch {
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None
+        }
+        if move img16_opt is .Some(i16) {
+            let ct = i16.color
+            let rgba_res: Result<image.Image, image.Error> = try {
+                Result.Ok(i16.to_rgba8()?)
+            } catch {
+                e => Result.Err(e)
+            }
+            if move rgba_res is .Ok(img8) {
+                let tex = cap_image_texture(move img8, max_tex_edge)
+                let tw = tex.w
+                let th = tex.h
+                return DecodedMedia {
+                    meta: MediaMeta {
+                        kind: .Raster {
+                            format: hdr.format
+                            bit_depth: 16u8
+                            color_type: color_type_label_16(ct)
+                            is_animated: false
+                            frame_count: 1u64
+                        }
+                        src_w: hdr.w
+                        src_h: hdr.h
+                        tex_w: tw
+                        tex_h: th
+                        file_bytes
+                        has_alpha: ct.has_alpha()
+                    }
+                    texture: .Some(move tex)
+                }
+            }
+        }
+    }
+
+    // 3. Standard 8-bit decode (or explicit TGA 1.0 footerless fallback)
+    let dec_res: Result<image.Image, image.Error> = try {
+        if use_tga_fallback {
+            Result.Ok(image.tga_decode(bytes, DEFAULT_IMAGE_CAPS)?)
+        } else {
+            Result.Ok(image.decode(bytes, DEFAULT_IMAGE_CAPS)?)
+        }
+    } catch {
+        e => Result.Err(e)
+    }
+
+    match move dec_res {
+        .Ok(img) => {
+            let tex = cap_image_texture(move img, max_tex_edge)
+            let tw = tex.w
+            let th = tex.h
+            DecodedMedia {
+                meta: MediaMeta {
+                    kind: .Raster {
+                        format: hdr.format
+                        bit_depth: 8u8
+                        color_type: color_type_label_8(hdr.channels, hdr.has_alpha)
+                        is_animated: false
+                        frame_count: 1u64
+                    }
+                    src_w: hdr.w
+                    src_h: hdr.h
+                    tex_w: tw
+                    tex_h: th
+                    file_bytes
+                    has_alpha: hdr.has_alpha
+                }
+                texture: .Some(move tex)
+            }
+        }
+        .Err(e) => DecodedMedia {
+            meta: MediaMeta {
+                kind: .Raster {
+                    format: hdr.format
+                    bit_depth: 8u8
+                    color_type: color_type_label_8(hdr.channels, hdr.has_alpha)
+                    is_animated: false
+                    frame_count: 1u64
+                }
+                src_w: hdr.w
+                src_h: hdr.h
+                tex_w: 0u32
+                tex_h: 0u32
+                file_bytes
+                has_alpha: hdr.has_alpha
+                error: image_error_message(e)
+            }
+            texture: .None
+        }
+    }
+}
+
+/// Reads a raster image from disk (stating file size BEFORE reading to prevent multi-GB OOM)
+/// and decodes it for preview.
+pub fn decode_raster_file(
+    path: str,
+    max_tex_edge: u32 = MAX_PREVIEW_TEX_EDGE,
+) -> DecodedMedia needs { std.sys.Fs } {
+    let st = bloodpad.watch.stat_file(path)
+    if st.exists && st.size > MAX_IMAGE_FILE_BYTES {
+        return DecodedMedia {
+            meta: MediaMeta {
+                kind: .Raster {
+                    format: .Png
+                    bit_depth: 8u8
+                    color_type: "Unknown"
+                    is_animated: false
+                    frame_count: 1u64
+                }
+                src_w: 0u32
+                src_h: 0u32
+                tex_w: 0u32
+                tex_h: 0u32
+                file_bytes: st.size
+                has_alpha: false
+                error: "Image file exceeds the 64 MiB preview size cap."
+            }
+            texture: .None
+        }
+    }
+    let raw_opt: Result<Vec<u8>, str> = try {
+        let data = std.sys.Fs.read(path)?
+        if data.len() > MAX_IMAGE_FILE_BYTES {
+            Result.Err("Image file exceeds the 64 MiB preview size cap.")
+        } else {
+            Result.Ok(move data)
+        }
+    } catch {
+        std.sys.IoError { .. } => Result.Err("Could not read image file from disk.")
+    }
+    match move raw_opt {
+        .Ok(data) => decode_raster_bytes(data.view_of(), path, max_tex_edge)
+        .Err(err) => DecodedMedia {
+            meta: MediaMeta {
+                kind: .Raster {
+                    format: .Png
+                    bit_depth: 8u8
+                    color_type: "Unknown"
+                    is_animated: false
+                    frame_count: 1u64
+                }
+                src_w: 0u32
+                src_h: 0u32
+                tex_w: 0u32
+                tex_h: 0u32
+                file_bytes: 0u64
+                has_alpha: false
+                error: move err
+            }
+            texture: .None
+        }
+    }
+}
+
+/// Scans SVG XML source for known unsupported SVG 1.1 constructs to surface a gentle non-blocking badge.
+pub fn detect_unsupported_svg_features(bytes: [u8]) -> (bool, str) {
+    let cap = if bytes.len() > 262_144u64 { 262_144u64 } else { bytes.len() }
+    let text = bloodpad.buffer.bytes_to_utf8_lossy(bytes[0u64..cap]).lower()
+    let found: Vec<str> = []
+    if text.contains("<text") || text.contains("<tspan") { found.push("<text>") }
+    if text.contains("<filter") { found.push("<filter>") }
+    if text.contains("<radialgradient") { found.push("<radialGradient>") }
+    if text.contains("<style") { found.push("<style>") }
+    if text.contains("<clippath") { found.push("<clipPath>") }
+    if text.contains("<mask") { found.push("<mask>") }
+    if text.contains("<animate") || text.contains("<script") { found.push("animation/script") }
+    if found.is_empty() {
+        (false, "")
+    } else {
+        let joined = std.text.join(found, ", ")
+        (true, "Limited SVG 1.1 support: $joined")
+    }
+}
+
+/// Computes crisp zoom-aware target raster dimensions for an SVG viewport, clamped to `16..max_tex_edge`.
+priv fn svg_target_dims(vp: svg.Viewport, zoom_pct: u64, dpr: f32, max_tex_edge: u32) -> (u64, u64) {
+    let base_w = if vp.width > 0u64 { vp.width } else { 300u64 }
+    let base_h = if vp.height > 0u64 { vp.height } else { 150u64 }
+    let z = if zoom_pct < 25u64 { 25u64 } else if zoom_pct > 800u64 { 800u64 } else { zoom_pct }
+    let eff_dpr = if dpr < 1.0 { 1.0 } else if dpr > 3.0 { 3.0 } else { dpr }
+    let scale = (z.to_f64() / 100.0) * eff_dpr.to_f64()
+    let raw_w = (base_w.to_f64() * scale + 0.5).to_u64()
+    let raw_h = (base_h.to_f64() * scale + 0.5).to_u64()
+    let cap_u = if max_tex_edge < 64u32 { 64u64 } else { max_tex_edge.to_u64() }
+    let rw = if raw_w < 16u64 { 16u64 } else { raw_w }
+    let rh = if raw_h < 16u64 { 16u64 } else { raw_h }
+    let longest = if rw >= rh { rw } else { rh }
+    if longest <= cap_u {
+        (rw, rh)
+    } else {
+        let down = cap_u.to_f64() / longest.to_f64()
+        let cw = (rw.to_f64() * down + 0.5).to_u64()
+        let ch = (rh.to_f64() * down + 0.5).to_u64()
+        (if cw < 16u64 { 16u64 } else { cw }, if ch < 16u64 { 16u64 } else { ch })
+    }
+}
+
+/// Rasterizes SVG bytes into straight RGBA8 using a reusable `svg.Context` (zero scratch churn while typing).
+pub fn rasterize_svg_with_ctx(
+    bytes: [u8],
+    zoom_pct: u64,
+    dpr: f32,
+    max_tex_edge: u32,
+    mut ctx: svg.Context,
+) -> DecodedMedia {
+    let file_bytes = bytes.len()
+    let (has_unsup, unsup_hint) = detect_unsupported_svg_features(bytes)
+    let trimmed = bloodpad.buffer.bytes_to_utf8_lossy(bytes[0u64..(if file_bytes > 512u64 { 512u64 } else { file_bytes })]).trim()
+    if trimmed.is_empty() || (!trimmed.contains("<svg") && !trimmed.contains("<SVG") && !trimmed.starts_with("<?xml")) {
+        return DecodedMedia {
+            meta: MediaMeta {
+                kind: .Svg {
+                    has_unsupported_features: has_unsup
+                    unsupported_hint: move unsup_hint
+                }
+                src_w: 0u32
+                src_h: 0u32
+                tex_w: 0u32
+                tex_h: 0u32
+                file_bytes
+                has_alpha: true
+                error: "No valid <svg> root element found."
+            }
+            texture: .None
+        }
+    }
+
+    let vp_res: Result<svg.Viewport, svg.Error> = try {
+        Result.Ok(svg.probe_svg_viewport(bytes, 0u64, 0u64)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let vp0 = match vp_res {
+        .Ok(v) => v
+        .Err(e) => {
+            return DecodedMedia {
+                meta: MediaMeta {
+                    kind: .Svg {
+                        has_unsupported_features: has_unsup
+                        unsupported_hint: move unsup_hint
+                    }
+                    src_w: 0u32
+                    src_h: 0u32
+                    tex_w: 0u32
+                    tex_h: 0u32
+                    file_bytes
+                    has_alpha: true
+                    error: svg_error_message(e)
+                }
+                texture: .None
+            }
+        }
+    }
+
+    let (tw, th) = svg_target_dims(vp0, zoom_pct, dpr, max_tex_edge)
+    let render_res: Result<svg.Surface, svg.Error> = try {
+        let vp_scaled = svg.probe_svg_viewport(bytes, tw, th)?
+        let canvas = svg.canvas_try_new(vp_scaled.width, vp_scaled.height)?
+        svg.render_svg_into(bytes, vp_scaled, 0u32, true, mut canvas, mut ctx)
+        Result.Ok(svg.canvas_into_surface(move canvas))
+    } catch {
+        e => Result.Err(e)
+    }
+
+    match move render_res {
+        .Ok(surf) => {
+            let sw = surf.width.to_u32()
+            let sh = surf.height.to_u32()
+            DecodedMedia {
+                meta: MediaMeta {
+                    kind: .Svg {
+                        has_unsupported_features: has_unsup
+                        unsupported_hint: move unsup_hint
+                    }
+                    src_w: vp0.width.to_u32()
+                    src_h: vp0.height.to_u32()
+                    tex_w: sw
+                    tex_h: sh
+                    file_bytes
+                    has_alpha: true
+                }
+                texture: .Some(PendingTexture {
+                    w: sw
+                    h: sh
+                    rgba: move surf.pixels
+                })
+            }
+        }
+        .Err(e) => DecodedMedia {
+            meta: MediaMeta {
+                kind: .Svg {
+                    has_unsupported_features: has_unsup
+                    unsupported_hint: move unsup_hint
+                }
+                src_w: vp0.width.to_u32()
+                src_h: vp0.height.to_u32()
+                tex_w: 0u32
+                tex_h: 0u32
+                file_bytes
+                has_alpha: true
+                error: svg_error_message(e)
+            }
+            texture: .None
+        }
+    }
+}
+
+/// Convenience one-shot SVG rasterizer creating a fresh `svg.Context`.
+pub fn rasterize_svg_bytes(
+    bytes: [u8],
+    zoom_pct: u64 = 100u64,
+    dpr: f32 = 2.0,
+    max_tex_edge: u32 = 2048u32,
+) -> DecodedMedia {
+    let ctx = svg.svg_context_new()
+    rasterize_svg_with_ctx(bytes, zoom_pct, dpr, max_tex_edge, mut ctx)
+}
+
+/// Resolves and decodes a local relative image referenced from a Markdown document (`base_dir + rel_path`).
+/// Never performs network I/O and strictly rejects paths escaping `base_dir`.
+pub fn decode_markdown_inline_image(
+    base_dir: str,
+    rel_path: str,
+    max_tex_edge: u32 = MAX_INLINE_TEX_EDGE,
+) -> Option<PendingTexture> needs { std.sys.Fs } {
+    if base_dir.is_empty() || !is_safe_relative_local_image(rel_path) { return .None }
+    let full_path = std.path.join(base_dir, rel_path)
+    if is_svg_path(full_path) {
+        let st = bloodpad.watch.stat_file(full_path)
+        if !st.exists || st.size > MAX_SVG_FILE_BYTES { return .None }
+        let raw_opt: Option<Vec<u8>> = try {
+            .Some(std.sys.Fs.read(full_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(bytes) = move raw_opt else { return .None }
+        let dec = rasterize_svg_bytes(bytes.view_of(), 100u64, 2.0, max_tex_edge)
+        return move dec.texture
+    }
+    let dec = decode_raster_file(full_path, max_tex_edge)
+    move dec.texture
+}

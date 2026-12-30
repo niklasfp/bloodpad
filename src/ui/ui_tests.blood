@@ -914,3 +914,203 @@ test "UI: Save All refreshes open Compare with Saved diff to identical" {
         }
     }
 }
+
+test "rich preview strict context-awareness across Text, Markdown, SVG, and Image tabs + ui.Tape UI driving" {
+    // 1. Plain non-Markdown Text tab: preview tags (193..197, 537) disabled; text actions enabled
+    let st = bloodpad.state.state_with_tab("main.blood", "/tmp/main.blood", bloodpad.buffer.TextBuffer.from_str("pub fn hi() {}\n"))
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 193u32)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 194u32)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 195u32)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 196u32)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 197u32)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 537u32)
+    assert bloodpad.gui.is_menu_tag_enabled(st, 13u32) // Save enabled
+    assert bloodpad.gui.is_menu_tag_enabled(st, 70u32) // Find enabled
+
+    // 2. Markdown tab: 193/194/537 enabled, media-only 195..197 disabled; palette exposes Toggle Markdown Preview
+    bloodpad.state.reduce(mut st, .OpenFileLoaded {
+        title: "GUIDE.md"
+        path: "/tmp/GUIDE.md"
+        buf: bloodpad.buffer.TextBuffer.from_str("# Guide\n\n- [x] Ready\n\n| A | B |\n| - | - |\n| 1 | 2 |\n")
+    })
+    assert bloodpad.gui.is_menu_tag_enabled(st, 193u32)
+    assert bloodpad.gui.is_menu_tag_enabled(st, 194u32)
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 195u32)
+    assert bloodpad.gui.is_menu_tag_enabled(st, 537u32)
+    let md_pal = bloodpad.state.filter_palette_commands(st, "Toggle Markdown Preview")
+    assert !md_pal.is_empty()
+
+    // 3. SVG tab: opens in Preview (.Full), so 193..197 + 537 + Save enabled, while source-editor Find/GoToLine/Edit are disabled until Split/Source!
+    bloodpad.state.reduce(mut st, .OpenFileLoaded {
+        title: "logo.svg"
+        path: "/tmp/logo.svg"
+        buf: bloodpad.buffer.TextBuffer.from_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"120\" height=\"80\" viewBox=\"0 0 120 80\"><rect width=\"120\" height=\"80\" fill=\"#38bdf8\"/></svg>")
+    })
+    assert bloodpad.gui.is_menu_tag_enabled(st, 193u32)
+    assert bloodpad.gui.is_menu_tag_enabled(st, 194u32)
+    assert bloodpad.gui.is_menu_tag_enabled(st, 195u32)
+    assert bloodpad.gui.is_menu_tag_enabled(st, 196u32)
+    assert bloodpad.gui.is_menu_tag_enabled(st, 197u32)
+    assert bloodpad.gui.is_menu_tag_enabled(st, 13u32)  // Save enabled even in Full Preview
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 70u32) // Find disabled while source editor is hidden in Full Preview
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 74u32) // Go to Line disabled in Full Preview
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 34u32) // Paste disabled in Full Preview
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 161u32) // Side-by-side Code Split disabled in Full Preview
+    bloodpad.state.reduce(mut st, .SetPreviewLayout { layout: .Off })
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 195u32)
+    assert bloodpad.gui.is_menu_tag_enabled(st, 193u32)
+    assert bloodpad.gui.is_menu_tag_enabled(st, 70u32)  // Find re-enabled in Source view!
+    assert bloodpad.gui.is_menu_tag_enabled(st, 74u32)  // Go to Line re-enabled in Source view!
+
+    // 4. Binary Raster Image tab: ALL text-only & diff menu tags disabled; file/tab/media-preview tags enabled!
+    let px = Vec.filled<u8>(16u64 * 16u64 * 4u64, 180u8)
+    let png_b = image.png_encode(image.Image { w: 16u32, h: 16u32, pixels: move px })?
+    let dec = bloodpad.preview.decode_raster_bytes(png_b.view_of(), "photo.png", 4096u32)
+    bloodpad.state.reduce(mut st, .OpenMediaLoaded {
+        title: "photo.png"
+        path: "/tmp/photo.png"
+        meta: move dec.meta
+        rgba: move dec.texture
+        replace_active: false
+    })
+    // Text-only & Diff tags strictly disabled on binary Image tab
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 13u32)  // Save
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 14u32)  // Save As
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 30u32)  // Undo
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 50u32)  // Select All
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 70u32)  // Find
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 74u32)  // Go to Line
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 89u32)  // Scope Inspector
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 158u32) // Live Tail
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 161u32) // Code Split View
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 165u32) // Encoding
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 167u32) // Document Summary
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 179u32) // Outline
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 183u32) // Compare with Saved
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 184u32) // Compare with Git HEAD
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 185u32) // Next Change Hunk
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 186u32) // Previous Change Hunk
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 193u32) // Toggle MD/SVG Preview
+    assert !bloodpad.gui.is_menu_tag_enabled(st, 200u32) // Language item
+    // Valid Image tab actions remain enabled (including Save All because other open text tabs exist!)
+    assert bloodpad.gui.is_menu_tag_enabled(st, 15u32)  // Save All enabled when any text tab is open
+    assert bloodpad.gui.is_menu_tag_enabled(st, 16u32)  // Reload from Disk
+    assert bloodpad.gui.is_menu_tag_enabled(st, 17u32)  // Reveal in Finder
+    assert bloodpad.gui.is_menu_tag_enabled(st, 18u32)  // Close
+    assert bloodpad.gui.is_menu_tag_enabled(st, 86u32)  // Zoom In
+    assert bloodpad.gui.is_menu_tag_enabled(st, 87u32)  // Zoom Out
+    assert bloodpad.gui.is_menu_tag_enabled(st, 88u32)  // Reset Zoom
+    assert bloodpad.gui.is_menu_tag_enabled(st, 168u32) // Rename File
+    assert bloodpad.gui.is_menu_tag_enabled(st, 169u32) // Move to Trash
+    assert bloodpad.gui.is_menu_tag_enabled(st, 195u32) // Fit to Window
+    assert bloodpad.gui.is_menu_tag_enabled(st, 196u32) // Actual Size 100%
+    assert bloodpad.gui.is_menu_tag_enabled(st, 197u32) // Cycle Background
+    assert bloodpad.gui.is_menu_tag_enabled(st, 537u32) // Rich Preview submenu
+    // Command Palette hides text-only commands (e.g. Go to Line, Encoding) on Image tabs and shows Fit to Window
+    let img_pal_goto = bloodpad.state.filter_palette_commands(st, "Go to Line")
+    for gi in 0u64..img_pal_goto.len() {
+        assert !(img_pal_goto[gi].msg is .OpenGoToLine)
+        assert !(img_pal_goto[gi].msg is .OpenEncodingPicker)
+    }
+    let img_pal_enc = bloodpad.state.filter_palette_commands(st, "Encoding")
+    for ei in 0u64..img_pal_enc.len() {
+        assert !(img_pal_enc[ei].msg is .OpenEncodingPicker)
+    }
+    let img_pal_fit = bloodpad.state.filter_palette_commands(st, "Fit to Window")
+    assert !img_pal_fit.is_empty()
+
+    // Verify new macOS menu tags 193..197 map to valid Msg variants
+    for t in 193u32..=197u32 {
+        assert bloodpad.gui.map_macos_menu_cmd(t, st).is_some()
+    }
+
+    // 5. Headless `ui.Tape` UI rendering & pointer-cursor check across Markdown Split, SVG Split/Full, and Image Zoom/Backdrop
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1280.0, 800.0)
+    bloodpad.state.reduce(mut st, .SetViewportSize { w: 1280.0, h: 800.0 })
+
+    // On Image tab: media_preview_pane lays out cleanly, pointer cursor stays .Default (not I-beam!)
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    let media_id = ui.key("root").child("shell").child("editor_body").child("media_preview_pane")
+    assert scene.rect_of(media_id).is_some()
+    assert bloodpad.gui.resolve_editor_cursor(st, ui.Rect { x: 0.0, y: 0.0, w: 1000.0, h: 600.0 }, 400.0, 300.0) is .Default
+
+    // Click zoom-in & backdrop pills via `ui.Tape` on the Image tab!
+    let zin_id = media_id.child("media_hdr").child("media_hdr_r").child("media_zin")
+    let bg_id = media_id.child("media_hdr").child("media_hdr_r").child("media_bg_btn")
+    if scene.rect_of(zin_id) is .Some(zr) {
+        if scene.rect_of(bg_id) is .Some(br) {
+            let tape = ui.Tape {
+                steps: [
+                    .Down { x: zr.x + 6.0, y: zr.y + 6.0 }
+                    .Up { x: zr.x + 6.0, y: zr.y + 6.0 }
+                    .Down { x: br.x + 6.0, y: br.y + 6.0 }
+                    .Up { x: br.x + 6.0, y: br.y + 6.0 }
+                ]
+            }
+            let run = tape.run_with(mut scene, mut st, mut sh, ui.OutlineText {}, bloodpad.gui.draw, bloodpad.gui.on_msg)
+            assert run.kinds.len() == 4u64
+            assert st.tabs[st.active_tab].preview.preview_zoom_pct == 125u64
+            assert st.tabs[st.active_tab].preview.preview_backdrop is .Dark
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // Switch to Markdown tab (idx 1), toggle Split Preview via Cmd+Shift+V / Ctrl+Shift+V, verify both code + preview panes!
+    bloodpad.state.reduce(mut st, .SelectTab { idx: 1u64 })
+    scene.invalidate()
+    let cmd_sh = if std.os.macos() { ui.Mods { cmd: true, shift: true } } else { ui.Mods { ctrl: true, shift: true } }
+    scene.input_with(mut st, .Key { key: .Char { ch: 'v' }, mods: cmd_sh }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert st.tabs[1].preview.preview_layout is .Split
+    scene.invalidate()
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    let body_id = ui.key("root").child("shell").child("editor_body")
+    assert scene.rect_of(body_id.child("code_col")).is_some()
+    assert scene.rect_of(body_id.child("md_preview_pane")).is_some()
+
+    // Switch to SVG tab (idx 2), toggle Split mode and verify both XML source + SVG media preview render cleanly!
+    bloodpad.state.reduce(mut st, .SelectTab { idx: 2u64 })
+    bloodpad.state.reduce(mut st, .SetPreviewLayout { layout: .Split })
+    scene.invalidate()
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    assert scene.rect_of(body_id.child("code_col")).is_some()
+    assert scene.rect_of(body_id.child("media_preview_pane")).is_some()
+
+    // 6. Verify 2D horizontal/vertical pan actually moves `media_frame` on a zoomed wide image!
+    let wide_px = Vec.filled<u8>(600u64 * 400u64 * 4u64, 160u8)
+    let wide_png = image.png_encode(image.Image { w: 600u32, h: 400u32, pixels: move wide_px })?
+    let dec_w = bloodpad.preview.decode_raster_bytes(wide_png.view_of(), "wide_pan.png", 4096u32)
+    bloodpad.state.reduce(mut st, .OpenMediaLoaded {
+        title: "wide_pan.png"
+        path: "/tmp/wide_pan.png"
+        meta: move dec_w.meta
+        rgba: move dec_w.texture
+        replace_active: false
+    })
+    // Zoom to 300% (1800x1200 > 1280x800 viewport) so both horizontal and vertical panning are active
+    bloodpad.state.reduce(mut st, .PreviewZoomReset)
+    bloodpad.state.reduce(mut st, .PreviewZoomIn)
+    bloodpad.state.reduce(mut st, .PreviewZoomIn)
+    bloodpad.state.reduce(mut st, .PreviewZoomIn)
+    bloodpad.state.reduce(mut st, .PreviewZoomIn)
+    assert st.tabs[st.active_tab].preview.preview_zoom_pct == 300u64
+    scene.invalidate()
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    let frame_id = media_id.child("media_scroll").child("media_stage_pad").child("media_frame")
+    let r0 = scene.rect_of(frame_id)
+    assert r0.is_some()
+    bloodpad.state.reduce(mut st, .PreviewPan { dx: -140.0, dy: 90.0 })
+    scene.invalidate()
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    let r1 = scene.rect_of(frame_id)
+    assert r1.is_some()
+    if r0 is .Some(a) {
+        if r1 is .Some(b) {
+            assert b.x < a.x - 100.0
+            assert b.y > a.y + 60.0
+        }
+    }
+}

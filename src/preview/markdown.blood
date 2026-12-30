@@ -1,0 +1,991 @@
+/// Pure-Blood GFM Markdown preview parser backed by `pkg/md` (`md.EventStream` + `Bookmark` replay)
+/// with bidirectional source-offset mapping and syntax-highlighted fenced code blocks.
+namespace bloodpad.preview
+
+/// Soft preview byte cap for very large Markdown files so the UI stays responsive.
+pub const MAX_PREVIEW_MARKDOWN_BYTES: u64 = 524_288u64
+
+/// Chunk size fed into `md.EventStream.feed` (64 KiB).
+pub const MD_FEED_CHUNK_BYTES: u64 = 65_536u64
+
+/// Deferral threshold triggering `EventStream.begin_index()` + `rewind()` for forward link refs.
+pub const MD_DEFER_INDEX_THRESHOLD: u64 = 65_536u64
+
+/// Task checkbox state on a GFM list item.
+@derive(Copy, Eq, Hash, Show)
+pub enum MdTaskState {
+    None
+    Unchecked
+    Checked
+}
+
+/// Visual emphasis / semantic role for one coalesced inline Markdown run.
+@derive(Copy, Eq, Hash, Show)
+pub enum MdRunKind {
+    Plain
+    Strong
+    Em
+    StrongEm
+    Strike
+    Code
+    Link
+    ImageAlt
+}
+
+/// One coalesced inline span inside a heading, paragraph, list item, or table cell.
+pub struct MdRun {
+    pub text: str
+    pub kind: MdRunKind
+    pub href: str
+    pub safe: bool = true
+}
+
+/// One parsed GFM table cell holding coalesced inline runs.
+pub struct MdTableCell {
+    pub runs: Vec<MdRun>
+}
+
+/// One syntax-highlighted line inside a fenced code block (decoupled from `bloodpad.model`).
+pub struct MdCodeLine {
+    pub text: str
+    pub spans: Vec<bloodpad.textmate.TokenSpan>
+}
+
+/// Structured top-level or blockquote-nested Markdown block ready for `pkg/ui` rendering.
+pub enum MdBlock {
+    Heading {
+        level: u64
+        src_start: u64
+        src_end: u64
+        src_line: u64
+        runs: Vec<MdRun>
+    }
+    Paragraph {
+        src_start: u64
+        src_end: u64
+        src_line: u64
+        runs: Vec<MdRun>
+    }
+    CodeBlock {
+        lang: str
+        code: str
+        hl_lines: Vec<MdCodeLine>
+        total_lines: u64
+        src_start: u64
+        src_end: u64
+        src_line: u64
+    }
+    BlockQuote {
+        depth: u64
+        blocks: Vec<MdBlock>
+        src_start: u64
+        src_end: u64
+        src_line: u64
+    }
+    ListItem {
+        depth: u64
+        ordered: bool
+        ordinal: u64
+        task: MdTaskState
+        tight: bool
+        runs: Vec<MdRun>
+        src_start: u64
+        src_end: u64
+        src_line: u64
+    }
+    Table {
+        headers: Vec<MdTableCell>
+        aligns: Vec<md.Align>
+        rows: Vec<Vec<MdTableCell>>
+        total_rows: u64
+        src_start: u64
+        src_end: u64
+        src_line: u64
+    }
+    HorizontalRule {
+        src_start: u64
+        src_line: u64
+    }
+    ImageBlock {
+        alt: str
+        dest: str
+        title: str
+        src_start: u64
+        src_end: u64
+        src_line: u64
+    }
+    RawHtmlNotice {
+        preview: str
+        src_start: u64
+        src_line: u64
+    }
+}
+
+/// Parsed Markdown preview document cached per tab revision.
+pub struct MdDoc {
+    pub rev: u64
+    pub blocks: Vec<MdBlock>
+    pub truncated: bool
+    pub total_bytes: u64
+    pub used_bookmark_index: bool = false
+    pub local_images: Vec<str> = []
+}
+
+/// Returns the starting source line (`0`-indexed) of any `MdBlock`.
+pub fn MdBlock.source_line(b: MdBlock) -> u64 {
+    match b {
+        .Heading { src_line, .. } => src_line
+        .Paragraph { src_line, .. } => src_line
+        .CodeBlock { src_line, .. } => src_line
+        .BlockQuote { src_line, .. } => src_line
+        .ListItem { src_line, .. } => src_line
+        .Table { src_line, .. } => src_line
+        .HorizontalRule { src_line, .. } => src_line
+        .ImageBlock { src_line, .. } => src_line
+        .RawHtmlNotice { src_line, .. } => src_line
+    }
+}
+
+/// Returns `true` if `dest` is a safe local relative image path (no scheme, not absolute, no parent traversal).
+pub fn is_safe_relative_local_image(dest: str) -> bool {
+    let d = dest.trim()
+    if d.is_empty() || d.len() > 512u64 { return false }
+    let lo = d.lower()
+    if lo.starts_with("http://") || lo.starts_with("https://") || lo.starts_with("data:") || lo.starts_with("file:") || lo.starts_with("mailto:") || lo.starts_with("javascript:") {
+        return false
+    }
+    if d.byte(0u64) == '/' || d.byte(0u64) == '\\' { return false }
+    // Reject Windows drive paths like `C:\...`
+    if d.len() >= 2u64 && d.byte(1u64) == ':' { return false }
+    // Reject parent escapes (`..`) so Markdown preview stays confined to the document's folder subtree.
+    let norm = d.replace("\\", "/")
+    let parts = norm.split("/")
+    for i in 0u64..parts.len() {
+        if parts[i] == ".." { return false }
+    }
+    true
+}
+
+/// Returns `true` when `href` is a safe `http://` or `https://` web URL.
+pub fn is_safe_external_url(href: str) -> bool {
+    let lo = href.trim().lower()
+    lo.starts_with("http://") || lo.starts_with("https://")
+}
+
+/// Converts a slice of UTF-8 bytes into an owned `str` lossily (never fails).
+priv fn bytes_str(bytes: [u8]) -> str {
+    bloodpad.buffer.bytes_to_utf8_lossy(bytes)
+}
+
+/// Pushes an inline run while coalescing adjacent runs with identical `(kind, href, safe)`.
+priv fn push_coalesced_run(
+    mut runs: Vec<MdRun>,
+    text: str,
+    kind: MdRunKind,
+    href: str,
+    safe: bool,
+) {
+    if text.is_empty() { return }
+    let n = runs.len()
+    if n > 0u64 {
+        let last = n - 1u64
+        if runs[last].kind == kind && runs[last].href == href && runs[last].safe == safe {
+            runs[last].text.push(text)
+            return
+        }
+    }
+    runs.push(MdRun {
+        text: text.clone()
+        kind
+        href: href.clone()
+        safe
+    })
+}
+
+/// Computes the active `MdRunKind` from emphasis/strong/del/link nesting counters.
+priv fn active_run_kind(strong_d: u64, em_d: u64, del_d: u64, link_d: u64) -> MdRunKind {
+    if link_d > 0u64 {
+        .Link
+    } else if del_d > 0u64 {
+        .Strike
+    } else if strong_d > 0u64 && em_d > 0u64 {
+        .StrongEm
+    } else if strong_d > 0u64 {
+        .Strong
+    } else if em_d > 0u64 {
+        .Em
+    } else {
+        .Plain
+    }
+}
+
+/// Parsed inline result, plus optional single standalone image info when a paragraph only holds one image.
+priv struct ParsedInlines {
+    pub runs: Vec<MdRun>
+    pub single_image: Option<(str, str, str)>
+    pub local_images: Vec<str>
+}
+
+/// Mutable state accumulated across `md.Inlines.parse` / `parse_cell` callbacks.
+priv struct InlineSink {
+    pub runs: Vec<MdRun>
+    pub local_images: Vec<str>
+    pub strong_d: u64
+    pub em_d: u64
+    pub del_d: u64
+    pub link_d: u64
+    pub cur_href: str
+    pub cur_safe: bool
+    pub img_depth: u64
+    pub img_dest: str
+    pub img_title: str
+    pub img_alt: str
+    pub saw_non_image_content: bool
+    pub image_count: u64
+    pub first_img_alt: str
+    pub first_img_dest: str
+    pub first_img_title: str
+}
+
+priv fn handle_inline_event(mut st: InlineSink, ev: md.Inline) {
+    match ev {
+        .Text { text } => {
+            let s = bytes_str(text)
+            if st.img_depth > 0u64 {
+                st.img_alt.push(s)
+            } else {
+                if !s.trim().is_empty() { st.saw_non_image_content = true }
+                let kind = active_run_kind(st.strong_d, st.em_d, st.del_d, st.link_d)
+                push_coalesced_run(mut st.runs, s, kind, st.cur_href, st.cur_safe)
+            }
+        }
+        .Code { text } => {
+            let s = bytes_str(text)
+            if st.img_depth > 0u64 {
+                st.img_alt.push(s)
+            } else {
+                st.saw_non_image_content = true
+                push_coalesced_run(mut st.runs, s, .Code, st.cur_href, st.cur_safe)
+            }
+        }
+        .Html { text } => {
+            let s = bytes_str(text).trim()
+            if !s.is_empty() && st.img_depth == 0u64 {
+                st.saw_non_image_content = true
+                push_coalesced_run(mut st.runs, s, .Code, "", true)
+            }
+        }
+        .Autolink { kind, text, safe } => {
+            let s = bytes_str(text)
+            if st.img_depth > 0u64 {
+                st.img_alt.push(s)
+            } else {
+                st.saw_non_image_content = true
+                let url = match kind {
+                    .Www => "https://$s"
+                    .Email => "mailto:$s"
+                    .Uri | .Address => s.clone()
+                }
+                push_coalesced_run(mut st.runs, s, .Link, url, safe)
+            }
+        }
+        .Open { tag } => {
+            match tag {
+                .Em => { st.em_d += 1u64 }
+                .Strong => { st.strong_d += 1u64 }
+                .Del => { st.del_d += 1u64 }
+            }
+        }
+        .Close { tag } => {
+            match tag {
+                .Em => { if st.em_d > 0u64 { st.em_d -= 1u64 } }
+                .Strong => { if st.strong_d > 0u64 { st.strong_d -= 1u64 } }
+                .Del => { if st.del_d > 0u64 { st.del_d -= 1u64 } }
+            }
+        }
+        .Link { dest, safe, .. } => {
+            st.link_d += 1u64
+            if st.link_d == 1u64 {
+                st.cur_href = bytes_str(dest)
+                st.cur_safe = safe
+            }
+        }
+        .EndLink => {
+            if st.link_d > 0u64 { st.link_d -= 1u64 }
+            if st.link_d == 0u64 {
+                st.cur_href = ""
+                st.cur_safe = true
+            }
+        }
+        .Image { dest, title, .. } => {
+            st.img_depth += 1u64
+            if st.img_depth == 1u64 {
+                st.img_dest = bytes_str(dest).trim()
+                st.img_title = match title {
+                    .Some(tb) => bytes_str(tb)
+                    .None => ""
+                }
+                st.img_alt = ""
+            }
+        }
+        .EndImage => {
+            if st.img_depth > 0u64 { st.img_depth -= 1u64 }
+            if st.img_depth == 0u64 {
+                st.image_count += 1u64
+                if st.image_count == 1u64 {
+                    st.first_img_alt = st.img_alt.clone()
+                    st.first_img_dest = st.img_dest.clone()
+                    st.first_img_title = st.img_title.clone()
+                }
+                if is_safe_relative_local_image(st.img_dest) {
+                    st.local_images.push(st.img_dest.clone())
+                }
+                let alt_lbl = if !st.img_alt.is_empty() {
+                    "[image: ${st.img_alt}]"
+                } else if !st.img_dest.is_empty() {
+                    "[image: ${st.img_dest}]"
+                } else {
+                    "[image]"
+                }
+                push_coalesced_run(mut st.runs, alt_lbl, .ImageAlt, st.img_dest.clone(), true)
+                st.img_dest = ""
+                st.img_title = ""
+                st.img_alt = ""
+            }
+        }
+        .Break { kind } => {
+            if st.img_depth > 0u64 {
+                st.img_alt.push(" ")
+            } else {
+                let s = match kind {
+                    .Soft => " "
+                    .Hard => "\n"
+                }
+                let rk = active_run_kind(st.strong_d, st.em_d, st.del_d, st.link_d)
+                push_coalesced_run(mut st.runs, s, rk, st.cur_href, st.cur_safe)
+            }
+        }
+    }
+}
+
+/// Parses inline Markdown bytes using `md.Inlines.parse` (or `parse_cell` for table cells).
+priv fn parse_inline_runs(
+    mut inlines: md.Inlines,
+    bytes: [u8],
+    is_cell: bool,
+) -> ParsedInlines {
+    let st = InlineSink {
+        runs: []
+        local_images: []
+        strong_d: 0u64
+        em_d: 0u64
+        del_d: 0u64
+        link_d: 0u64
+        cur_href: ""
+        cur_safe: true
+        img_depth: 0u64
+        img_dest: ""
+        img_title: ""
+        img_alt: ""
+        saw_non_image_content: false
+        image_count: 0u64
+        first_img_alt: ""
+        first_img_dest: ""
+        first_img_title: ""
+    }
+
+    if is_cell {
+        inlines.parse_cell(bytes) { ev => handle_inline_event(mut st, ev) }
+    } else {
+        inlines.parse(bytes) { ev => handle_inline_event(mut st, ev) }
+    }
+
+    let single_image: Option<(str, str, str)> = if !is_cell && !st.saw_non_image_content && st.image_count == 1u64 && !st.first_img_dest.is_empty() {
+        .Some((move st.first_img_alt, move st.first_img_dest, move st.first_img_title))
+    } else {
+        .None
+    }
+    ParsedInlines {
+        runs: move st.runs
+        single_image: move single_image
+        local_images: move st.local_images
+    }
+}
+
+/// Resolves a fenced code-block language tag (`blood`, `ts`, `rust`, `json`, `sh`, etc.) to a loaded grammar index.
+pub fn find_grammar_for_fence_lang(grammars: [bloodpad.textmate.TmGrammar], raw_info: str) -> Option<u64> {
+    let trimmed = raw_info.trim()
+    if trimmed.is_empty() || grammars.is_empty() { return .None }
+    // Take only the first whitespace-delimited token of the info string.
+    let end: u64 = 0u64
+    while end < trimmed.len() && trimmed.byte(end) != ' ' && trimmed.byte(end) != '\t' && trimmed.byte(end) != '{' {
+        end += 1u64
+    }
+    let tok_v: view str = trimmed[0u64..end]
+    let tok = tok_v.to_owned().lower()
+    if tok.is_empty() { return .None }
+
+    let synth_file = if tok == "blood" {
+        "x.blood"
+    } else if tok == "ts" || tok == "typescript" || tok == "tsx" {
+        "x.ts"
+    } else if tok == "js" || tok == "javascript" || tok == "jsx" || tok == "mjs" {
+        "x.js"
+    } else if tok == "rs" || tok == "rust" {
+        "x.rs"
+    } else if tok == "py" || tok == "python" {
+        "x.py"
+    } else if tok == "json" || tok == "jsonc" {
+        "x.json"
+    } else if tok == "sh" || tok == "bash" || tok == "zsh" || tok == "shell" {
+        "x.sh"
+    } else if tok == "c" || tok == "h" {
+        "x.c"
+    } else if tok == "cpp" || tok == "cxx" || tok == "cc" || tok == "c++" {
+        "x.cpp"
+    } else if tok == "go" || tok == "golang" {
+        "x.go"
+    } else if tok == "html" || tok == "htm" {
+        "x.html"
+    } else if tok == "xml" || tok == "svg" {
+        "x.xml"
+    } else if tok == "css" || tok == "scss" {
+        "x.css"
+    } else if tok == "sql" {
+        "x.sql"
+    } else if tok == "toml" {
+        "x.toml"
+    } else if tok == "yaml" || tok == "yml" {
+        "x.yaml"
+    } else if tok == "md" || tok == "markdown" {
+        "x.md"
+    } else if tok == "lua" {
+        "x.lua"
+    } else {
+        "x.$tok"
+    }
+    let idx = bloodpad.textmate.detect_grammar_index(grammars, synth_file)
+    if idx < grammars.len() && grammars[idx].scope_name != "text.plain" {
+        .Some(idx)
+    } else {
+        .None
+    }
+}
+
+/// Slugifies a heading text into a lowercase hyphenated GitHub-style `#anchor` key.
+pub fn slugify_heading(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let prev_dash = false
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push_byte(b)
+            prev_dash = false
+        } else if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+            prev_dash = false
+        } else if b == ' ' || b == '-' || b == '_' {
+            if !prev_dash && !out.is_empty() {
+                out.push_byte('-')
+                prev_dash = true
+            }
+        }
+    }
+    let s = bloodpad.buffer.bytes_to_utf8_lossy(out.view_of())
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '-' {
+        end -= 1u64
+    }
+    let v: view str = s[0u64..end]
+    v.to_owned()
+}
+
+/// Finds the 0-indexed source line of the first heading matching a `#fragment` anchor in `doc`.
+pub fn find_heading_line_for_anchor(doc: MdDoc, raw_anchor: str) -> Option<u64> {
+    let trimmed = raw_anchor.trim()
+    let frag = if trimmed.starts_with("#") {
+        let v: view str = trimmed[1u64..trimmed.len()]
+        v.to_owned()
+    } else {
+        trimmed
+    }
+    let target = slugify_heading(frag)
+    if target.is_empty() { return .None }
+    for i in 0u64..doc.blocks.len() {
+        if doc.blocks[i] is .Heading { src_line, runs, .. } {
+            let txt = std.bytes.Bytes.with_capacity(64u64)
+            for ri in 0u64..runs.len() {
+                txt.push_str(runs[ri].text)
+            }
+            let hstr = bloodpad.buffer.bytes_to_utf8_lossy(txt.view_of())
+            if slugify_heading(hstr) == target {
+                return .Some(src_line)
+            }
+        }
+    }
+    .None
+}
+
+/// Tokenizes fenced code block content into `(Vec<MdCodeLine>, total_lines)` reusing BloodPad's TextMate engine.
+priv fn highlight_code_block(
+    code: str,
+    lang: str,
+    grammars: [bloodpad.textmate.TmGrammar],
+) -> (Vec<MdCodeLine>, u64) {
+    let lines = code.lines()
+    let total_lines = lines.len()
+    let max_lines: u64 = 160u64
+    let lim = if total_lines < max_lines { total_lines } else { max_lines }
+    let out: Vec<MdCodeLine> = Vec.with_capacity(lim)
+    let g_opt = find_grammar_for_fence_lang(grammars, lang)
+    let st = bloodpad.textmate.LineState.initial()
+    for i in 0u64..lim {
+        let ln = lines[i].clone()
+        let spans: Vec<bloodpad.textmate.TokenSpan> = match g_opt {
+            .Some(gi) => {
+                let (sp, nxt) = bloodpad.textmate.tokenize_line(grammars[gi], ln, st)
+                st = move nxt
+                move sp
+            }
+            .None => []
+        }
+        out.push(MdCodeLine {
+            text: move ln
+            spans: move spans
+        })
+    }
+    (move out, total_lines)
+}
+
+/// Records a unique local relative image path into `out` (capped at 16 distinct images per doc).
+priv fn record_local_image(mut out: Vec<str>, dest: str) {
+    if out.len() >= 16u64 || !is_safe_relative_local_image(dest) { return }
+    for i in 0u64..out.len() {
+        if out[i] == dest { return }
+    }
+    out.push(dest.clone())
+}
+
+/// Mutable state threaded through `md.EventStream` batch callbacks.
+priv struct ParseSink {
+    pub blocks: Vec<MdBlock>
+    pub quote_depth: u64
+    pub quote_buf: Vec<MdBlock>
+    pub quote_start: u64
+    pub quote_end: u64
+    pub quote_line: u64
+    pub list_depth: u64
+    pub list_ordered: Vec<bool>
+    pub list_ordinal: Vec<u64>
+    pub list_task: Vec<MdTaskState>
+    pub list_item_emitted: Vec<bool>
+    pub local_images: Vec<str>
+}
+
+priv fn sink_push_block(mut sink: ParseSink, move blk: MdBlock) {
+    if sink.quote_depth > 0u64 {
+        sink.quote_buf.push(move blk)
+    } else {
+        sink.blocks.push(move blk)
+    }
+}
+
+priv fn flush_quote_if_nonempty(mut sink: ParseSink) {
+    if sink.quote_buf.is_empty() { return }
+    let inner = std.mem.replace(mut sink.quote_buf, [])
+    sink.blocks.push(.BlockQuote {
+        depth: if sink.quote_depth > 0u64 { sink.quote_depth } else { 1u64 }
+        blocks: move inner
+        src_start: sink.quote_start
+        src_end: sink.quote_end
+        src_line: sink.quote_line
+    })
+}
+
+priv fn convert_task(t: md.TaskState) -> MdTaskState {
+    match t {
+        .None => .None
+        .Unchecked => .Unchecked
+        .Checked => .Checked
+    }
+}
+
+/// Records newline byte starts from `chunk` once per byte range (O(N) single pass across entire document).
+priv fn record_chunk_newlines(
+    mut line_starts: Vec<u64>,
+    chunk: [u8],
+    base_off: u64,
+    mut scanned_upto: u64,
+) {
+    let chunk_end = base_off + chunk.len()
+    if chunk_end <= scanned_upto { return }
+    let start_i = if scanned_upto > base_off { scanned_upto - base_off } else { 0u64 }
+    for i in start_i..chunk.len() {
+        if chunk[i] == '\n' {
+            line_starts.push(base_off + i + 1u64)
+        }
+    }
+    scanned_upto = chunk_end
+}
+
+/// Maps a byte offset to its 0-indexed source line via O(log L) binary search over `line_starts`.
+priv fn offset_to_line_fast(line_starts: [u64], byte_off: u64) -> u64 {
+    let n = line_starts.len()
+    if n <= 1u64 { return 0u64 }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if line_starts[mid] <= byte_off {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Processes one drained `md.Batch` into `ParseSink`.
+priv fn consume_batch(
+    mut sink: ParseSink,
+    batch: md.Batch,
+    mut inlines: md.Inlines,
+    line_starts: [u64],
+    grammars: [bloodpad.textmate.TmGrammar],
+) {
+    let evs = batch.events
+    let text = batch.text
+    let srcs = batch.sources
+    let cols = batch.columns
+    for i in 0u64..evs.len() {
+        let sp = if i < srcs.len() { srcs[i] } else { md.Span { start: 0u64, end: 0u64 } }
+        let src_start = sp.start
+        let src_end = sp.end
+        match evs[i] {
+            .Quote { count } => {
+                if sink.quote_depth == 0u64 {
+                    sink.quote_start = src_start
+                    sink.quote_end = src_end
+                    sink.quote_line = offset_to_line_fast(line_starts, src_start)
+                }
+                sink.quote_depth += count
+            }
+            .EndQuote { count } => {
+                if count >= sink.quote_depth {
+                    sink.quote_depth = 0u64
+                    flush_quote_if_nonempty(mut sink)
+                } else {
+                    sink.quote_depth -= count
+                }
+            }
+            .Item { kind, position, task } => {
+                let is_ord = kind is .Ordered { .. }
+                let ord_n: u64 = match kind {
+                    .Bullet => 0u64
+                    .Ordered { start } => start
+                }
+                match position {
+                    .First { .. } => {
+                        sink.list_depth += 1u64
+                        sink.list_ordered.push(is_ord)
+                        sink.list_ordinal.push(ord_n)
+                        sink.list_task.push(convert_task(task))
+                        sink.list_item_emitted.push(false)
+                    }
+                    .Next => {
+                        let ln = sink.list_ordered.len()
+                        if ln > 0u64 {
+                            let top = ln - 1u64
+                            sink.list_ordered[top] = is_ord
+                            sink.list_ordinal[top] = ord_n
+                            sink.list_task[top] = convert_task(task)
+                            sink.list_item_emitted[top] = false
+                        } else {
+                            sink.list_depth = 1u64
+                            sink.list_ordered.push(is_ord)
+                            sink.list_ordinal.push(ord_n)
+                            sink.list_task.push(convert_task(task))
+                            sink.list_item_emitted.push(false)
+                        }
+                    }
+                }
+            }
+            .EndItem => {}
+            .EndList { count, .. } => {
+                let c = count
+                while c > 0u64 && sink.list_depth > 0u64 {
+                    sink.list_depth -= 1u64
+                    let _ = try { sink.list_ordered.pop()?; true } catch { NotFound => false }
+                    let _ = try { sink.list_ordinal.pop()?; true } catch { NotFound => false }
+                    let _ = try { sink.list_task.pop()?; true } catch { NotFound => false }
+                    let _ = try { sink.list_item_emitted.pop()?; true } catch { NotFound => false }
+                    c -= 1u64
+                }
+            }
+            .Heading { level, text: hspan } => {
+                let src_line = offset_to_line_fast(line_starts, src_start)
+                let parsed = parse_inline_runs(mut inlines, hspan.slice(text), false)
+                for li in 0u64..parsed.local_images.len() {
+                    record_local_image(mut sink.local_images, parsed.local_images[li])
+                }
+                sink_push_block(mut sink, .Heading {
+                    level
+                    src_start
+                    src_end
+                    src_line
+                    runs: move parsed.runs
+                })
+            }
+            .Para { text: pspan, .. } => {
+                let src_line = offset_to_line_fast(line_starts, src_start)
+                let parsed = parse_inline_runs(mut inlines, pspan.slice(text), false)
+                for li in 0u64..parsed.local_images.len() {
+                    record_local_image(mut sink.local_images, parsed.local_images[li])
+                }
+                if sink.list_depth > 0u64 && !sink.list_item_emitted.is_empty() {
+                    let top = sink.list_item_emitted.len() - 1u64
+                    if !sink.list_item_emitted[top] {
+                        sink.list_item_emitted[top] = true
+                        let tight = md.is_tight_para(evs, i)
+                        sink_push_block(mut sink, .ListItem {
+                            depth: sink.list_depth
+                            ordered: sink.list_ordered[top]
+                            ordinal: sink.list_ordinal[top]
+                            task: sink.list_task[top]
+                            tight
+                            runs: move parsed.runs
+                            src_start
+                            src_end
+                            src_line
+                        })
+                        continue
+                    }
+                }
+                match move parsed.single_image {
+                    .Some((alt, dest, title)) => {
+                        sink_push_block(mut sink, .ImageBlock {
+                            alt: move alt
+                            dest: move dest
+                            title: move title
+                            src_start
+                            src_end
+                            src_line
+                        })
+                    }
+                    .None => {
+                        sink_push_block(mut sink, .Paragraph {
+                            src_start
+                            src_end
+                            src_line
+                            runs: move parsed.runs
+                        })
+                    }
+                }
+            }
+            .Rule => {
+                let src_line = offset_to_line_fast(line_starts, src_start)
+                sink_push_block(mut sink, .HorizontalRule { src_start, src_line })
+            }
+            .Code { info, text: cspan } => {
+                let src_line = offset_to_line_fast(line_starts, src_start)
+                let lang_raw = bytes_str(info.slice(text)).trim()
+                let lang_end: u64 = 0u64
+                while lang_end < lang_raw.len() && lang_raw.byte(lang_end) != ' ' && lang_raw.byte(lang_end) != '\t' {
+                    lang_end += 1u64
+                }
+                let lang_v: view str = lang_raw[0u64..lang_end]
+                let lang = lang_v.to_owned()
+                let code = bytes_str(cspan.slice(text))
+                let (hl_lines, total_lines) = highlight_code_block(code, lang, grammars)
+                sink_push_block(mut sink, .CodeBlock {
+                    lang: move lang
+                    code: move code
+                    hl_lines: move hl_lines
+                    total_lines
+                    src_start
+                    src_end
+                    src_line
+                })
+            }
+            .Raw { text: rspan } => {
+                let raw = bytes_str(rspan.slice(text)).trim()
+                if !raw.is_empty() {
+                    let src_line = offset_to_line_fast(line_starts, src_start)
+                    let prev = if raw.len() > 96u64 {
+                        let cut = raw.floor_char_boundary(96u64)
+                        let sub: view str = raw[0u64..cut]
+                        "${sub.to_owned()}…"
+                    } else {
+                        raw
+                    }
+                    sink_push_block(mut sink, .RawHtmlNotice {
+                        preview: move prev
+                        src_start
+                        src_line
+                    })
+                }
+            }
+            .Table { text: tspan, layout } => {
+                let src_line = offset_to_line_fast(line_starts, src_start)
+                let tbytes = tspan.slice(text)
+                let col_start = layout.start
+                let col_end = if layout.end <= cols.len() { layout.end } else { cols.len() }
+                let col_n = if col_end > col_start { col_end - col_start } else { 0u64 }
+                let headers: Vec<MdTableCell> = Vec.with_capacity(col_n)
+                let aligns: Vec<md.Align> = Vec.with_capacity(col_n)
+                for ci in col_start..col_end {
+                    let tc = cols[ci]
+                    aligns.push(tc.align)
+                    let parsed = parse_inline_runs(mut inlines, tc.cell.slice(tbytes), true)
+                    for li in 0u64..parsed.local_images.len() {
+                        record_local_image(mut sink.local_images, parsed.local_images[li])
+                    }
+                    headers.push(MdTableCell { runs: move parsed.runs })
+                }
+
+                // Parse table body rows starting at `layout.body` (counting total rows even beyond 256 cap)
+                let rows: Vec<Vec<MdTableCell>> = []
+                let total_rows: u64 = 0u64
+                let cell_spans: Vec<md.Span> = []
+                let pos = if layout.body <= tbytes.len() { layout.body } else { tbytes.len() }
+                while pos < tbytes.len() {
+                    let row_end = pos
+                    while row_end < tbytes.len() && tbytes[row_end] != '\n' {
+                        row_end += 1u64
+                    }
+                    if row_end > pos {
+                        total_rows += 1u64
+                        if rows.len() < 256u64 {
+                            let row_slice = tbytes[pos..row_end]
+                            cell_spans.clear()
+                            md.split_table_row(row_slice, mut cell_spans)
+                            let row_cells: Vec<MdTableCell> = Vec.with_capacity(col_n)
+                            for ci in 0u64..col_n {
+                                if ci < cell_spans.len() {
+                                    let cbytes = cell_spans[ci].slice(row_slice)
+                                    let parsed = parse_inline_runs(mut inlines, cbytes, true)
+                                    for li in 0u64..parsed.local_images.len() {
+                                        record_local_image(mut sink.local_images, parsed.local_images[li])
+                                    }
+                                    row_cells.push(MdTableCell { runs: move parsed.runs })
+                                } else {
+                                    row_cells.push(MdTableCell { runs: [] })
+                                }
+                            }
+                            rows.push(move row_cells)
+                        }
+                    }
+                    pos = if row_end < tbytes.len() { row_end + 1u64 } else { row_end }
+                }
+
+                sink_push_block(mut sink, .Table {
+                    headers: move headers
+                    aligns: move aligns
+                    rows: move rows
+                    total_rows
+                    src_start
+                    src_end
+                    src_line
+                })
+            }
+        }
+    }
+}
+
+/// Parses a `TextBuffer` into a structured GFM `MdDoc` using `md.EventStream` in 64 KiB chunks.
+/// Builds a single-pass O(N) newline offset table while streaming chunks so line mapping is O(log L)
+/// per block even on heavily edited piece tables. When deferred link-reference bytes exceed 64 KiB,
+/// uses `EventStream.begin_index()` + `rewind()` to resolve forward `[ref]: url` definitions cleanly.
+pub fn parse_markdown_doc(
+    buf: bloodpad.buffer.TextBuffer,
+    grammars: [bloodpad.textmate.TmGrammar],
+    max_bytes: u64 = MAX_PREVIEW_MARKDOWN_BYTES,
+) -> MdDoc {
+    let total_bytes = buf.total_bytes
+    let cap = if max_bytes == 0u64 { MAX_PREVIEW_MARKDOWN_BYTES } else { max_bytes }
+    let limit = if total_bytes > cap { cap } else { total_bytes }
+    let truncated = total_bytes > cap || buf.is_paged()
+
+    let stream = md.EventStream.new(.Gfm)
+    let sink = ParseSink {
+        blocks: []
+        quote_depth: 0u64
+        quote_buf: []
+        quote_start: 0u64
+        quote_end: 0u64
+        quote_line: 0u64
+        list_depth: 0u64
+        list_ordered: []
+        list_ordinal: []
+        list_task: []
+        list_item_emitted: []
+        local_images: []
+    }
+    let line_starts: Vec<u64> = [0u64]
+    let scanned_upto: u64 = 0u64
+
+    let used_bookmark = false
+    let offset: u64 = 0u64
+    let replay_start: u64 = 0u64
+    let bm_opt: Option<md.EventStream.Bookmark> = .None
+
+    // Phase 1: Stream 64 KiB chunks; if deferral grows past 64 KiB, switch to index mode via Bookmark!
+    while offset < limit {
+        let take = if limit - offset > MD_FEED_CHUNK_BYTES { MD_FEED_CHUNK_BYTES } else { limit - offset }
+        let chunk = buf.read_range_cached(offset, take)
+        if chunk.is_empty() { break }
+        record_chunk_newlines(mut line_starts, chunk.view_of(), offset, mut scanned_upto)
+        let ls_view = line_starts.view_of()
+        stream.feed(chunk.view_of()) { batch, mut inlines =>
+            consume_batch(mut sink, batch, mut inlines, ls_view, grammars)
+        }
+        offset += chunk.len()
+        if !used_bookmark && stream.deferred_bytes() > MD_DEFER_INDEX_THRESHOLD && offset < limit {
+            used_bookmark = true
+            replay_start = offset
+            bm_opt = .Some(stream.begin_index())
+            break
+        }
+    }
+
+    // Phase 2 (only when forward-reference deferral crossed 64 KiB): index suffix, rewind, and replay!
+    if move bm_opt is .Some(bm) {
+        let idx_off = replay_start
+        while idx_off < limit {
+            let take = if limit - idx_off > MD_FEED_CHUNK_BYTES { MD_FEED_CHUNK_BYTES } else { limit - idx_off }
+            let chunk = buf.read_range_cached(idx_off, take)
+            if chunk.is_empty() { break }
+            record_chunk_newlines(mut line_starts, chunk.view_of(), idx_off, mut scanned_upto)
+            stream.feed(chunk.view_of()) { _batch, mut _inlines => }
+            idx_off += chunk.len()
+        }
+        stream.rewind(move bm)
+
+        let ls_view = line_starts.view_of()
+        let rep_off = replay_start
+        while rep_off < limit {
+            let take = if limit - rep_off > MD_FEED_CHUNK_BYTES { MD_FEED_CHUNK_BYTES } else { limit - rep_off }
+            let chunk = buf.read_range_cached(rep_off, take)
+            if chunk.is_empty() { break }
+            stream.feed(chunk.view_of()) { batch, mut inlines =>
+                consume_batch(mut sink, batch, mut inlines, ls_view, grammars)
+            }
+            rep_off += chunk.len()
+        }
+    }
+
+    let ls_fin = line_starts.view_of()
+    stream.finish() { batch, mut inlines =>
+        consume_batch(mut sink, batch, mut inlines, ls_fin, grammars)
+    }
+    flush_quote_if_nonempty(mut sink)
+
+    MdDoc {
+        rev: buf.rev
+        blocks: move sink.blocks
+        truncated
+        total_bytes
+        used_bookmark_index: used_bookmark
+        local_images: move sink.local_images
+    }
+}

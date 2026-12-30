@@ -6,7 +6,7 @@ namespace bloodpad.gui
 // =============================================================================
 
 pub fn list_scenes() -> str {
-    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\nfind-in-files\ncode-folding\nsplit-view\nsummary-modal\ntier3-sidebars\nmacro-modal\nhome-page\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\ncommand-palette\nquick-open-modal\nquick-open-empty\ncontext-menu-editor\ncontext-menu-tab\nhover-tooltip\nsettings-modal\nsettings-typography\nsettings-updates\nsettings-updates-available\nsettings-updates-staged\nabout-modal\nabout-update-available\nupdate-restart-modal\nfile-menu\nnarrow-1024\ndiff-side-by-side\ndiff-inline\ngit-gutter-status\n"
+    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\nfind-in-files\ncode-folding\nsplit-view\nsummary-modal\ntier3-sidebars\nmacro-modal\nhome-page\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\ncommand-palette\nquick-open-modal\nquick-open-empty\ncontext-menu-editor\ncontext-menu-tab\nhover-tooltip\nsettings-modal\nsettings-typography\nsettings-updates\nsettings-updates-available\nsettings-updates-staged\nabout-modal\nabout-update-available\nupdate-restart-modal\nfile-menu\nnarrow-1024\ndiff-side-by-side\ndiff-inline\ngit-gutter-status\nmarkdown-preview-split\nmarkdown-preview-light\nsvg-preview-tab\nimage-preview-tab\nimage-preview-16bit\nmarkdown-preview-narrow\n"
 }
 
 /// Deterministic fixture base text for `diff-side-by-side`, `diff-inline`, and `git-gutter-status` scenes.
@@ -75,6 +75,92 @@ priv fn setup_diff_fixture(
     }
 }
 
+/// Deterministic rich GFM Markdown document for visual audit scenes.
+priv fn sample_audit_markdown() -> str {
+    "# BloodPad Rich Preview\n\nLive **GitHub Flavored Markdown** preview powered by pure-Blood `pkg/md` with *zero external dependencies*, ~~garbled binary panes~~, and [source-synced navigation](https://github.com/niklasfp/bloodpad).\n\n## Release Checklist\n\n- [x] Streaming `md.EventStream` + `Bookmark` forward-ref replay\n- [x] Syntax-highlighted fenced code blocks via built-in grammars\n- [x] Native SVG & 16-bit TIFF/PNG preview tabs\n- [ ] Optional export to PDF\n\n> **Design Principle:** Keep CPU pixel buffers freed immediately after GPU upload and never auto-fetch remote `https://` images.\n\n## Supported Media Matrix\n\n| Format | Bit Depth | Alpha | Engine |\n| :--- | :---: | :---: | ---: |\n| **PNG / TIFF** | `8 & 16-bit` | Yes | `pkg/image` |\n| **TGA 1.0 & 2.0** | `8-bit` | Yes | `pkg/image` |\n| **SVG 1.1** | `Vector` | Yes | `pkg/svg` |\n| **GIF (Animated)** | `8-bit` | Yes | `pkg/image` |\n\n## Example Blood Code\n\n```blood\npub fn render_preview(path: str) -> u64 {\n    let caps = image.Caps { max_pixels: 32_000_000u64, max_chunks: 4096u64 }\n    caps.max_pixels\n}\n```\n\n---\n\n![Architecture emblem](emblem.png)\n"
+}
+
+/// Deterministic rich multi-layer SVG vector artwork for `svg-preview-tab`.
+priv fn sample_audit_svg() -> str {
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"340\" viewBox=\"0 0 480 340\">\n  <defs>\n    <linearGradient id=\"cardBg\" x1=\"0%\" y1=\"0%\" x2=\"100%\" y2=\"100%\">\n      <stop offset=\"0%\" stop-color=\"#1e1b4b\" stop-opacity=\"0.96\"/>\n      <stop offset=\"55%\" stop-color=\"#3b0764\" stop-opacity=\"0.92\"/>\n      <stop offset=\"100%\" stop-color=\"#7f1d1d\" stop-opacity=\"0.94\"/>\n    </linearGradient>\n    <linearGradient id=\"ringAccent\" x1=\"0%\" y1=\"0%\" x2=\"100%\" y2=\"100%\">\n      <stop offset=\"0%\" stop-color=\"#f43f5e\"/>\n      <stop offset=\"100%\" stop-color=\"#38bdf8\"/>\n    </linearGradient>\n  </defs>\n  <rect x=\"24\" y=\"20\" width=\"432\" height=\"300\" rx=\"28\" fill=\"url(#cardBg)\" stroke=\"#f43f5e\" stroke-opacity=\"0.55\" stroke-width=\"2\"/>\n  <circle cx=\"156\" cy=\"170\" r=\"82\" fill=\"none\" stroke=\"url(#ringAccent)\" stroke-width=\"14\"/>\n  <circle cx=\"156\" cy=\"170\" r=\"50\" fill=\"#f43f5e\" fill-opacity=\"0.22\" stroke=\"#fb7185\" stroke-width=\"3\"/>\n  <polygon points=\"156,124 192,192 120,192\" fill=\"#f8fafc\" fill-opacity=\"0.92\"/>\n  <rect x=\"268\" y=\"92\" width=\"148\" height=\"24\" rx=\"12\" fill=\"#38bdf8\" fill-opacity=\"0.88\"/>\n  <rect x=\"268\" y=\"132\" width=\"118\" height=\"16\" rx=\"8\" fill=\"#e2e8f0\" fill-opacity=\"0.65\"/>\n  <rect x=\"268\" y=\"160\" width=\"136\" height=\"16\" rx=\"8\" fill=\"#e2e8f0\" fill-opacity=\"0.42\"/>\n  <rect x=\"268\" y=\"196\" width=\"82\" height=\"34\" rx=\"10\" fill=\"#f43f5e\"/>\n  <rect x=\"362\" y=\"196\" width=\"54\" height=\"34\" rx=\"10\" fill=\"#10b981\" fill-opacity=\"0.85\"/>\n  <path d=\"M 64 276 Q 160 238 240 272 T 416 266\" fill=\"none\" stroke=\"#38bdf8\" stroke-width=\"4\" stroke-opacity=\"0.78\"/>\n</svg>\n"
+}
+
+/// Generates a deterministic translucent RGBA8 PNG in memory (`480x320`) with rounded frame,
+/// transparency margins (showcasing checkerboard), and glowing geometric waves.
+priv fn make_synthetic_audit_png(w: u32, h: u32) -> Vec<u8> {
+    let npix = w.to_u64() * h.to_u64()
+    let pixels = Vec.filled<u8>(npix * 4u64, 0u8)
+    let cx = w.to_f32() * 0.5
+    let cy = h.to_f32() * 0.5
+    let max_r = if cx < cy { cx * 0.82 } else { cy * 0.82 }
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let fx = x.to_f32()
+            let fy = y.to_f32()
+            let dx = fx - cx
+            let dy = fy - cy
+            let dist = std.f32.sqrt(dx * dx + dy * dy)
+            let off = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+            let in_card = x >= 28u32 && x + 28u32 < w && y >= 24u32 && y + 24u32 < h
+            if dist <= max_r {
+                let u = fx / w.to_f32()
+                let v = fy / h.to_f32()
+                let ring = dist > max_r * 0.68 && dist < max_r * 0.84
+                let r_f = if ring { 244.0 } else { 36.0 + u * 185.0 }
+                let g_f = if ring { 63.0 + v * 120.0 } else { 72.0 + (1.0 - v) * 145.0 }
+                let b_f = if ring { 142.0 + u * 96.0 } else { 155.0 + v * 88.0 }
+                let edge_a = if dist > max_r - 3.0 { ((max_r - dist) / 3.0) * 255.0 } else { 255.0 }
+                pixels[off] = r_f.to_u64().to_u8()
+                pixels[off + 1u64] = g_f.to_u64().to_u8()
+                pixels[off + 2u64] = b_f.to_u64().to_u8()
+                pixels[off + 3u64] = if edge_a < 0.0 { 0u8 } else if edge_a > 255.0 { 255u8 } else { edge_a.to_u64().to_u8() }
+            } else if in_card {
+                let u = fx / w.to_f32()
+                let v = fy / h.to_f32()
+                pixels[off] = (24.0 + u * 44.0).to_u64().to_u8()
+                pixels[off + 1u64] = (30.0 + v * 52.0).to_u64().to_u8()
+                pixels[off + 2u64] = (54.0 + u * 72.0).to_u64().to_u8()
+                pixels[off + 3u64] = 176u8
+            } else {
+                // Transparent outer border so procedural checkerboard is clearly visible!
+                pixels[off + 3u64] = 0u8
+            }
+        }
+    }
+    let img = image.Image { w, h, pixels: move pixels }
+    try { image.png_encode(img)? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => []
+    }
+}
+
+/// Generates a deterministic 16-bit RGBA16 TIFF in memory (`480x320`) exercising `image.Image16` + `tiff_encode_16`.
+priv fn make_synthetic_audit_tiff16(w: u32, h: u32) -> Vec<u8> {
+    let npix = w.to_u64() * h.to_u64()
+    let samples = Vec.filled<u16>(npix * 4u64, 0u16)
+    for y in 0u32..h {
+        let vf = y.to_f32() / (if h > 1u32 { (h - 1u32).to_f32() } else { 1.0 })
+        for x in 0u32..w {
+            let uf = x.to_f32() / (if w > 1u32 { (w - 1u32).to_f32() } else { 1.0 })
+            let off = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+            let band = ((x / 40u32) + (y / 40u32)) % 2u32 == 0u32
+            let boost: f32 = if band { 1.0 } else { 0.82 }
+            let r16 = (uf * 62000.0 * boost + 3000.0).to_u64()
+            let g16 = ((1.0 - uf * 0.4) * vf * 58000.0 * boost + 4000.0).to_u64()
+            let b16 = ((1.0 - vf) * 60000.0 * boost + 5000.0).to_u64()
+            let border = x < 18u32 || x + 18u32 >= w || y < 18u32 || y + 18u32 >= h
+            let a16: u16 = if border { 0u16 } else { 65535u16 }
+            samples[off] = if r16 > 65535u64 { 65535u16 } else { r16.to_u16() }
+            samples[off + 1u64] = if g16 > 65535u64 { 65535u16 } else { g16.to_u16() }
+            samples[off + 2u64] = if b16 > 65535u64 { 65535u16 } else { b16.to_u16() }
+            samples[off + 3u64] = a16
+        }
+    }
+    let img16 = image.Image16 { width: w, height: h, color: .Rgba, samples: move samples }
+    try { image.tiff_encode_16(img16, image.TiffEncodeOptions {})? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => []
+    }
+}
+
 /// Captures one settled Retina 2x offscreen GPU screenshot (with `.Tick` animation settle).
 priv fn capture_settled_png(
     mut sh: ui.Window,
@@ -83,15 +169,19 @@ priv fn capture_settled_png(
     out_path: str,
 ) -> bool needs { std.sys.Fs, ui.WindowHost } {
     bloodpad.state.sync_host_buffers(mut state)
+    let _ = sync_preview_textures(mut sh, mut state)
     scene.invalidate()
     let k1 = scene.step_host_with(state, mut sh) { st, mut v => draw(st, mut v) }
     let _ = sh.present_offscreen(mut scene, k1, true)
+    flush_stale_gpu_images(mut sh, mut state)
 
     scene.input_with(mut state, .Tick { now_ns: scene.now_ns + 650_000_000u64 }, draw, on_msg)
     sync_panel_scroll_metrics(scene, mut state)
+    let _ = sync_preview_textures(mut sh, mut state)
     scene.invalidate()
     let k2 = scene.step_host_with(state, mut sh) { st, mut v => draw(st, mut v) }
     let _ = sh.present_offscreen(mut scene, k2, true)
+    flush_stale_gpu_images(mut sh, mut state)
 
     sh.screenshot(out_path)
 }
@@ -111,6 +201,7 @@ pub fn render_single_scene(
     let scene = ui.Scene.new<bloodpad.model.Msg>(w, h)
     let state = bloodpad.state.initial_state()
     state.host_quad_frost = sh.caps.has_cap(.QuadFrost)
+    defer release_all_preview_textures(mut sh, mut state)
     let _ = bloodpad.config.load_pluggable_grammars(mut state)
     load_system_fonts(mut state)
     bloodpad.state.reduce(mut state, .SetViewportSize { w, h })
@@ -120,23 +211,64 @@ pub fn render_single_scene(
     bloodpad.state.reduce(mut state, .SetViewportCols { cols: (usable_w / mono_char_w(state.font_pt)).to_u64() })
 
     if open_paths.len() > 0u64 {
+        let threshold = state.settings.paged_threshold_mb * 1_048_576u64
         for fi in 0u64..open_paths.len() {
-            let fp = open_paths[fi].clone()
-            let opened: Result<bloodpad.buffer.TextBuffer, u8> = try {
-                let b = bloodpad.buffer.TextBuffer.open_file(fp)?
-                Result.Ok(move b)
-            } catch {
-                std.sys.IoError { .. } => Result.Err(0u8)
-            }
-            if opened is .Ok(buf) {
-                bloodpad.state.reduce(mut state, .OpenFileLoaded {
-                    title: bloodpad.state.basename_of(fp)
-                    path: fp
-                    buf: move buf
-                })
-            }
+            let _ = open_path_into_state(mut state, open_paths[fi].clone(), threshold, false)
         }
         bloodpad.state.sync_host_buffers(mut state)
+    } else if scene_name == "markdown-preview-split" || scene_name == "markdown-preview-light" || scene_name == "markdown-preview-narrow" {
+        if scene_name == "markdown-preview-light" {
+            bloodpad.state.reduce(mut state, .SetTheme { id: .ClassicLight })
+        } else {
+            bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        }
+        bloodpad.state.reduce(mut state, .OpenFileLoaded {
+            title: "RELEASE_NOTES.md"
+            path: ""
+            buf: bloodpad.buffer.TextBuffer.from_str(sample_audit_markdown())
+        })
+        bloodpad.state.reduce(mut state, .SetPreviewLayout { layout: .Split })
+        // Stage a synthetic inline local image texture for `emblem.png` so inline image rendering is verified too!
+        let emb_png = make_synthetic_audit_png(220u32, 140u32)
+        let emb_dec = bloodpad.preview.decode_raster_bytes(emb_png.view_of(), "emblem.png", 1024u32)
+        if state.active_tab < state.tabs.len() {
+            let tid = state.tabs[state.active_tab].id
+            bloodpad.state.reduce(mut state, .MarkdownInlineImageLoaded {
+                tab_id: tid
+                dest: "emblem.png"
+                tex: move emb_dec.texture
+            })
+        }
+    } else if scene_name == "svg-preview-tab" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        bloodpad.state.reduce(mut state, .OpenFileLoaded {
+            title: "bloodpad_emblem.svg"
+            path: ""
+            buf: bloodpad.buffer.TextBuffer.from_str(sample_audit_svg())
+        })
+        bloodpad.state.reduce(mut state, .SetPreviewLayout { layout: .Split })
+    } else if scene_name == "image-preview-tab" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        let png_bytes = make_synthetic_audit_png(480u32, 320u32)
+        let dec = bloodpad.preview.decode_raster_bytes(png_bytes.view_of(), "badge_alpha.png", 4096u32)
+        bloodpad.state.reduce(mut state, .OpenMediaLoaded {
+            title: "badge_alpha.png"
+            path: ""
+            meta: move dec.meta
+            rgba: move dec.texture
+            replace_active: false
+        })
+    } else if scene_name == "image-preview-16bit" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        let tiff_bytes = make_synthetic_audit_tiff16(480u32, 320u32)
+        let dec = bloodpad.preview.decode_raster_bytes(tiff_bytes.view_of(), "hdr_ramp_16bit.tiff", 4096u32)
+        bloodpad.state.reduce(mut state, .OpenMediaLoaded {
+            title: "hdr_ramp_16bit.tiff"
+            path: ""
+            meta: move dec.meta
+            rgba: move dec.texture
+            replace_active: false
+        })
     } else if scene_name == "github-black" {
         bloodpad.state.reduce(mut state, .SetTheme { id: .GitHubBlack })
         bloodpad.state.reduce(mut state, .ClickPosition { line: 24u64, col: 14u64, extend: false })
