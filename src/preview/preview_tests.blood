@@ -584,3 +584,64 @@ test "nested blockquotes preserve depth indentation without double padding" {
     // plus ONE outer top pad/border (`9pt`) + ONE outer bottom pad/border (`12pt`) = `48pt` (never double-counted!)
     assert direct_h >= 47.0 && direct_h <= 49.0
 }
+
+test "deeply nested 20000 blockquotes parse and build layout without stack overflow while preserving text" {
+    let grammars = bloodpad.textmate.builtin_grammars()
+    let b = std.bytes.Bytes.with_capacity(20_128u64)
+    for _i in 0u64..20_000u64 {
+        b.push_byte('>')
+    }
+    b.push_str(" deep text\n\nTop-level paragraph after deep quote.\n")
+    let src = b.to_str()?
+    let buf = bloodpad.buffer.TextBuffer.from_str(src)
+    let doc = bloodpad.preview.parse_markdown_doc(buf, grammars.view_of(), bloodpad.preview.MAX_PREVIEW_MARKDOWN_BYTES)
+    let layout = bloodpad.preview.build_md_layout(doc, 480.0, 120u64, 0u64, [], 0u64)
+
+    assert layout.valid
+    assert !layout.doc_empty
+    let saw_deep = false
+    let saw_after = false
+    for ri in 0u64..layout.rows.len() {
+        let r = layout.rows[ri]
+        if r.kind is .ParagraphLine {
+            for k in 0u64..r.runs.len() {
+                if r.runs[k].text.contains("deep text") {
+                    assert r.quote_depth == 4u8
+                    saw_deep = true
+                }
+                if r.runs[k].text.contains("Top-level paragraph") {
+                    assert r.quote_depth == 0u8
+                    saw_after = true
+                }
+            }
+        }
+    }
+    assert saw_deep && saw_after
+}
+
+test "glyph width estimator conservatively sizes digits, ligatures, accented Latin, Greek capitals, and wide Cyrillic" {
+    // Digit '1' matches uniform ASCII digit width (no longer underestimated at 0.35em)
+    let w_ones = bloodpad.preview.est_layout_text_w("1111111111", 13.0, .Sans)
+    let w_eights = bloodpad.preview.est_layout_text_w("8888888888", 13.0, .Sans)
+    assert w_ones == w_eights
+    assert w_ones >= 80.0
+
+    // Ligatures Æ/Œ and æ/œ exceed ordinary ASCII letters
+    let w_ae = bloodpad.preview.est_layout_text_w("ÆŒ", 13.0, .Sans)
+    let w_ab = bloodpad.preview.est_layout_text_w("AB", 13.0, .Sans)
+    assert w_ae > w_ab * 1.4
+    let w_ae_lo = bloodpad.preview.est_layout_text_w("æœ", 13.0, .Sans)
+    let w_ab_lo = bloodpad.preview.est_layout_text_w("ab", 13.0, .Sans)
+    assert w_ae_lo > w_ab_lo * 1.5
+
+    // Greek capitals, wide Cyrillic capitals/lowercase, and accented Latin capitals stay conservative
+    let w_greek = bloodpad.preview.est_layout_text_w("ΣΥΓΚΕΚΡΙΜΕΝΟ", 13.0, .Sans)
+    assert w_greek > 135.0
+    let w_cyr_wide = bloodpad.preview.est_layout_text_w("ЖШЩЮФМЫ", 13.0, .Sans)
+    assert w_cyr_wide > 94.0
+    let w_cyr_lo_wide = bloodpad.preview.est_layout_text_w("жшщюфмы", 13.0, .Sans)
+    let w_cyr_lo_plain = bloodpad.preview.est_layout_text_w("абвгдек", 13.0, .Sans)
+    assert w_cyr_lo_wide > w_cyr_lo_plain * 1.3
+    let w_acc_caps = bloodpad.preview.est_layout_text_w("ÖÜØÅÑŃŹŽ", 13.0, .Sans)
+    assert w_acc_caps > 82.0
+}

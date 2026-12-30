@@ -898,6 +898,12 @@ priv fn draw_markdown_preview_pane(
                                     .Down => .Send(.PreviewScrollLines { delta: 1_000_000, viewport_h })
                                     _ => .Pass
                                 }
+                            } else if !is_mac && ev.mods.ctrl && !ev.mods.cmd && !ev.mods.opt && !ev.mods.shift {
+                                match key {
+                                    .Home => .Send(.PreviewScrollLines { delta: -1_000_000, viewport_h })
+                                    .End => .Send(.PreviewScrollLines { delta: 1_000_000, viewport_h })
+                                    _ => .Pass
+                                }
                             } else if ev.mods.cmd || ev.mods.ctrl || ev.mods.opt {
                                 .Pass
                             } else {

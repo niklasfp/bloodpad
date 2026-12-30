@@ -11,6 +11,12 @@ pub const MD_FEED_CHUNK_BYTES: u64 = 65_536u64
 /// Deferral threshold triggering `EventStream.begin_index()` + `rewind()` for forward link refs.
 pub const MD_DEFER_INDEX_THRESHOLD: u64 = 65_536u64
 
+/// Maximum nested blockquote stack depth retained during parsing (renderer clamps at 4).
+pub const MAX_QUOTE_STACK_DEPTH: u64 = 16u64
+
+/// Maximum recursion depth for `flatten_md_block` as a defense-in-depth stack guard.
+priv const MAX_FLATTEN_DEPTH: u64 = 32u64
+
 /// Task checkbox state on a GFM list item.
 @derive(Copy, Eq, Hash, Show)
 pub enum MdTaskState {
@@ -570,6 +576,7 @@ priv fn record_local_image(mut out: Vec<str>, dest: str) {
 priv struct ParseSink {
     pub blocks: Vec<MdBlock>
     pub quote_depth: u64
+    pub quote_overflow: u64
     pub quote_stack: Vec<Vec<MdBlock>>
     pub quote_starts: Vec<u64>
     pub quote_ends: Vec<u64>
@@ -614,6 +621,7 @@ priv fn pop_one_quote_frame(mut sink: ParseSink) {
 }
 
 priv fn flush_quote_if_nonempty(mut sink: ParseSink) {
+    sink.quote_overflow = 0u64
     while !sink.quote_stack.is_empty() {
         pop_one_quote_frame(mut sink)
     }
@@ -682,17 +690,27 @@ priv fn consume_batch(
             .Quote { count } => {
                 let q_line = offset_to_line_fast(line_starts, src_start)
                 for _qi in 0u64..count {
-                    sink.quote_stack.push([])
-                    sink.quote_starts.push(src_start)
-                    sink.quote_ends.push(src_end)
-                    sink.quote_lines.push(q_line)
+                    if sink.quote_stack.len() < MAX_QUOTE_STACK_DEPTH {
+                        sink.quote_stack.push([])
+                        sink.quote_starts.push(src_start)
+                        sink.quote_ends.push(src_end)
+                        sink.quote_lines.push(q_line)
+                    } else {
+                        sink.quote_overflow += 1u64
+                    }
                 }
                 sink.quote_depth = sink.quote_stack.len()
             }
             .EndQuote { count } => {
                 let rem = count
-                while rem > 0u64 && !sink.quote_stack.is_empty() {
-                    pop_one_quote_frame(mut sink)
+                while rem > 0u64 {
+                    if sink.quote_overflow > 0u64 {
+                        sink.quote_overflow -= 1u64
+                    } else if !sink.quote_stack.is_empty() {
+                        pop_one_quote_frame(mut sink)
+                    } else {
+                        break
+                    }
                     rem -= 1u64
                 }
             }
@@ -928,6 +946,7 @@ pub fn parse_markdown_doc(
     let sink = ParseSink {
         blocks: []
         quote_depth: 0u64
+        quote_overflow: 0u64
         quote_stack: []
         quote_starts: []
         quote_ends: []
@@ -1209,6 +1228,10 @@ pub fn MdLayoutCache.y_for_source_line(cache: MdLayoutCache, line: u64) -> f32 {
 /// Returns `true` for zero-width Unicode combining marks and format characters.
 priv fn is_zero_width_scalar(cp: u32) -> bool {
     (cp >= 0x0300u32 && cp <= 0x036Fu32)
+        || (cp >= 0x0483u32 && cp <= 0x0489u32)
+        || cp == 0x0E31u32
+        || (cp >= 0x0E34u32 && cp <= 0x0E3Au32)
+        || (cp >= 0x0E47u32 && cp <= 0x0E4Eu32)
         || (cp >= 0x1AB0u32 && cp <= 0x1AFFu32)
         || (cp >= 0x1DC0u32 && cp <= 0x1DFFu32)
         || (cp >= 0x20D0u32 && cp <= 0x20FFu32)
@@ -1216,6 +1239,16 @@ priv fn is_zero_width_scalar(cp: u32) -> bool {
         || (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
         || (cp >= 0x200Bu32 && cp <= 0x200Du32)
         || cp == 0xFEFFu32
+}
+
+/// Returns `true` for uppercase letters in Latin Extended-A (`0x0100..=0x017F`) and Latin Extended Additional (`0x1E00..=0x1EFF`).
+priv fn is_latin_ext_upper(cp: u32) -> bool {
+    if cp >= 0x0100u32 && cp <= 0x0137u32 { return (cp % 2u32) == 0u32 }
+    if cp >= 0x0139u32 && cp <= 0x0148u32 { return (cp % 2u32) == 1u32 }
+    if cp >= 0x014Au32 && cp <= 0x0178u32 { return (cp % 2u32) == 0u32 }
+    if cp >= 0x0179u32 && cp <= 0x017Eu32 { return (cp % 2u32) == 1u32 }
+    if cp >= 0x1E00u32 && cp <= 0x1EFFu32 { return (cp % 2u32) == 0u32 }
+    false
 }
 
 /// Returns `true` for wide East Asian / CJK / Fullwidth / Emoji Unicode scalars.
@@ -1256,23 +1289,81 @@ priv fn scalar_advance_em(cp: u32, style: MdTextStyle) -> f32 {
         0.30
     } else if cp == 0x09u32 {
         0.30 * 4.0
-    } else if cp == 0x4Du32 || cp == 0x57u32 || cp == 0x40u32 || cp == 0x25u32 {
+    } else if cp == 0x00C6u32 || cp == 0x0152u32 {
+        // Æ, Œ uppercase ligatures
+        1.10
+    } else if cp == 0x00E6u32 || cp == 0x0153u32 {
+        // æ, œ lowercase ligatures
+        0.95
+    } else if cp == 0x57u32 || cp == 0x0174u32 {
+        // W, Ŵ
+        0.96
+    } else if cp == 0x4Du32 || cp == 0x40u32 || cp == 0x25u32 {
         0.90
     } else if cp == 0x49u32 {
         0.36
     } else if cp >= 0x41u32 && cp <= 0x5Au32 {
         0.74
-    } else if cp == 0x6Du32 || cp == 0x77u32 {
+    } else if (cp >= 0x30u32 && cp <= 0x39u32)
+        || cp == 0x23u32 || cp == 0x24u32 || cp == 0x2Bu32
+        || cp == 0x3Cu32 || cp == 0x3Du32 || cp == 0x3Eu32
+        || cp == 0x5Eu32 || cp == 0x7Eu32 {
+        // Uniform conservative width across ASCII digits `0`–`9` (including `'1'`) and wide math/symbol ASCII
+        0.62
+    } else if cp == 0x26u32 {
+        0.72
+    } else if cp == 0x6Du32 {
+        0.88
+    } else if cp == 0x77u32 || cp == 0x0175u32 {
         0.80
-    } else if cp == 0x69u32 || cp == 0x6Cu32 || cp == 0x31u32
+    } else if cp == 0x69u32 || cp == 0x6Cu32 || cp == 0x6Au32
         || cp == 0x2Eu32 || cp == 0x2Cu32 || cp == 0x3Au32 || cp == 0x3Bu32
-        || cp == 0x27u32 || cp == 0x21u32 || cp == 0x7Cu32
-        || cp == 0x6Au32 || cp == 0x66u32 || cp == 0x74u32 || cp == 0x72u32 {
+        || cp == 0x27u32 || cp == 0x21u32 || cp == 0x7Cu32 {
         0.35
-    } else if cp == 0x2014u32 || (cp >= 0x2500u32 && cp <= 0x257Fu32) {
-        0.96
+    } else if cp == 0x66u32 || cp == 0x74u32 || cp == 0x72u32 {
+        0.42
+    } else if cp == 0x2014u32 || cp == 0x2015u32
+        || (cp >= 0x2190u32 && cp <= 0x21FFu32)
+        || (cp >= 0x2500u32 && cp <= 0x27BFu32) {
+        // Em-dash, horizontal bar, arrows, box drawing, geometric shapes, dingbats
+        0.98
+    } else if cp == 0x00A9u32 || cp == 0x00AEu32
+        || (cp >= 0x00BCu32 && cp <= 0x00BEu32)
+        || cp == 0x2026u32 || cp == 0x2122u32 {
+        // ©, ®, ¼–¾, …, ™
+        0.88
+    } else if (cp >= 0x00C0u32 && cp <= 0x00DEu32 && cp != 0x00D7u32) || is_latin_ext_upper(cp) {
+        // Accented Latin capitals (Latin-1, Latin Extended-A, Latin Extended Additional)
+        0.78
+    } else if (cp >= 0x00E0u32 && cp <= 0x00FFu32 && cp != 0x00F7u32)
+        || (cp >= 0x0100u32 && cp <= 0x017Fu32)
+        || (cp >= 0x1E00u32 && cp <= 0x1EFFu32) {
+        // Accented Latin lowercase
+        0.62
+    } else if (cp >= 0x0386u32 && cp <= 0x03ABu32) || (cp >= 0x1F08u32 && cp <= 0x1FFFu32) {
+        // Greek capitals (basic + monotonic accented + extended Greek)
+        0.86
+    } else if cp == 0x0409u32 || cp == 0x040Au32 {
+        // Wide Cyrillic ligature capitals Љ, Њ
+        1.10
+    } else if cp == 0x0416u32 || cp == 0x0428u32 || cp == 0x0429u32
+        || cp == 0x042Eu32 || cp == 0x0424u32 || cp == 0x041Cu32 || cp == 0x042Bu32 {
+        // Wide Cyrillic capitals Ж, Ш, Щ, Ю, Ф, М, Ы
+        1.02
     } else if cp >= 0x0400u32 && cp <= 0x042Fu32 {
-        0.74
+        // Other Cyrillic capitals
+        0.80
+    } else if cp == 0x0436u32 || cp == 0x0448u32 || cp == 0x0449u32
+        || cp == 0x044Eu32 || cp == 0x0444u32 || cp == 0x043Cu32 || cp == 0x044Bu32
+        || cp == 0x0459u32 || cp == 0x045Au32 {
+        // Wide Cyrillic lowercase ж, ш, щ, ю, ф, м, ы, љ, њ
+        0.86
+    } else if cp >= 0x0430u32 && cp <= 0x045Fu32 {
+        // Other Cyrillic lowercase
+        0.62
+    } else if cp >= 0x0080u32 {
+        // Conservative default for unclassified non-ASCII scripts
+        0.76
     } else {
         0.58
     }
@@ -1578,7 +1669,9 @@ priv fn flatten_md_block(
     avail_w: f32,
     quote_depth: u8,
     inline_dims: [MdInlineDim],
+    nest_depth: u64 = 0u64,
 ) {
+    if nest_depth > MAX_FLATTEN_DEPTH { return }
     let blk_gap: f32 = if quote_depth > 0u8 { 6.0 } else { 11.0 }
     match blk {
         .Heading { level, src_line, runs, .. } => {
@@ -1819,8 +1912,10 @@ priv fn flatten_md_block(
             let inset_delta: f32 = if quote_depth == 0u8 { 26.0 } else { 13.0 }
             let inner_w = if avail_w > inset_delta + 120.0 { avail_w - inset_delta } else { 120.0 }
             let start_idx = rows.len()
-            for bi in 0u64..blocks.len() {
-                flatten_md_block(mut rows, mut cur_y, blocks[bi], inner_w, next_d, inline_dims)
+            if nest_depth < MAX_FLATTEN_DEPTH {
+                for bi in 0u64..blocks.len() {
+                    flatten_md_block(mut rows, mut cur_y, blocks[bi], inner_w, next_d, inline_dims, nest_depth + 1u64)
+                }
             }
             let end_idx = rows.len()
             if quote_depth == 0u8 && end_idx > start_idx {

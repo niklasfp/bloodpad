@@ -1428,16 +1428,16 @@ test "all-caps MIT disclaimer, 6-column table, and nested blockquote render in M
 }
 
 test "unwrapped editor draws full non-ASCII UTF-8 lines across viewport without mid-line byte truncation" {
-    let rule_b = std.bytes.Bytes.with_capacity(512u64)
-    for _i in 0u64..150u64 {
+    let rule_b = std.bytes.Bytes.with_capacity(640u64)
+    for _i in 0u64..190u64 {
         rule_b.push_str("─")
     }
     rule_b.push_str(" │ END-TABLE")
     let rule_line = rule_b.to_str()?
-    assert rule_line.len() > 450u64
+    assert rule_line.len() > 570u64
 
     // `utf8_advance_cols` advances by scalar columns, NOT raw bytes (B3)
-    let end_rule = bloodpad.gui.utf8_advance_cols(rule_line, 0u64, 170u64, 4u64)
+    let end_rule = bloodpad.gui.utf8_advance_cols(rule_line, 0u64, 220u64, 4u64)
     assert end_rule == rule_line.len()
 
     let cyr_b = std.bytes.Bytes.with_capacity(300u64)
@@ -1464,8 +1464,45 @@ test "unwrapped editor draws full non-ASCII UTF-8 lines across viewport without 
     let huge_line = huge_b.to_str()?
     assert bloodpad.gui.utf8_advance_cols(huge_line, 0u64, 168u64, 4u64) == 168u64
 
-    // Render unwrapped editor scene and assert full multi-byte line is laid out (not truncated at byte cap)
-    let doc_text = "$rule_line\n$cyr_line\n$cjk_line\n"
+    // NFD combining marks (`e` + U+0301): combining marks do not consume column budget and stay attached!
+    let nfd_b = std.bytes.Bytes.with_capacity(800u64)
+    for _i in 0u64..210u64 {
+        nfd_b.push_str("e\u{0301}")
+    }
+    let nfd_line = nfd_b.to_str()?
+    assert bloodpad.gui.utf8_advance_cols(nfd_line, 0u64, 210u64, 4u64) == nfd_line.len()
+    // Stopping at 1 column keeps the trailing U+0301 attached to `e` (3 UTF-8 bytes)
+    assert bloodpad.gui.utf8_advance_cols(nfd_line, 0u64, 1u64, 4u64) == 3u64
+
+    // Thai prose with combining vowels & tone marks fills full viewport width
+    let thai_b = std.bytes.Bytes.with_capacity(2048u64)
+    for _i in 0u64..16u64 {
+        thai_b.push_str("ภาษาไทยมีวรรณยุกต์และสระลอยที่ต้องแสดงเต็มบรรทัด ")
+    }
+    let thai_line = thai_b.to_str()?
+
+    // ZWJ family emoji (`👨‍👩‍👧‍👦` = 7 scalars per visible emoji): ZWJ-joined scalars do not burn columns
+    let zwj_b = std.bytes.Bytes.with_capacity(3000u64)
+    for _i in 0u64..100u64 {
+        zwj_b.push_str("👨\u{200D}👩\u{200D}👧\u{200D}👦")
+    }
+    let zwj_line = zwj_b.to_str()?
+    assert bloodpad.gui.utf8_advance_cols(zwj_line, 0u64, 160u64, 4u64) == zwj_line.len()
+    // Stopping at 1 column keeps the entire 25-byte ZWJ family emoji intact
+    assert bloodpad.gui.utf8_advance_cols(zwj_line, 0u64, 1u64, 4u64) == 25u64
+
+    // Adversarial combining-mark spam stays strictly bounded in O(max_cols)
+    let spam_b = std.bytes.Bytes.with_capacity(42_000u64)
+    spam_b.push_byte('a')
+    for _i in 0u64..20_000u64 {
+        spam_b.push_str("\u{0301}")
+    }
+    let spam_line = spam_b.to_str()?
+    let spam_end = bloodpad.gui.utf8_advance_cols(spam_line, 0u64, 168u64, 4u64)
+    assert spam_end < 2048u64 && spam_line.is_char_boundary(spam_end)
+
+    // Render unwrapped editor scene and assert full multi-byte, NFD, Thai, and ZWJ emoji lines fill the viewport!
+    let doc_text = "$rule_line\n$nfd_line\n$thai_line\n$zwj_line\n$cyr_line\n$cjk_line\n"
     let st = bloodpad.state.state_with_tab("table.txt", "/tmp/table.txt", bloodpad.buffer.TextBuffer.from_str(doc_text))
     st.word_wrap = false
     bloodpad.state.reduce(mut st, .SetViewportSize { w: 1380.0, h: 860.0 })
@@ -1473,17 +1510,86 @@ test "unwrapped editor draws full non-ASCII UTF-8 lines across viewport without 
     let sh = ui.FakeShell {}
     let scene = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1380.0, 860.0)
     let _ = scene.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
-    let toks_id = ui.key("root").child("shell").child("editor_body").child("code_col").child("code_surface").index(0u64).child("c").child("toks")
-    let tr_opt: Option<ui.Rect> = match scene.rect_of(toks_id.child("t_0")) {
-        .Some(r) => .Some(r)
-        .None => scene.rect_of(toks_id.child("plain"))
+    let surf_id = ui.key("root").child("shell").child("editor_body").child("code_col").child("code_surface")
+    for row_i in 0u64..4u64 {
+        let code_id = surf_id.index(row_i).child("c")
+        let .Some(code_r) = scene.rect_of(code_id) else {
+            assert false
+            continue
+        }
+        let toks_id = code_id.child("toks")
+        let tr_opt: Option<ui.Rect> = match scene.rect_of(toks_id.child("t_0")) {
+            .Some(r) => .Some(r)
+            .None => scene.rect_of(toks_id.child("plain"))
+        }
+        let .Some(tr) = tr_opt else {
+            assert false
+            continue
+        }
+        // Box-drawing, NFD accented, Thai prose, and ZWJ emoji lines must all span the full code viewport width!
+        assert tr.w >= code_r.w - 20.0
     }
-    let .Some(tr) = tr_opt else {
-        assert false
-        return
+}
+
+test "Markdown preview renders Greek all-caps, wide Cyrillic, ligatures, accented Latin, and 20000 nested blockquotes unclipped" {
+    let md_b = std.bytes.Bytes.with_capacity(24_000u64)
+    md_b.push_str("ΤΟ ΛΟΓΙΣΜΙΚΟ ΠΑΡΕΧΕΤΑΙ \"ΩΣ ΕΧΕΙ\", ΧΩΡΙΣ ΕΓΓΥΗΣΗ ΟΠΟΙΟΥΔΗΠΟΤΕ ΕΙΔΟΥΣ, ΡΗΤΗ Ή ΣΙΩΠΗΡΗ, ΣΥΜΠΕΡΙΛΑΜΒΑΝΟΜΕΝΩΝ ΕΝΔΕΙΚΤΙΚΑ ΤΩΝ ΕΓΓΥΗΣΕΩΝ ΕΜΠΟΡΕΥΣΙΜΟΤΗΤΑΣ, ΚΑΤΑΛΛΗΛΟΤΗΤΑΣ ΓΙΑ ΣΥΓΚΕΚΡΙΜΕΝΟ ΣΚΟΠΟ ΚΑΙ ΜΗ ΠΑΡΑΒΙΑΣΗΣ.\n\n")
+    md_b.push_str("Жужжащая шуршащая щука в **июльский** полдень проплывает мимо широких щитов и **жёлтых шуршащих** камышей, где жёны и юноши наблюдают за штормом.\n\n")
+    md_b.push_str("ÆGTE ŒUVRE D'ART: ÖVER ÅNGERMANLAND MED ØRESUND OCH ÜBUNG — **ÆRØ ŒDIPUS** 1111111111 2026-12-30 9876543210 111,111.11.\n\n")
+    for _qi in 0u64..20_000u64 {
+        md_b.push_byte('>')
     }
-    // 162 glyphs * ~7.5pt > 900pt (old byte-truncated 60 glyphs would be < 460pt)
-    assert tr.w > 850.0
+    md_b.push_str(" deep text\n")
+
+    let st = bloodpad.state.state_with_tab("i18n.md", "/tmp/i18n.md", bloodpad.buffer.TextBuffer.from_str(md_b.to_str()?))
+    bloodpad.state.reduce(mut st, .SetViewportSize { w: 900.0, h: 900.0 })
+    bloodpad.state.reduce(mut st, .SetPreviewLayout { layout: .Split })
+    assert st.tabs[0].preview.md_layout.valid
+
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<bloodpad.model.Msg>(16384u64, 900.0, 900.0)
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    let scroll_id = bloodpad.gui.md_preview_scroll_widget_id()
+
+    let checked_rows: u64 = 0u64
+    let saw_greek_word = false
+    let saw_cyrillic_bold = false
+    let saw_ligature = false
+    let saw_deep_quote = false
+    let rows_n = st.tabs[0].preview.md_layout.rows.len()
+    for ri in 0u64..rows_n {
+        let row = st.tabs[0].preview.md_layout.rows[ri]
+        if !(row.kind is .ParagraphLine) { continue }
+        for k in 0u64..row.runs.len() {
+            if row.runs[k].text.contains("ΣΥΓΚΕΚΡΙΜΕΝΟ") { saw_greek_word = true }
+            if row.runs[k].text.contains("июльский") && (row.runs[k].kind is .Strong) { saw_cyrillic_bold = true }
+            if row.runs[k].text.contains("ŒUVRE") || row.runs[k].text.contains("ÆGTE") { saw_ligature = true }
+            if row.runs[k].text.contains("deep text") && row.quote_depth == 4u8 { saw_deep_quote = true }
+        }
+        let row_id = scroll_id.index(ri)
+        let .Some(row_r) = scene.rect_of(row_id) else { continue }
+        let pg_id = if row.quote_depth > 0u8 {
+            row_id.child("bq_w").child("bq_in").child("bq_c").child("pg")
+        } else {
+            row_id.child("prose").child("pg")
+        }
+        let runs_id = pg_id.child("runs")
+        let .Some(pg_r) = scene.rect_of(pg_id) else {
+            assert false
+            continue
+        }
+        let .Some(runs_r) = scene.rect_of(runs_id) else {
+            assert false
+            continue
+        }
+        // Zero secondary wrapping and zero horizontal/vertical clipping!
+        assert runs_r.h <= 22.0
+        assert runs_r.x + runs_r.w <= pg_r.x + pg_r.w + 0.5
+        assert runs_r.y + runs_r.h <= row_r.y + row_r.h + 0.5
+        checked_rows += 1u64
+    }
+    assert checked_rows >= 8u64
+    assert saw_greek_word && saw_cyrillic_bold && saw_ligature && saw_deep_quote
 }
 
 test "Full Markdown preview respects keyboard modifiers and sets initial focus on session restore" {
@@ -1530,7 +1636,7 @@ test "Full Markdown preview respects keyboard modifiers and sets initial focus o
     )
     assert st.tabs[0].preview.preview_scroll_y > 0.0
 
-    // On macOS, Cmd+Down jumps to bottom and Cmd+Up jumps back to top (S2)
+    // On macOS, Cmd+Down jumps to bottom and Cmd+Up jumps back to top; on Linux/Windows, Ctrl+End / Ctrl+Home (S2)
     if std.os.macos() {
         scene.input_with(
             mut st,
@@ -1542,6 +1648,21 @@ test "Full Markdown preview respects keyboard modifiers and sets initial focus o
         scene.input_with(
             mut st,
             .Key { key: .Up, mods: ui.Mods { ctrl: false, shift: false, opt: false, cmd: true } },
+            bloodpad.gui.draw,
+            bloodpad.gui.on_msg,
+        )
+        assert st.tabs[0].preview.preview_scroll_y == 0.0
+    } else {
+        scene.input_with(
+            mut st,
+            .Key { key: .End, mods: ui.Mods { ctrl: true, shift: false, opt: false, cmd: false } },
+            bloodpad.gui.draw,
+            bloodpad.gui.on_msg,
+        )
+        assert st.tabs[0].preview.preview_scroll_y > 500.0
+        scene.input_with(
+            mut st,
+            .Key { key: .Home, mods: ui.Mods { ctrl: true, shift: false, opt: false, cmd: false } },
             bloodpad.gui.draw,
             bloodpad.gui.on_msg,
         )
