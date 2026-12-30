@@ -318,6 +318,9 @@ pub struct EditorState {
     pub settings_snapshot: Option<SettingsSnapshot>
     pub open_menu: MenuId
     pub force_in_window_menu: bool
+    /// Runtime host capability: `true` when the active window advertises `ui.HostCap.QuadFrost` (macOS Metal).
+    /// Non-persisted; defaults to `false` for deterministic unit tests and non-`QuadFrost` hosts (Linux/Windows).
+    pub host_quad_frost: bool = false
     /// Notepad++ / Five-Pens persistent token highlighters (slots 0..4 for Pens 1..5).
     pub pens: Vec<str>
     pub closed_tabs: Vec<ClosedTabInfo>

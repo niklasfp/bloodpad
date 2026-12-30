@@ -965,6 +965,81 @@ pub fn resolve_palette(id: ThemeId) -> Palette {
     }
 }
 
+/// Floating overlay surface class calibrated for per-quad GPU backdrop blur (`ui.HostCap.QuadFrost`).
+@derive(Copy, Eq, Show)
+pub enum OverlaySurfaceKind {
+    Palette
+    Menu
+    Tooltip
+    Modal
+}
+
+/// Resolved fill, border, and frost strength for one floating overlay card.
+@derive(Copy)
+pub struct OverlaySurface {
+    pub bg: ui.Color
+    pub border: ui.Color
+    pub frost: f32
+}
+
+/// Resolves a calibrated floating overlay surface from `p`.
+/// On hosts without `ui.HostCap.QuadFrost` (Linux, Windows, default `FakeShell`), returns the exact
+/// high-opacity `p.modal_bg` surface with `frost: 0.0`.
+/// On `QuadFrost` hosts (macOS Metal), returns a translucent fill (`bg.a < 0.996`) with per-theme
+/// calibrated frost strength so `QUAD_FROST` smoothly blurs only BloodPad's own base layer.
+pub fn resolve_overlay_surface(
+    p: Palette,
+    host_quad_frost: bool,
+    kind: OverlaySurfaceKind,
+) -> OverlaySurface {
+    if !host_quad_frost {
+        return OverlaySurface {
+            bg: p.modal_bg
+            border: p.border_strong
+            frost: 0.0
+        }
+    }
+    // Use full `frost: 1.0` so `fs_frosted` replaces 100% of the underlying sharp pixels with
+    // the 6-pass Gaussian blur (preventing sharp-text ghosting); card tint alpha controls subtlety.
+    let alpha: f32 = match kind {
+        .Palette => if p.is_light { 0.82 } else if p.is_gpu_fancy { 0.72 } else { 0.80 }
+        .Menu => if p.is_light { 0.85 } else if p.is_gpu_fancy { 0.76 } else { 0.82 }
+        .Tooltip => if p.is_light { 0.88 } else { 0.84 }
+        .Modal => if p.is_light { 0.88 } else if p.is_gpu_fancy { 0.82 } else { 0.86 }
+    }
+    OverlaySurface {
+        bg: p.modal_bg.with_alpha(alpha)
+        border: p.border_strong
+        frost: 1.0
+    }
+}
+
+/// Resolves the full-window dimmed scrim color behind modal dialogs and Command Palette.
+/// On `QuadFrost` hosts, moderates scrim opacity so the blurred base layer rendered beneath the scrim
+/// stays subtly visible through the frosted card while preserving clear focus separation.
+pub fn resolve_modal_backdrop(
+    p: Palette,
+    host_quad_frost: bool,
+    kind: OverlaySurfaceKind,
+) -> ui.Color {
+    if !host_quad_frost {
+        return p.backdrop
+    }
+    let is_palette = kind is .Palette
+    let cap: f32 = if p.is_light {
+        if is_palette { 0.20 } else { 0.22 }
+    } else if is_palette {
+        0.38
+    } else {
+        0.44
+    }
+    if p.backdrop.a > cap {
+        p.backdrop.with_alpha(cap)
+    } else {
+        p.backdrop
+    }
+}
+
 /// Resolves a `ScopeRole` to its syntax color in the given `Palette`.
 pub fn role_color(p: Palette, role: bloodpad.textmate.ScopeRole) -> ui.Color {
     match role {

@@ -1010,20 +1010,25 @@ priv fn draw_modal(
 ) {
     if s.modal is .None { return }
 
+    let backdrop_kind: bloodpad.theme.OverlaySurfaceKind = if s.modal is .CommandPalette { .Palette } else { .Modal }
+    let backdrop_bg = bloodpad.theme.resolve_modal_backdrop(p, s.host_quad_frost, backdrop_kind)
     let backdrop_st = v.style(ui.Style {
-        bg: .Some(p.backdrop)
+        bg: .Some(backdrop_bg)
         overlay: true
         blocks_input: true
     })
+    let modal_surf = bloodpad.theme.resolve_overlay_surface(p, s.host_quad_frost, .Modal)
     let card_st = v.style(ui.Style {
-        bg: .Some(p.modal_bg)
+        bg: .Some(modal_surf.bg)
         border_w: 1.0
-        border: .Some(p.border_strong)
+        border: .Some(modal_surf.border)
         radius: 10.0
         pad: ui.Insets.all(16.0)
         shadow_blur: 24.0
         shadow_dy: 8.0
         shadow_alpha: if p.is_light { 0.22 } else { 0.55 }
+        overlay: true
+        frost: modal_surf.frost
     })
     let title_st = v.style(ui.Style { font: font_semibold(14.5), color: .Some(p.ink) })
     let sub_st = v.style(ui.Style { font: font_sans(12.0), color: .Some(p.muted) })
@@ -1506,15 +1511,18 @@ priv fn draw_modal(
             }
             .CommandPalette => {
                 let cmds = bloodpad.state.filter_palette_commands(s, s.palette_query)
+                let pal_surf = bloodpad.theme.resolve_overlay_surface(p, s.host_quad_frost, .Palette)
                 let pal_card_st = v.style(ui.Style {
-                    bg: .Some(p.modal_bg)
+                    bg: .Some(pal_surf.bg)
                     border_w: 1.0
-                    border: .Some(p.border_strong)
+                    border: .Some(pal_surf.border)
                     radius: 12.0
                     pad: ui.Insets.all(12.0)
                     shadow_blur: 28.0
                     shadow_dy: 10.0
                     shadow_alpha: if p.is_light { 0.24 } else { 0.62 }
+                    overlay: true
+                    frost: pal_surf.frost
                 })
                 let pal_input_wrap = v.style(ui.Style {
                     bg: .Some(p.input_bg)
@@ -1775,15 +1783,18 @@ priv fn draw_context_menu_overlay(
         blocks_input: true
         pad: ui.Insets { left: left_pad, top: top_pad, right: 0.0, bottom: 0.0 }
     })
+    let ctx_surf = bloodpad.theme.resolve_overlay_surface(p, s.host_quad_frost, .Menu)
     let card_st = v.style(ui.Style {
-        bg: .Some(p.modal_bg)
+        bg: .Some(ctx_surf.bg)
         border_w: 1.0
-        border: .Some(p.border_strong)
+        border: .Some(ctx_surf.border)
         radius: 8.0
         pad: ui.Insets.all(6.0)
         shadow_blur: 22.0
         shadow_dy: 6.0
         shadow_alpha: if p.is_light { 0.20 } else { 0.56 }
+        overlay: true
+        frost: ctx_surf.frost
         fade_enter: true
     })
     let mk = os_mod()
@@ -2065,15 +2076,19 @@ priv fn draw_tooltip_overlay(
         blocks_input: false
         pad: ui.Insets { left: left_pad, top: top_pad, right: 0.0, bottom: 0.0 }
     })
+    let tip_surf = bloodpad.theme.resolve_overlay_surface(p, s.host_quad_frost, .Tooltip)
     let card_st = v.style(ui.Style {
-        bg: .Some(p.modal_bg)
+        bg: .Some(tip_surf.bg)
         border_w: 1.0
-        border: .Some(p.border_strong)
+        border: .Some(tip_surf.border)
         radius: 6.0
         pad: ui.Insets.xy(10.0, 6.0)
         shadow_blur: 14.0
         shadow_dy: 4.0
         shadow_alpha: if p.is_light { 0.16 } else { 0.48 }
+        overlay: true
+        blocks_input: false
+        frost: tip_surf.frost
         fade_enter: true
     })
     let title_st = v.style(ui.Style { font: font_semibold(11.5), color: .Some(p.ink) })
