@@ -6,7 +6,7 @@ namespace bloodpad.gui
 // =============================================================================
 
 pub fn list_scenes() -> str {
-    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\ncode-folding\nsplit-view\nsummary-modal\ntier3-sidebars\nmacro-modal\nhome-page\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\ncommand-palette\ncontext-menu-editor\ncontext-menu-tab\nhover-tooltip\nsettings-modal\nsettings-typography\nsettings-updates\nsettings-updates-available\nsettings-updates-staged\nabout-modal\nabout-update-available\nupdate-restart-modal\nfile-menu\nnarrow-1024\n"
+    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\nfind-in-files\ncode-folding\nsplit-view\nsummary-modal\ntier3-sidebars\nmacro-modal\nhome-page\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\ncommand-palette\ncontext-menu-editor\ncontext-menu-tab\nhover-tooltip\nsettings-modal\nsettings-typography\nsettings-updates\nsettings-updates-available\nsettings-updates-staged\nabout-modal\nabout-update-available\nupdate-restart-modal\nfile-menu\nnarrow-1024\n"
 }
 
 /// Captures one settled Retina 2x offscreen GPU screenshot (with `.Tick` animation settle).
@@ -81,6 +81,12 @@ pub fn render_single_scene(
         bloodpad.state.reduce(mut state, .SearchDrawerMoveSelection { delta: 1 })
         let usable_sr = if h > 390.0 { h - 390.0 } else { 140.0 }
         bloodpad.state.reduce(mut state, .SetViewportRows { rows: (usable_sr / line_height_pt(state.font_pt, state.settings.line_height_pct)).to_u64() })
+    } else if scene_name == "find-in-files" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        bloodpad.state.reduce(mut state, .OpenFindInFiles)
+        bloodpad.state.reduce(mut state, .SetFindQuery { text: "walk" })
+        bloodpad.state.reduce(mut state, .SetSearchDir { text: "src" })
+        bloodpad.state.reduce(mut state, .SetSearchGlob { text: "*.blood" })
     } else if scene_name == "code-folding" {
         bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
         bloodpad.state.reduce(mut state, .ToggleFoldAtLine { line: 5u64 })

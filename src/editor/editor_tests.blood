@@ -105,7 +105,7 @@ test "extended case, line, and bookmark batch transforms are UTF-8 safe and full
 }
 
 test "multi-tab search, Find in Files with glob and .git exclusion, bookmark-all-matches, and live UI drawer click-to-jump" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys } {
         // 1. Glob matching unit checks
         assert bloodpad.search.glob_matches("", "anything.rs")
         assert bloodpad.search.glob_matches("*.blood;*.ts", "main.blood")
@@ -140,7 +140,15 @@ test "multi-tab search, Find in Files with glob and .git exclusion, bookmark-all
         let bin_bytes: Vec<u8> = ['n', 'e', 'e', 'd', 'l', 'e', 0u8, 1u8, 2u8]
         std.sys.Fs.write_atomic(f_bin, bin_bytes.view_of())?
 
-        let res = bloodpad.search.search_in_files(root, "*.blood", "needle", bloodpad.buffer.SearchOptions {}, 500u64)
+        let res = bloodpad.search.search_in_files_with_global(
+            root,
+            "*.blood",
+            "needle",
+            bloodpad.buffer.SearchOptions {},
+            500u64,
+            true,
+            .None,
+        )
         assert res.error.is_empty()
         assert res.groups.len() == 1u64
         assert res.total_hits == 2u64
@@ -587,5 +595,437 @@ test "Tier 2B: Encoding detection/conversion, Extended Search (\\n/\\t/\\xNN), D
         sc.invalidate()
         let _ = sc.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
         assert sc.rect_of(ui.key("root").child("modal_backdrop").child("enc_card")).is_some()
+    }
+}
+
+priv fn has_group_title(groups: [bloodpad.search.SearchFileGroup], title: str) -> bool {
+    for i in 0u64..groups.len() {
+        if groups[i].title == title {
+            return true
+        }
+    }
+    false
+}
+
+test "pkg/walk Find in Files: .gitignore, nested .gitignore, ! negation, .git/info/exclude, .ignore, global ignore, symlinks, respect_ignore toggle & globs" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys } {
+        // 1. Enhanced glob_matches & glob_matches_entry checks (basename, path globstar, char class, Windows sep, adversarial multi-star)
+        assert bloodpad.search.glob_matches("*.blood;*.ts", "main.blood")
+        assert bloodpad.search.glob_matches("*.blood, *.ts", "APP.TS")
+        assert bloodpad.search.glob_matches("   ; ,  ", "anything.xyz")
+        assert bloodpad.search.glob_matches("foo_?.txt", "foo_1.txt")
+        assert !bloodpad.search.glob_matches("foo_?.txt", "foo_12.txt")
+        assert bloodpad.search.glob_matches("file_[0-9].txt", "file_7.txt")
+        assert !bloodpad.search.glob_matches("file_[0-9].txt", "file_a.txt")
+        assert bloodpad.search.glob_matches("src/**/*.blood", "src/editor/search.blood")
+        assert bloodpad.search.glob_matches("src\\editor\\search.blood", "src/editor/search.blood")
+        if !std.os.windows() {
+            assert bloodpad.search.glob_matches("\\[id\\].tsx", "[id].tsx")
+            assert !bloodpad.search.glob_matches("\\[id\\].tsx", "i.tsx")
+            assert bloodpad.search.glob_matches("file\\[1\\].txt", "file[1].txt")
+            assert !bloodpad.search.glob_matches("file\\[1\\].txt", "file1.txt")
+            assert bloodpad.search.glob_matches("src/\\[id\\].tsx", "src/[id].tsx")
+            assert bloodpad.search.glob_matches("src\\editor\\file\\[1\\].txt", "src/editor/file[1].txt")
+        }
+        assert !bloodpad.search.glob_matches("src/**/*.blood", "docs/guide.blood")
+        assert bloodpad.search.glob_matches_entry("src/**/*.blood", b"src/ui/chrome.blood", b"chrome.blood")
+        assert !bloodpad.search.glob_matches_entry("src/**/*.blood", b"tests/chrome.blood", b"chrome.blood")
+        // Adversarial multi-star pattern completes in linear time without backtracking blowup
+        assert !bloodpad.search.glob_matches("*a*a*a*a*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac")
+
+        // 2. Full repo fixture with root .gitignore, nested .gitignore, .ignore, .git/info/exclude, ! negation, tracked build/, symlinks, binary & oversized files
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_walk_fif")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let root = tmp.path()
+
+        let git_info = std.path.join(root, ".git/info")
+        let src_dir = std.path.join(root, "src")
+        let sub_dir = std.path.join(src_dir, "sub")
+        let ignored_dir = std.path.join(root, "ignored_dir")
+        let build_dir = std.path.join(root, "build")
+        std.sys.Fs.make_dir_all(git_info)?
+        std.sys.Fs.make_dir_all(sub_dir)?
+        std.sys.Fs.make_dir_all(ignored_dir)?
+        std.sys.Fs.make_dir_all(build_dir)?
+
+        // Root .gitignore: ignore *.gen.blood & ignored_dir/, re-include !keep.gen.blood & !.env.example
+        std.sys.write_text(
+            std.path.join(root, ".gitignore"),
+            "*.gen.blood\nignored_dir/\n!keep.gen.blood\n!.env.example\n",
+        )?
+        // .git/info/exclude: ignore local_secret.blood
+        std.sys.write_text(std.path.join(git_info, "exclude"), "local_secret.blood\n")?
+        // Nested src/.gitignore: ignore nested_skip.blood
+        std.sys.write_text(std.path.join(src_dir, ".gitignore"), "nested_skip.blood\n")?
+        // Nested src/sub/.ignore: ignore sub_tool_skip.blood
+        std.sys.write_text(std.path.join(sub_dir, ".ignore"), "sub_tool_skip.blood\n")?
+
+        let marker = "walk_needle_42"
+        std.sys.write_text(std.path.join(src_dir, "main.blood"), "fn main() { let x = $marker }\n")?
+        std.sys.write_text(std.path.join(root, "skip.gen.blood"), "let s = $marker\n")?
+        std.sys.write_text(std.path.join(root, "keep.gen.blood"), "let k = $marker\n")?
+        std.sys.write_text(std.path.join(root, ".env.example"), "TOKEN=$marker\n")?
+        std.sys.write_text(std.path.join(root, ".hidden_secret"), "SECRET=$marker\n")?
+        std.sys.write_text(std.path.join(root, "local_secret.blood"), "let l = $marker\n")?
+        std.sys.write_text(std.path.join(ignored_dir, "deep.blood"), "let d = $marker\n")?
+        std.sys.write_text(std.path.join(build_dir, "tracked.blood"), "let b = $marker\n")?
+        std.sys.write_text(std.path.join(src_dir, "nested_skip.blood"), "let n = $marker\n")?
+        std.sys.write_text(std.path.join(sub_dir, "sub_keep.blood"), "let sk = $marker\n")?
+        std.sys.write_text(std.path.join(sub_dir, "sub_tool_skip.blood"), "let st = $marker\n")?
+        std.sys.write_text(std.path.join(root, ".git/config"), "git_cfg=$marker\n")?
+
+        // Symlinked file and cyclic symlinked directory must be skipped safely without hanging or duplicating hits
+        let _ = try { std.sys.Fs.symlink(std.path.join(src_dir, "main.blood"), std.path.join(root, "link_main.blood"))?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.symlink(root, std.path.join(src_dir, "loop_root"))?; true } catch { std.sys.IoError { .. } => false }
+
+        // Large (> 64 KiB) binary file with NUL in first 4 KiB must be skipped cleanly
+        let big_bin = std.bytes.Bytes.with_capacity(70_000u64)
+        big_bin.push_str(marker)
+        big_bin.push_byte(0u8)
+        for _ in 0u64..70_000u64 {
+            big_bin.push_byte('x')
+        }
+        std.sys.Fs.write_atomic(std.path.join(src_dir, "large_bin.blood"), big_bin.view_of())?
+
+        // A. respect_ignore = true (isolated from host global ignore)
+        let res_ig = bloodpad.search.search_in_files_with_global(
+            root,
+            "",
+            marker,
+            bloodpad.buffer.SearchOptions {},
+            500u64,
+            true,
+            .None,
+        )
+        assert res_ig.error.is_empty()
+        assert !res_ig.truncated
+        assert has_group_title(res_ig.groups.view_of(), "src/main.blood")
+        assert has_group_title(res_ig.groups.view_of(), "keep.gen.blood")
+        assert has_group_title(res_ig.groups.view_of(), ".env.example")
+        assert has_group_title(res_ig.groups.view_of(), "build/tracked.blood")
+        assert has_group_title(res_ig.groups.view_of(), "src/sub/sub_keep.blood")
+        // Ignored / hidden / symlink / binary / .git entries must NOT appear
+        assert !has_group_title(res_ig.groups.view_of(), "skip.gen.blood")
+        assert !has_group_title(res_ig.groups.view_of(), ".hidden_secret")
+        assert !has_group_title(res_ig.groups.view_of(), "local_secret.blood")
+        assert !has_group_title(res_ig.groups.view_of(), "ignored_dir/deep.blood")
+        assert !has_group_title(res_ig.groups.view_of(), "src/nested_skip.blood")
+        assert !has_group_title(res_ig.groups.view_of(), "src/sub/sub_tool_skip.blood")
+        assert !has_group_title(res_ig.groups.view_of(), ".git/config")
+        assert !has_group_title(res_ig.groups.view_of(), "link_main.blood")
+        assert !has_group_title(res_ig.groups.view_of(), "src/large_bin.blood")
+
+        // B. Path glob filter (`src/**/*.blood`) matches only nested Blood files under src/
+        let res_path_glob = bloodpad.search.search_in_files_with_global(
+            root,
+            "src/**/*.blood",
+            marker,
+            bloodpad.buffer.SearchOptions {},
+            500u64,
+            true,
+            .None,
+        )
+        assert res_path_glob.groups.len() == 2u64
+        assert has_group_title(res_path_glob.groups.view_of(), "src/main.blood")
+        assert has_group_title(res_path_glob.groups.view_of(), "src/sub/sub_keep.blood")
+
+        // C. respect_ignore = false searches ignored & hidden files while still skipping .git/
+        let res_all = bloodpad.search.search_in_files_with_global(
+            root,
+            "",
+            marker,
+            bloodpad.buffer.SearchOptions {},
+            500u64,
+            false,
+            .None,
+        )
+        assert res_all.error.is_empty()
+        assert has_group_title(res_all.groups.view_of(), "skip.gen.blood")
+        assert has_group_title(res_all.groups.view_of(), ".hidden_secret")
+        assert has_group_title(res_all.groups.view_of(), "local_secret.blood")
+        assert has_group_title(res_all.groups.view_of(), "ignored_dir/deep.blood")
+        assert has_group_title(res_all.groups.view_of(), "src/nested_skip.blood")
+        assert has_group_title(res_all.groups.view_of(), "src/sub/sub_tool_skip.blood")
+        assert !has_group_title(res_all.groups.view_of(), ".git/config")
+        assert !has_group_title(res_all.groups.view_of(), "link_main.blood")
+
+        // D. Global gitignore resolution via `walk.resolve_global_ignore(tmp_home, "")`
+        let fake_home = std.path.join(root, "_fake_home")
+        let xdg_git = std.path.join(fake_home, ".config/git")
+        std.sys.Fs.make_dir_all(xdg_git)?
+        std.sys.write_text(std.path.join(xdg_git, "ignore"), "sub_keep.blood\n")?
+        let resolved_global = walk.resolve_global_ignore(fake_home, "")
+        assert resolved_global.is_some()
+        let res_glob_ig = bloodpad.search.search_in_files_with_global(
+            root,
+            "",
+            marker,
+            bloodpad.buffer.SearchOptions {},
+            500u64,
+            true,
+            move resolved_global,
+        )
+        assert !has_group_title(res_glob_ig.groups.view_of(), "src/sub/sub_keep.blood")
+        assert has_group_title(res_glob_ig.groups.view_of(), "src/main.blood")
+
+        // E. max_hits truncation & non-existent root graceful empty result
+        let res_trunc = bloodpad.search.search_in_files_with_global(
+            root,
+            "",
+            marker,
+            bloodpad.buffer.SearchOptions {},
+            2u64,
+            true,
+            .None,
+        )
+        assert res_trunc.total_hits == 2u64
+        assert res_trunc.truncated
+
+        let missing = bloodpad.search.search_in_files_with_global(
+            std.path.join(root, "does_not_exist_dir"),
+            "",
+            marker,
+            bloodpad.buffer.SearchOptions {},
+            500u64,
+            true,
+            .None,
+        )
+        assert missing.error.is_empty()
+        assert missing.total_hits == 0u64
+        assert missing.groups.is_empty()
+    }
+}
+
+priv fn has_node_named(nodes: [bloodpad.folder_tree.WorkspaceNode], name: str) -> bool {
+    for i in 0u64..nodes.len() {
+        if nodes[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+test "pkg/walk safety limits & consistency: fallback pruning, regular file named build, sub/.gitignore parity, 8 MiB cap, >64 KiB chunked read_at, depth cap, FIFO & max_hits early-stop" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_walk_limits")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let root = tmp.path()
+        let marker = "safety_needle_99"
+
+        // 1. Root with NO .gitignore:
+        //    - fallback noise dirs (node_modules/, target/, build/) are pruned by BOTH search & folder_tree
+        //    - regular file named `build` (and `src/target`) is NOT pruned
+        //    - `sub/` has its own `sub/.gitignore` (unrelated rule `*.tmp`), so `sub/build/tracked.blood` IS included in BOTH search & folder_tree!
+        let nm_dir = std.path.join(root, "node_modules")
+        let root_build_dir = std.path.join(root, "dist")
+        let target_dir = std.path.join(root, "target")
+        let src_dir = std.path.join(root, "src")
+        let sub_dir = std.path.join(root, "sub")
+        let sub_build_dir = std.path.join(sub_dir, "build")
+        std.sys.Fs.make_dir_all(nm_dir)?
+        std.sys.Fs.make_dir_all(root_build_dir)?
+        std.sys.Fs.make_dir_all(target_dir)?
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.Fs.make_dir_all(sub_build_dir)?
+
+        std.sys.write_text(std.path.join(nm_dir, "pkg.blood"), "let x = $marker\n")?
+        std.sys.write_text(std.path.join(root_build_dir, "out.blood"), "let x = $marker\n")?
+        std.sys.write_text(std.path.join(target_dir, "gen.blood"), "let x = $marker\n")?
+        // Regular files literally named `build` and `src/target`
+        std.sys.write_text(std.path.join(root, "build"), "regular file build $marker\n")?
+        std.sys.write_text(std.path.join(src_dir, "target"), "regular file target $marker\n")?
+        // Subtree with its own .gitignore + tracked build/ directory
+        std.sys.write_text(std.path.join(sub_dir, ".gitignore"), "*.tmp\n")?
+        std.sys.write_text(std.path.join(sub_build_dir, "tracked.blood"), "let ok = $marker\n")?
+        std.sys.write_text(std.path.join(sub_dir, "scratch.tmp"), "let skip = $marker\n")?
+
+        // Verify folder_tree consistency
+        let ws = bloodpad.folder_tree.open_workspace(root, false)
+        assert !has_node_named(ws.nodes.view_of(), "node_modules")
+        assert !has_node_named(ws.nodes.view_of(), "dist")
+        assert !has_node_named(ws.nodes.view_of(), "target")
+        assert has_node_named(ws.nodes.view_of(), "build") // regular file at root!
+        assert has_node_named(ws.nodes.view_of(), "src")
+        assert has_node_named(ws.nodes.view_of(), "sub")
+        assert bloodpad.folder_tree.toggle_dir(mut ws, src_dir)
+        assert bloodpad.folder_tree.toggle_dir(mut ws, sub_dir)
+        assert bloodpad.folder_tree.toggle_dir(mut ws, sub_build_dir)
+        let ws_rows = bloodpad.folder_tree.flatten_visible_rows(ws, "")
+        let saw_ws_sub_build_file = false
+        let saw_ws_src_target_file = false
+        for ri in 0u64..ws_rows.len() {
+            if ws_rows[ri].path == std.path.join(sub_build_dir, "tracked.blood") {
+                saw_ws_sub_build_file = true
+            }
+            if ws_rows[ri].path == std.path.join(src_dir, "target") {
+                saw_ws_src_target_file = true
+            }
+        }
+        assert saw_ws_sub_build_file
+        assert saw_ws_src_target_file
+
+        // 2. Oversized file (> 8 MiB: 8_388_609 bytes) must be skipped cleanly
+        let over_buf = std.bytes.Bytes.with_capacity(8_388_609u64)
+        over_buf.push_str(marker)
+        over_buf.push_byte('\n')
+        let pad_chunk = std.bytes.Bytes.with_capacity(65_536u64)
+        for _ in 0u64..65_536u64 { pad_chunk.push_byte('a') }
+        while over_buf.len() + 65_536u64 <= 8_388_609u64 {
+            over_buf.push_bytes(pad_chunk.view_of())
+        }
+        while over_buf.len() < 8_388_609u64 {
+            over_buf.push_byte('a')
+        }
+        assert over_buf.len() == 8_388_609u64
+        std.sys.Fs.write_atomic(std.path.join(src_dir, "oversized.blood"), over_buf.view_of())?
+
+        // 3. Large text file (> 64 KiB, ~106 KiB) exercises chunked `read_at` path & exact line number
+        let big_txt = std.bytes.Bytes.with_capacity(110_000u64)
+        for li in 0u64..2000u64 {
+            if li == 1500u64 {
+                big_txt.push_str("target_line_1500 $marker padding_0123456789_0123456789\n")
+            } else {
+                big_txt.push_str("regular_line_0123456789_0123456789_0123456789_0123456\n")
+            }
+        }
+        assert big_txt.len() > 65_536u64
+        std.sys.Fs.write_atomic(std.path.join(src_dir, "large_text.blood"), big_txt.view_of())?
+
+        // 4. MAX_SEARCH_DIR_DEPTH (24) enforcement: depth 24 subdir file found; depth 25 subdir file skipped
+        let deep_dir = root.clone()
+        let at_limit_dir = ""
+        for d in 1u64..=25u64 {
+            deep_dir = std.path.join(deep_dir, "d$d")
+            if d == 24u64 {
+                at_limit_dir = deep_dir.clone()
+            }
+        }
+        std.sys.Fs.make_dir_all(deep_dir)?
+        // Empty fallback-skipped `build/` sibling at depth 25 must NOT raise `max_depth` and leak `zzz/leak.blood`!
+        let depth25_build = std.path.join(at_limit_dir, "build")
+        let depth25_zzz = std.path.join(at_limit_dir, "zzz")
+        std.sys.Fs.make_dir_all(depth25_build)?
+        std.sys.Fs.make_dir_all(depth25_zzz)?
+        std.sys.write_text(std.path.join(at_limit_dir, "at_limit.blood"), "let depth_ok = $marker\n")?
+        std.sys.write_text(std.path.join(deep_dir, "too_deep.blood"), "let depth_skip = $marker\n")?
+        std.sys.write_text(std.path.join(depth25_zzz, "leak.blood"), "let depth_leak = $marker\n")?
+
+        // 5. Special file / FIFO safety (Unix): FIFO data file & FIFO .gitignore must never hang
+        let fifo_dir = std.path.join(root, "fifo_dir")
+        std.sys.Fs.make_dir_all(fifo_dir)?
+        std.sys.write_text(std.path.join(fifo_dir, "ok.blood"), "let fifo_sibling = $marker\n")?
+        if !std.os.windows() {
+            let fifo_data = std.path.join(fifo_dir, "pipe.blood")
+            let fifo_ig = std.path.join(fifo_dir, ".gitignore")
+            let _ = std.sys.Process.run(std.sys.Command { program: "mkfifo", args: [fifo_data.clone()], cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 5_000_000_000u64 })?
+            let _ = std.sys.Process.run(std.sys.Command { program: "mkfifo", args: [fifo_ig.clone()], cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 5_000_000_000u64 })?
+            let st_data = std.sys.Fs.lstat(fifo_data)?
+            let st_ig = std.sys.Fs.lstat(fifo_ig)?
+            assert !(st_data.kind is .File) && !(st_data.kind is .Dir)
+            assert !(st_ig.kind is .File) && !(st_ig.kind is .Dir)
+        }
+
+        let res = bloodpad.search.search_in_files_with_global(
+            root,
+            "",
+            marker,
+            bloodpad.buffer.SearchOptions {},
+            500u64,
+            true,
+            .None,
+        )
+        assert res.error.is_empty()
+        assert !res.truncated
+        // Fallback noise dirs pruned, while regular files named `build` / `src/target` and `sub/build/tracked.blood` ARE found!
+        assert !has_group_title(res.groups.view_of(), "node_modules/pkg.blood")
+        assert !has_group_title(res.groups.view_of(), "dist/out.blood")
+        assert !has_group_title(res.groups.view_of(), "target/gen.blood")
+        assert has_group_title(res.groups.view_of(), "build")
+        assert has_group_title(res.groups.view_of(), "src/target")
+        assert has_group_title(res.groups.view_of(), "sub/build/tracked.blood")
+        assert !has_group_title(res.groups.view_of(), "sub/scratch.tmp")
+        // Oversized > 8 MiB file skipped
+        assert !has_group_title(res.groups.view_of(), "src/oversized.blood")
+        // Large > 64 KiB text file hit on exact line 1500
+        let found_large_line_ok = false
+        for gi in 0u64..res.groups.len() {
+            if res.groups[gi].title == "src/large_text.blood" {
+                assert res.groups[gi].hits.len() == 1u64
+                assert res.groups[gi].hits[0].line == 1500u64
+                found_large_line_ok = true
+            }
+        }
+        assert found_large_line_ok
+        // Depth cap: depth 24 found, depth 25 skipped (including sibling `zzz/leak.blood` after empty `build/`)
+        let found_at_limit = false
+        let found_too_deep = false
+        let found_depth_leak = false
+        for gi in 0u64..res.groups.len() {
+            if res.groups[gi].title.ends_with("at_limit.blood") { found_at_limit = true }
+            if res.groups[gi].title.ends_with("too_deep.blood") { found_too_deep = true }
+            if res.groups[gi].title.ends_with("leak.blood") { found_depth_leak = true }
+        }
+        assert found_at_limit
+        assert !found_too_deep
+        assert !found_depth_leak
+        // FIFO sibling searched without hanging
+        assert has_group_title(res.groups.view_of(), "fifo_dir/ok.blood")
+
+        // 6. max_hits early-stop: stops immediately after scanning 1 file (does not scan remaining files!)
+        let early = bloodpad.search.search_in_files_with_global(
+            root,
+            "",
+            marker,
+            bloodpad.buffer.SearchOptions {},
+            1u64,
+            true,
+            .None,
+        )
+        assert early.total_hits == 1u64
+        assert early.truncated
+        assert early.files_scanned == 1u64
+    }
+}
+
+test "pkg/walk fallback pruning stops descent via max_depth without truncating before src/ (> 8192 dirs inside node_modules)" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_walk_prune")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let root = tmp.path()
+        let marker = "prune_survive_77"
+
+        // Root with NO .gitignore + node_modules containing > 8192 nested directories (100 * 83 = 8300)
+        // plus nested file inside node_modules that must never be reached.
+        let nm_root = std.path.join(root, "node_modules")
+        std.sys.Fs.make_dir_all(nm_root)?
+        for ai in 0u64..100u64 {
+            let pkg_dir = std.path.join(nm_root, "a$ai")
+            std.sys.Fs.create_dir(pkg_dir)?
+            for bi in 0u64..83u64 {
+                std.sys.Fs.create_dir(std.path.join(pkg_dir, "b$bi"))?
+            }
+        }
+        std.sys.write_text(std.path.join(nm_root, "a0/b0/should_skip.blood"), "let s = $marker\n")?
+
+        // Deeply nested directory sorted alphabetically AFTER `node_modules/`
+        // proves `w.opts.max_depth` was restored cleanly after leaving `node_modules/`.
+        let deep_src = std.path.join(root, "src/deep/er")
+        std.sys.Fs.make_dir_all(deep_src)?
+        std.sys.write_text(std.path.join(deep_src, "nested.blood"), "let found = $marker\n")?
+
+        let res = bloodpad.search.search_in_files_with_global(
+            root,
+            "",
+            marker,
+            bloodpad.buffer.SearchOptions {},
+            500u64,
+            true,
+            .None,
+        )
+        assert res.error.is_empty()
+        assert !res.truncated
+        assert res.groups.len() == 1u64
+        assert res.total_hits == 1u64
+        assert res.groups[0].title == "src/deep/er/nested.blood"
     }
 }

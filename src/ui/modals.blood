@@ -2012,11 +2012,27 @@ pub fn resolve_hover_tooltip(
             }
         }
         if probe_tip(scene, r1.child("f_close"), ptr_x, ptr_y, "f_close", "Close Find (Esc)", "Dismiss the search bar", false) is .Some(hit) { return .Some(move hit) }
+        if s.find_scope is .InFiles {
+            let rf = fc.child("find_row_files")
+            if probe_tip(scene, rf.child("rf_ignore"), ptr_x, ptr_y, "rf_ignore", "Respect .gitignore & Ignore Files", "Skip hidden files and entries ignored by .gitignore / .ignore", false) is .Some(hit) {
+                return .Some(move hit)
+            }
+        }
         if s.replace_open {
             let r2 = fc.child("find_row2")
             if probe_tip(scene, r2.child("r_one"), ptr_x, ptr_y, "r_one", "Replace Match", "Replace the currently selected match", false) is .Some(hit) { return .Some(move hit) }
             if probe_tip(scene, r2.child("r_all"), ptr_x, ptr_y, "r_all", "Replace All", "Replace every match in the document", false) is .Some(hit) { return .Some(move hit) }
         }
+    }
+
+    // 4b. Workspace sidebar header controls
+    if s.workspace.open && !s.workspace.root_path.is_empty() {
+        let wshr = shell_id.child("editor_body").child("workspace_sidebar").child("ws_hdr").child("ws_hr")
+        if probe_tip(scene, wshr.child("ws_find"), ptr_x, ptr_y, "ws_find", "Find in Workspace Folder", "Search across files in this workspace folder", false) is .Some(hit) { return .Some(move hit) }
+        if probe_tip(scene, wshr.child("ws_ref"), ptr_x, ptr_y, "ws_ref", "Refresh Workspace", "Reload workspace folders and ignore rules from disk", false) is .Some(hit) { return .Some(move hit) }
+        if probe_tip(scene, wshr.child("ws_col"), ptr_x, ptr_y, "ws_col", "Collapse All Folders", "Collapse all expanded directories in the workspace tree", false) is .Some(hit) { return .Some(move hit) }
+        if probe_tip(scene, wshr.child("ws_hid"), ptr_x, ptr_y, "ws_hid", "Show Hidden & Ignored Files", "Toggle dotfiles and .gitignore-excluded files in the workspace tree", false) is .Some(hit) { return .Some(move hit) }
+        if probe_tip(scene, wshr.child("ws_cls"), ptr_x, ptr_y, "ws_cls", "Close Workspace Sidebar", "Hide the Folder as Workspace sidebar", false) is .Some(hit) { return .Some(move hit) }
     }
 
     // 5. Interactive bottom status bar controls (float tooltip above the bar)

@@ -40,6 +40,7 @@ pub struct WorkspaceState {
     pub filter: str
     pub selected_idx: u64
     pub scroll_row: u64
+    pub global_ignore: Option<str> = .None
 }
 
 /// Returns an empty, closed workspace state.
@@ -53,6 +54,7 @@ pub fn WorkspaceState.empty() -> WorkspaceState {
         filter: ""
         selected_idx: 0u64
         scroll_row: 0u64
+        global_ignore: .None
     }
 }
 
@@ -150,36 +152,59 @@ priv fn path_basename(p: str) -> str {
     seg.to_owned()
 }
 
-/// Lists immediate children of `dir_path` at tree `depth`, filtering ignored entries,
-/// sorting directories before files case-insensitively by name, and capping at 500 entries.
-/// Returns `[]` gracefully if `dir_path` cannot be read.
+/// Lists immediate children of `dir_path` at tree `depth` via `pkg/walk` (`Walk.next` with
+/// `max_depth: .Some(1u64)`), applying ancestor/local `.gitignore`, `.git/info/exclude`, `.ignore`,
+/// and global gitignore rules when `show_hidden` is `false` (falling back to default dependency/build
+/// dir exclusions when no ignore rules exist). Sorts directories before files case-insensitively
+/// and caps at 500 entries. Returns `[]` gracefully if `dir_path` cannot be read.
 pub fn load_dir_entries(
     dir_path: str,
     depth: u16,
     show_hidden: bool,
+    global_ignore: Option<str> = .None,
 ) -> Vec<WorkspaceNode> needs { std.sys.Fs } {
     if dir_path.is_empty() {
         return []
     }
-    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
-        .Some(std.sys.Fs.list(dir_path)?)
+    let is_dir_root = try {
+        walk.root_stat(dir_path)?.kind is .Dir
     } catch {
-        std.sys.IoError { .. } => .None
+        std.sys.IoError { .. } => false
     }
-    let .Some(entries) = entries_opt else { return [] }
+    if !is_dir_root {
+        return []
+    }
 
-    let cap = if entries.len() < MAX_DIR_ENTRIES { entries.len() } else { MAX_DIR_ENTRIES }
-    let nodes: Vec<WorkspaceNode> = Vec.with_capacity(cap)
-    for entry in move entries {
-        let is_hidden = entry.hidden
-        let is_dir = entry.kind is .Dir
-        if is_default_ignored(entry.name, show_hidden) || (!show_hidden && is_hidden) {
+    let walk_opts = walk.Options {
+        roots: [std.path.OsPath.from_str(dir_path)]
+        hidden: show_hidden
+        no_ignore: show_hidden
+        gitignore: .Always
+        max_depth: .Some(1u64)
+        enter_git: show_hidden
+        sorted: false
+        global_ignore: if show_hidden { .None } else { global_ignore.clone() }
+    }
+    let w = walk.Walk.new(move walk_opts)
+    let nodes: Vec<WorkspaceNode> = []
+
+    while w.next() is .Some(entry) {
+        let name = try {
+            entry.name.to_str()?
+        } catch {
+            std.Malformed { .. } => continue
+        }
+        if name.is_empty() || name == "." || name == ".." {
             continue
         }
-        let full_path = std.path.join(dir_path, entry.name)
+        let is_dir = entry.kind is .Dir
+        if !show_hidden && !w.ig.has_any_rules() && is_dir && is_default_ignored(name, false) {
+            continue
+        }
+        let full_path = std.path.join(dir_path, name)
         nodes.push(WorkspaceNode {
             path: move full_path
-            name: move entry.name
+            name: move name
             is_dir
             depth
             expanded: false
@@ -196,15 +221,20 @@ pub fn load_dir_entries(
 }
 
 /// Opens a folder as a workspace, loading its top-level entries at `depth: 0`.
-pub fn open_workspace(root_path: str, show_hidden: bool) -> WorkspaceState needs { std.sys.Fs } {
+pub fn open_workspace(
+    root_path: str,
+    show_hidden: bool,
+    global_ignore: Option<str> = .None,
+) -> WorkspaceState needs { std.sys.Fs } {
     let clean_root = root_path.trim()
     if clean_root.is_empty() {
         let ws = WorkspaceState.empty()
         ws.show_hidden = show_hidden
+        ws.global_ignore = global_ignore.clone()
         return move ws
     }
     let root_name = path_basename(clean_root)
-    let nodes = load_dir_entries(clean_root, 0u16, show_hidden)
+    let nodes = load_dir_entries(clean_root, 0u16, show_hidden, global_ignore)
     WorkspaceState {
         open: true
         root_path: move clean_root
@@ -214,6 +244,7 @@ pub fn open_workspace(root_path: str, show_hidden: bool) -> WorkspaceState needs
         filter: ""
         selected_idx: 0u64
         scroll_row: 0u64
+        global_ignore: global_ignore.clone()
     }
 }
 
@@ -221,6 +252,7 @@ priv fn toggle_dir_in_nodes(
     mut nodes: Vec<WorkspaceNode>,
     target_path: str,
     show_hidden: bool,
+    global_ignore: Option<str>,
 ) -> bool needs { std.sys.Fs } {
     for i in 0u64..nodes.len() {
         if nodes[i].path == target_path {
@@ -236,7 +268,7 @@ priv fn toggle_dir_in_nodes(
                     } else {
                         MAX_NODE_DEPTH
                     }
-                    let children = load_dir_entries(nodes[i].path, next_depth, show_hidden)
+                    let children = load_dir_entries(nodes[i].path, next_depth, show_hidden, global_ignore)
                     nodes[i].children = move children
                     nodes[i].loaded = true
                 }
@@ -245,7 +277,7 @@ priv fn toggle_dir_in_nodes(
             return true
         }
         if nodes[i].is_dir && nodes[i].children.len() > 0u64 {
-            if toggle_dir_in_nodes(mut nodes[i].children, target_path, show_hidden) {
+            if toggle_dir_in_nodes(mut nodes[i].children, target_path, show_hidden, global_ignore) {
                 return true
             }
         }
@@ -260,7 +292,8 @@ pub fn toggle_dir(mut ws: WorkspaceState, target_path: str) -> bool needs { std.
         return false
     }
     let show_hidden = ws.show_hidden
-    toggle_dir_in_nodes(mut ws.nodes, target_path, show_hidden)
+    let global_ignore = ws.global_ignore.clone()
+    toggle_dir_in_nodes(mut ws.nodes, target_path, show_hidden, global_ignore)
 }
 
 priv fn collapse_nodes(mut nodes: Vec<WorkspaceNode>) {
@@ -294,6 +327,7 @@ priv fn reexpand_nodes(
     mut nodes: Vec<WorkspaceNode>,
     expanded: Set<str>,
     show_hidden: bool,
+    global_ignore: Option<str>,
 ) needs { std.sys.Fs } {
     if expanded.is_empty() {
         return
@@ -301,12 +335,12 @@ priv fn reexpand_nodes(
     for i in 0u64..nodes.len() {
         if nodes[i].is_dir && nodes[i].depth < MAX_REFRESH_DEPTH && expanded.contains(nodes[i].path) {
             let next_depth = nodes[i].depth + 1u16
-            let children = load_dir_entries(nodes[i].path, next_depth, show_hidden)
+            let children = load_dir_entries(nodes[i].path, next_depth, show_hidden, global_ignore)
             nodes[i].children = move children
             nodes[i].loaded = true
             nodes[i].expanded = true
             if nodes[i].children.len() > 0u64 {
-                reexpand_nodes(mut nodes[i].children, expanded, show_hidden)
+                reexpand_nodes(mut nodes[i].children, expanded, show_hidden, global_ignore)
             }
         }
     }
@@ -321,9 +355,10 @@ pub fn refresh_workspace(mut ws: WorkspaceState) needs { std.sys.Fs } {
     let expanded: Set<str> = Set.new()
     collect_expanded_paths(ws.nodes.view_of(), mut expanded)
     let show_hidden = ws.show_hidden
-    let fresh = load_dir_entries(ws.root_path, 0u16, show_hidden)
+    let global_ignore = ws.global_ignore.clone()
+    let fresh = load_dir_entries(ws.root_path, 0u16, show_hidden, global_ignore)
     if !expanded.is_empty() {
-        reexpand_nodes(mut fresh, expanded, show_hidden)
+        reexpand_nodes(mut fresh, expanded, show_hidden, global_ignore)
     }
     ws.nodes = move fresh
     if ws.nodes.is_empty() {

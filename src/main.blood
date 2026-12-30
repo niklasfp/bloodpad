@@ -150,6 +150,7 @@ pub fn main() -> u8 {
         std.tasks.PoolTasks,
         std.os.Libc,
         std.os.ExitCleanup,
+        walk.DarwinBulkSys,
         ui.WindowHost,
         ui.desktop.Host.Live,
         bloodpad.gui.MacMenuSys,

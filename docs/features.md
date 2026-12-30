@@ -19,7 +19,7 @@ BloodPad combines instant responsiveness and power-user editing utilities with n
   - `.*` — **Regular Expression** powered by linear-time `pkg/regex` (no catastrophic backtracking)
 - **Multi-file & multi-tab scopes:**
   - **Find in All Open Tabs** (`⇧⌘F` / `Ctrl+Shift+F`)
-  - **Find in Files** with folder browser, semicolon-separated glob filters (e.g. `*.blood;*.ts`), and automatic `.git` / binary exclusion
+  - **Find in Files** powered by `pkg/walk` with folder browser, semicolon/comma-separated glob & path filters (e.g. `*.blood;src/**/*.ts`), a `.gitignore` toggle pill (default on) respecting `.gitignore`, nested `.gitignore`, `.git/info/exclude`, `.ignore`, and global gitignore rules, plus automatic hidden-file, symlink, `.git`, and binary exclusion
   - **Mark All** (`Bookmark All Matching Lines`) directly from the Find bar
 - **Collapsible Search Results Drawer:** Groups matches by file with highlighted match previews, resizable drawer height, and click or `↑`/`↓` + `Enter` jump directly to the matching line and column.
 - **Incremental Search Bar (`⌃⌥I` / `Ctrl+Alt+I`):** Slim bottom jump-as-you-type strip with live match count, `Aa` case toggle, and **Highlight All**.
@@ -46,8 +46,8 @@ BloodPad combines instant responsiveness and power-user editing utilities with n
 ## Folder as Workspace Sidebar
 
 - Open a project folder via **File → Open Folder as Workspace…** and toggle the left sidebar with `⌘B` / `Ctrl+B`.
-- Features lazy directory expansion (up to 500 entries per folder), live ancestor-preserving file filtering, hidden-file visibility toggle, **Search in Workspace Folder**, Refresh, Collapse All, and automatic session persistence.
-- Automatically hides dotfiles and common build/dependency directories (`node_modules`, `target`, `__pycache__`, `dist`, `build`) unless hidden files are toggled on.
+- Features `.gitignore`-aware lazy directory expansion powered by `pkg/walk` (up to 500 entries per folder, inheriting ancestor `.gitignore`, `.git/info/exclude`, `.ignore`, and global gitignore rules), live ancestor-preserving file filtering, hidden & ignored file visibility toggle, **Search in Workspace Folder**, Refresh, Collapse All, and automatic session persistence.
+- Automatically hides dotfiles, `.git`, and `.gitignore`-excluded entries (falling back to hiding `node_modules`, `target`, `__pycache__`, `dist`, and `build` when no ignore rules exist) unless **Show Hidden & Ignored Files** is toggled on.
 
 ## Function List / Symbol Outline Sidebar
 
