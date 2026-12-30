@@ -233,7 +233,7 @@ test "E2E UI: Find in Files scope toggle, folder & glob typing, Enter search tri
                 assert glob == "*.blood"
                 assert query == "needle_e2e"
                 assert respect_ignore
-                let out = bloodpad.search.search_in_files(dir, glob, query, opts, state.settings.max_search_hits, respect_ignore)
+                let out = bloodpad.search.search_in_files_with_global(dir, glob, query, opts, state.settings.max_search_hits, respect_ignore, .None)
                 assert out.error.is_empty()
                 assert out.groups.len() == 1u64
                 assert out.total_hits == 2u64

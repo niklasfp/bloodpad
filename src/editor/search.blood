@@ -67,8 +67,62 @@ priv fn has_byte_in_range(s: str, lo: u64, hi: u64, target: u8) -> bool {
     false
 }
 
-/// Normalizes `\` separators to `/` for a path-glob slice, allocating only when `\` is present.
-priv fn normalize_sep_bytes(s: str, lo: u64, hi: u64) -> std.bytes.Bytes {
+priv fn is_glob_meta_byte(b: u8) -> bool {
+    b == '*' || b == '?' || b == '[' || b == ']' || b == '\\'
+}
+
+/// Scans `s[lo..hi]` and reports `(has_path_sep, has_win_sep)`, preserving `\` when it escapes
+/// a glob metacharacter (`*`, `?`, `[`, `]`, `\`) so patterns like `\[id\].tsx` match literally.
+priv fn analyze_pattern_seps(s: str, lo: u64, hi: u64) -> (bool, bool) {
+    let has_sep = false
+    let has_win_sep = false
+    let i = lo
+    while i < hi {
+        let b = s.byte(i)
+        if b == '/' {
+            has_sep = true
+            i += 1u64
+        } else if b == '\\' {
+            if i + 1u64 < hi && is_glob_meta_byte(s.byte(i + 1u64)) {
+                i += 2u64
+            } else {
+                has_sep = true
+                has_win_sep = true
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    (has_sep, has_win_sep)
+}
+
+/// Normalizes unescaped `\` path separators to `/` for a path-glob slice while preserving `\`
+/// escapes before glob metacharacters (`*`, `?`, `[`, `]`, `\`).
+priv fn normalize_pattern_seps(s: str, lo: u64, hi: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    let i = lo
+    while i < hi {
+        let b = s.byte(i)
+        if b == '\\' {
+            if i + 1u64 < hi && is_glob_meta_byte(s.byte(i + 1u64)) {
+                out.push_byte(b)
+                out.push_byte(s.byte(i + 1u64))
+                i += 2u64
+            } else {
+                out.push_byte('/')
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    move out
+}
+
+/// Normalizes `\` path separators to `/` for a raw filename/path slice.
+priv fn normalize_path_seps(s: str, lo: u64, hi: u64) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(hi - lo)
     for i in lo..hi {
         let b = s.byte(i)
@@ -80,8 +134,10 @@ priv fn normalize_sep_bytes(s: str, lo: u64, hi: u64) -> std.bytes.Bytes {
 /// Matches a file entry's relative path (`rel`, always `/` separated) and basename (`name`)
 /// case-insensitively against a `;`- or `,`-separated glob filter list powered by `pkg/walk`
 /// (`walk.glob_at_plain_bytes`, forward-only linear time, zero exponential backtracking).
-/// Segments containing `/` or `\` match against `rel` (supporting `**`, `*`, `?`, `[a-z]`, `\`);
-/// segments without a separator match against `name`. Empty/whitespace-only matches everything.
+/// Supports `*`, `**`, `?`, `[a-z]` character classes, and `\` escapes for glob metacharacters
+/// (`\*`, `\?`, `\[`, `\]`, `\\`). Segments containing `/` (or unescaped `\` path separators)
+/// match against `rel`; segments without path separators match against `name`. Empty or
+/// whitespace-only lists match everything.
 pub fn glob_matches_entry(pattern_list: str, rel: [u8], name: [u8]) -> bool {
     let plen = pattern_list.len()
     if plen == 0u64 { return true }
@@ -110,15 +166,18 @@ pub fn glob_matches_entry(pattern_list: str, rel: [u8], name: [u8]) -> bool {
         }
         if seg_lo < seg_hi {
             has_any_pattern = true
-            let has_fwd = has_byte_in_range(pattern_list, seg_lo, seg_hi, '/')
-            let has_bwd = has_byte_in_range(pattern_list, seg_lo, seg_hi, '\\')
-            if has_fwd || has_bwd {
+            let (has_sep, has_win_sep) = analyze_pattern_seps(pattern_list, seg_lo, seg_hi)
+            if has_sep {
                 let eff_lo = seg_lo
-                if eff_lo < seg_hi && (pattern_list.byte(eff_lo) == '/' || pattern_list.byte(eff_lo) == '\\') {
-                    eff_lo += 1u64
+                if eff_lo < seg_hi {
+                    let first = pattern_list.byte(eff_lo)
+                    let is_lead_win_sep = first == '\\' && !(eff_lo + 1u64 < seg_hi && is_glob_meta_byte(pattern_list.byte(eff_lo + 1u64)))
+                    if first == '/' || is_lead_win_sep {
+                        eff_lo += 1u64
+                    }
                 }
-                if has_bwd {
-                    let norm = normalize_sep_bytes(pattern_list, eff_lo, seg_hi)
+                if has_win_sep {
+                    let norm = normalize_pattern_seps(pattern_list, eff_lo, seg_hi)
                     if walk.glob_at_plain_bytes(norm.view_of(), rel, .Insensitive, .Double) {
                         return true
                     }
@@ -137,8 +196,9 @@ pub fn glob_matches_entry(pattern_list: str, rel: [u8], name: [u8]) -> bool {
     !has_any_pattern
 }
 
-/// Matches `filename` (basename for plain globs, or full normalized path for globs with `/` or `\`)
-/// case-insensitively against a `;`- or `,`-separated glob filter list (`*`, `**`, `?`, `[a-z]`).
+/// Matches `filename` (basename for plain globs, or full normalized path for globs containing `/`
+/// or unescaped `\` separators) case-insensitively against a `;`- or `,`-separated glob filter list
+/// supporting `*`, `**`, `?`, `[a-z]`, and `\` metacharacter escapes (`\*`, `\?`, `\[`, `\]`, `\\`).
 /// An empty or whitespace-only `pattern_list` matches every filename.
 pub fn glob_matches(pattern_list: str, filename: str) -> bool {
     if pattern_list.is_empty() { return true }
@@ -156,7 +216,7 @@ pub fn glob_matches(pattern_list: str, filename: str) -> bool {
     }
 
     if has_byte_in_range(filename, 0u64, nlen, '\\') {
-        let norm = normalize_sep_bytes(filename, 0u64, nlen)
+        let norm = normalize_path_seps(filename, 0u64, nlen)
         let nv = norm.view_of()
         glob_matches_entry(pattern_list, nv, nv[n_lo..nlen])
     } else {
@@ -417,7 +477,7 @@ pub fn search_open_tabs(
 }
 
 /// Returns `true` for fallback noise directory names skipped only when `respect_ignore` is `true`
-/// and no `.gitignore` / `.ignore` / `.git/info/exclude` rules are active for the searched root.
+/// and no `.gitignore` / `.ignore` / `.git/info/exclude` rules are active for the current directory.
 priv fn is_fallback_skipped_dir_bytes(seg: [u8]) -> bool {
     std.bytes.eq(seg, b".blood")
         || std.bytes.eq(seg, b"node_modules")
@@ -425,40 +485,6 @@ priv fn is_fallback_skipped_dir_bytes(seg: [u8]) -> bool {
         || std.bytes.eq(seg, b"dist")
         || std.bytes.eq(seg, b"build")
         || std.bytes.eq(seg, b"__pycache__")
-}
-
-/// Checks whether any `/`-delimited path segment in `rel` matches a fallback skipped directory.
-priv fn has_fallback_skipped_dir_segment(rel: [u8]) -> bool {
-    let n = rel.len
-    let start: u64 = 0u64
-    while start < n {
-        let end = start
-        while end < n && rel[end] != '/' {
-            end += 1u64
-        }
-        if end > start && is_fallback_skipped_dir_bytes(rel[start..end]) {
-            return true
-        }
-        start = end + 1u64
-    }
-    false
-}
-
-/// Appends fallback noise-directory exclude globs so `walk.Walk` prunes unignored massive build
-/// and dependency directories without descending into them when no ignore rules exist.
-priv fn push_fallback_dir_excludes(mut excludes: Vec<walk.Glob>) {
-    excludes.push(walk.Glob.parse("node_modules/"))
-    excludes.push(walk.Glob.parse("target/"))
-    excludes.push(walk.Glob.parse("dist/"))
-    excludes.push(walk.Glob.parse("build/"))
-    excludes.push(walk.Glob.parse("__pycache__/"))
-    excludes.push(walk.Glob.parse(".blood/"))
-    excludes.push(walk.Glob.parse("node_modules/**"))
-    excludes.push(walk.Glob.parse("target/**"))
-    excludes.push(walk.Glob.parse("dist/**"))
-    excludes.push(walk.Glob.parse("build/**"))
-    excludes.push(walk.Glob.parse("__pycache__/**"))
-    excludes.push(walk.Glob.parse(".blood/**"))
 }
 
 /// Single-pass file open + `stat_fd` regular-file/size check + early 4 KiB binary sniff +
@@ -584,21 +610,32 @@ pub fn search_in_files_with_global(
     let files_scanned: u64 = 0u64
     let truncated = false
     let dirs_visited: u64 = 1u64
-    let root_rules_checked = false
-    let use_fallback_dir_skip = false
+    let skipped_dir_depth: Option<u64> = .None
 
     while w.next_raw() is .Some(entry) {
-        if !root_rules_checked {
-            root_rules_checked = true
-            if respect_ignore && !w.ig.has_any_rules() {
-                use_fallback_dir_skip = true
-                push_fallback_dir_excludes(mut w.opts.excludes)
+        if total_hits >= max_hits {
+            truncated = true
+            break
+        }
+        if skipped_dir_depth is .Some(sd) {
+            if entry.depth > sd {
+                if entry.kind is .Dir {
+                    dirs_visited += 1u64
+                    if dirs_visited > MAX_SEARCH_DIRS_VISITED {
+                        truncated = true
+                        break
+                    }
+                }
+                continue
+            } else {
+                skipped_dir_depth = .None
             }
         }
-        if use_fallback_dir_skip && !w.ig.has_any_rules() && has_fallback_skipped_dir_segment(entry.rel.view_of()) {
-            continue
-        }
         if entry.kind is .Dir {
+            if respect_ignore && !w.ig.has_any_rules() && is_fallback_skipped_dir_bytes(entry.name.view_of()) {
+                skipped_dir_depth = .Some(entry.depth)
+                continue
+            }
             dirs_visited += 1u64
             if dirs_visited > MAX_SEARCH_DIRS_VISITED {
                 truncated = true
@@ -616,10 +653,6 @@ pub fn search_in_files_with_global(
         }
         if !glob_filter.is_empty() && !glob_matches(glob_filter, rel_path) {
             continue
-        }
-        if total_hits >= max_hits {
-            truncated = true
-            break
         }
         let full_path = try {
             entry.path.to_str()?
@@ -643,9 +676,6 @@ pub fn search_in_files_with_global(
                 error: res.error.clone()
             }
         }
-        if res.truncated {
-            truncated = true
-        }
         if res.hits.len() > 0u64 {
             let drawer_hits = build_drawer_hits(
                 buf,
@@ -663,6 +693,10 @@ pub fn search_in_files_with_global(
                 hits: move drawer_hits
                 collapsed: false
             })
+        }
+        if res.truncated {
+            truncated = true
+            break
         }
     }
 
