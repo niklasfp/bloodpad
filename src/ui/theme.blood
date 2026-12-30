@@ -184,6 +184,15 @@ pub struct Palette {
     pub syn_warn: ui.Color
     pub syn_info: ui.Color
     pub syn_timestamp: ui.Color
+    // Diff View & Git gutter semantic tokens
+    pub diff_add_bg: ui.Color
+    pub diff_add_gutter: ui.Color
+    pub diff_del_bg: ui.Color
+    pub diff_del_gutter: ui.Color
+    pub diff_mod_gutter: ui.Color
+    pub diff_word_add_bg: ui.Color
+    pub diff_word_del_bg: ui.Color
+    pub diff_empty_bg: ui.Color
 }
 
 pub fn resolve_palette(id: ThemeId) -> Palette {
@@ -246,6 +255,14 @@ pub fn resolve_palette(id: ThemeId) -> Palette {
             syn_warn: ui.Color.srgb(229, 192, 123, 1.0)
             syn_info: ui.Color.srgb(152, 195, 121, 1.0)
             syn_timestamp: ui.Color.srgb(86, 182, 194, 1.0)
+            diff_add_bg: ui.Color.srgb(63, 185, 80, 0.16)
+            diff_add_gutter: ui.Color.srgb(86, 211, 100, 1.0)
+            diff_del_bg: ui.Color.srgb(248, 81, 73, 0.16)
+            diff_del_gutter: ui.Color.srgb(248, 113, 113, 1.0)
+            diff_mod_gutter: ui.Color.srgb(97, 175, 239, 1.0)
+            diff_word_add_bg: ui.Color.srgb(63, 185, 80, 0.34)
+            diff_word_del_bg: ui.Color.srgb(248, 81, 73, 0.34)
+            diff_empty_bg: ui.Color.srgb(22, 25, 32, 0.65)
         }
         .GitHubBlack => Palette {
             kit_theme: .Dark
@@ -305,6 +322,14 @@ pub fn resolve_palette(id: ThemeId) -> Palette {
             syn_warn: ui.Color.srgb(227, 179, 65, 1.0)
             syn_info: ui.Color.srgb(86, 211, 100, 1.0)
             syn_timestamp: ui.Color.srgb(121, 192, 255, 1.0)
+            diff_add_bg: ui.Color.srgb(46, 160, 67, 0.20)
+            diff_add_gutter: ui.Color.srgb(63, 185, 80, 1.0)
+            diff_del_bg: ui.Color.srgb(248, 81, 73, 0.20)
+            diff_del_gutter: ui.Color.srgb(255, 123, 114, 1.0)
+            diff_mod_gutter: ui.Color.srgb(88, 166, 255, 1.0)
+            diff_word_add_bg: ui.Color.srgb(46, 160, 67, 0.38)
+            diff_word_del_bg: ui.Color.srgb(248, 81, 73, 0.38)
+            diff_empty_bg: ui.Color.srgb(13, 17, 23, 0.72)
         }
         .BloodCrimson => Palette {
             kit_theme: .Dark
@@ -364,6 +389,14 @@ pub fn resolve_palette(id: ThemeId) -> Palette {
             syn_warn: ui.Color.srgb(252, 211, 77, 1.0)
             syn_info: ui.Color.srgb(134, 239, 172, 1.0)
             syn_timestamp: ui.Color.srgb(103, 232, 249, 1.0)
+            diff_add_bg: ui.Color.srgb(52, 211, 153, 0.16)
+            diff_add_gutter: ui.Color.srgb(74, 222, 128, 1.0)
+            diff_del_bg: ui.Color.srgb(244, 63, 94, 0.20)
+            diff_del_gutter: ui.Color.srgb(251, 113, 133, 1.0)
+            diff_mod_gutter: ui.Color.srgb(251, 191, 36, 1.0)
+            diff_word_add_bg: ui.Color.srgb(52, 211, 153, 0.34)
+            diff_word_del_bg: ui.Color.srgb(244, 63, 94, 0.38)
+            diff_empty_bg: ui.Color.srgb(18, 14, 17, 0.70)
         }
         .ClassicLight => Palette {
             kit_theme: .Light
@@ -423,6 +456,14 @@ pub fn resolve_palette(id: ThemeId) -> Palette {
             syn_warn: ui.Color.srgb(176, 104, 12, 1.0)
             syn_info: ui.Color.srgb(22, 126, 68, 1.0)
             syn_timestamp: ui.Color.srgb(18, 112, 138, 1.0)
+            diff_add_bg: ui.Color.srgb(34, 197, 94, 0.15)
+            diff_add_gutter: ui.Color.srgb(22, 163, 74, 1.0)
+            diff_del_bg: ui.Color.srgb(239, 68, 68, 0.14)
+            diff_del_gutter: ui.Color.srgb(220, 38, 38, 1.0)
+            diff_mod_gutter: ui.Color.srgb(26, 102, 204, 1.0)
+            diff_word_add_bg: ui.Color.srgb(34, 197, 94, 0.34)
+            diff_word_del_bg: ui.Color.srgb(239, 68, 68, 0.32)
+            diff_empty_bg: ui.Color.srgb(236, 239, 245, 0.80)
         }
         .MonokaiPro => Palette {
             kit_theme: .Dark
@@ -482,6 +523,14 @@ pub fn resolve_palette(id: ThemeId) -> Palette {
             syn_warn: ui.Color.srgb(252, 152, 103, 1.0)
             syn_info: ui.Color.srgb(169, 220, 118, 1.0)
             syn_timestamp: ui.Color.srgb(120, 220, 232, 1.0)
+            diff_add_bg: ui.Color.srgb(169, 220, 118, 0.16)
+            diff_add_gutter: ui.Color.srgb(169, 220, 118, 1.0)
+            diff_del_bg: ui.Color.srgb(255, 97, 136, 0.17)
+            diff_del_gutter: ui.Color.srgb(255, 97, 136, 1.0)
+            diff_mod_gutter: ui.Color.srgb(120, 220, 232, 1.0)
+            diff_word_add_bg: ui.Color.srgb(169, 220, 118, 0.34)
+            diff_word_del_bg: ui.Color.srgb(255, 97, 136, 0.36)
+            diff_empty_bg: ui.Color.srgb(34, 31, 35, 0.72)
         }
         .SolarizedDark => Palette {
             kit_theme: .Dark
@@ -541,6 +590,14 @@ pub fn resolve_palette(id: ThemeId) -> Palette {
             syn_warn: ui.Color.srgb(181, 137, 0, 1.0)
             syn_info: ui.Color.srgb(133, 153, 0, 1.0)
             syn_timestamp: ui.Color.srgb(42, 161, 152, 1.0)
+            diff_add_bg: ui.Color.srgb(133, 153, 0, 0.20)
+            diff_add_gutter: ui.Color.srgb(133, 153, 0, 1.0)
+            diff_del_bg: ui.Color.srgb(220, 50, 47, 0.20)
+            diff_del_gutter: ui.Color.srgb(220, 50, 47, 1.0)
+            diff_mod_gutter: ui.Color.srgb(38, 139, 210, 1.0)
+            diff_word_add_bg: ui.Color.srgb(133, 153, 0, 0.38)
+            diff_word_del_bg: ui.Color.srgb(220, 50, 47, 0.38)
+            diff_empty_bg: ui.Color.srgb(0, 34, 44, 0.72)
         }
         // 1. Boreal Aurora (GPU FX): Subtle glacial Northern Lights drifting over Arctic midnight
         .BorealAurora => Palette {
@@ -601,6 +658,14 @@ pub fn resolve_palette(id: ThemeId) -> Palette {
             syn_warn: ui.Color.srgb(251, 191, 36, 1.0)
             syn_info: ui.Color.srgb(52, 211, 153, 1.0)
             syn_timestamp: ui.Color.srgb(103, 232, 249, 1.0)
+            diff_add_bg: ui.Color.srgb(52, 211, 153, 0.18)
+            diff_add_gutter: ui.Color.srgb(52, 211, 153, 1.0)
+            diff_del_bg: ui.Color.srgb(251, 113, 133, 0.18)
+            diff_del_gutter: ui.Color.srgb(251, 113, 133, 1.0)
+            diff_mod_gutter: ui.Color.srgb(56, 189, 248, 1.0)
+            diff_word_add_bg: ui.Color.srgb(52, 211, 153, 0.36)
+            diff_word_del_bg: ui.Color.srgb(251, 113, 133, 0.36)
+            diff_empty_bg: ui.Color.srgb(8, 16, 28, 0.56)
         }
         // 2. Plastic Blood (GPU FX): Signature Blood-lang sculpted glossy liquid crimson lacquer
         .PlasticBlood => Palette {
@@ -661,6 +726,14 @@ pub fn resolve_palette(id: ThemeId) -> Palette {
             syn_warn: ui.Color.srgb(253, 224, 71, 1.0)
             syn_info: ui.Color.srgb(134, 239, 172, 1.0)
             syn_timestamp: ui.Color.srgb(125, 211, 252, 1.0)
+            diff_add_bg: ui.Color.srgb(74, 222, 128, 0.18)
+            diff_add_gutter: ui.Color.srgb(74, 222, 128, 1.0)
+            diff_del_bg: ui.Color.srgb(255, 56, 94, 0.22)
+            diff_del_gutter: ui.Color.srgb(255, 88, 116, 1.0)
+            diff_mod_gutter: ui.Color.srgb(253, 224, 71, 1.0)
+            diff_word_add_bg: ui.Color.srgb(74, 222, 128, 0.36)
+            diff_word_del_bg: ui.Color.srgb(255, 56, 94, 0.40)
+            diff_empty_bg: ui.Color.srgb(20, 5, 10, 0.62)
         }
         // 3. Bioluminescent Abyss (GPU FX): Hadal deep-sea caustic rays & drifting luminous spores
         .BioluminescentAbyss => Palette {
@@ -721,6 +794,14 @@ pub fn resolve_palette(id: ThemeId) -> Palette {
             syn_warn: ui.Color.srgb(251, 191, 36, 1.0)
             syn_info: ui.Color.srgb(45, 212, 191, 1.0)
             syn_timestamp: ui.Color.srgb(125, 211, 252, 1.0)
+            diff_add_bg: ui.Color.srgb(45, 212, 191, 0.18)
+            diff_add_gutter: ui.Color.srgb(45, 212, 191, 1.0)
+            diff_del_bg: ui.Color.srgb(251, 113, 133, 0.18)
+            diff_del_gutter: ui.Color.srgb(251, 113, 133, 1.0)
+            diff_mod_gutter: ui.Color.srgb(56, 189, 248, 1.0)
+            diff_word_add_bg: ui.Color.srgb(45, 212, 191, 0.36)
+            diff_word_del_bg: ui.Color.srgb(251, 113, 133, 0.36)
+            diff_empty_bg: ui.Color.srgb(4, 14, 26, 0.62)
         }
         // 4. Volcanic Forge (GPU FX): Basalt obsidian, breathing magma fissures & rising embers
         .VolcanicForge => Palette {
@@ -781,6 +862,14 @@ pub fn resolve_palette(id: ThemeId) -> Palette {
             syn_warn: ui.Color.srgb(253, 224, 71, 1.0)
             syn_info: ui.Color.srgb(163, 230, 53, 1.0)
             syn_timestamp: ui.Color.srgb(253, 186, 116, 1.0)
+            diff_add_bg: ui.Color.srgb(132, 204, 22, 0.18)
+            diff_add_gutter: ui.Color.srgb(163, 230, 53, 1.0)
+            diff_del_bg: ui.Color.srgb(239, 68, 68, 0.20)
+            diff_del_gutter: ui.Color.srgb(248, 113, 113, 1.0)
+            diff_mod_gutter: ui.Color.srgb(251, 191, 36, 1.0)
+            diff_word_add_bg: ui.Color.srgb(132, 204, 22, 0.36)
+            diff_word_del_bg: ui.Color.srgb(239, 68, 68, 0.38)
+            diff_empty_bg: ui.Color.srgb(20, 12, 9, 0.62)
         }
         // 5. Sakura Twilight (GPU FX): Kyoto dusk plum sky & gently drifting cherry blossom petals
         .SakuraTwilight => Palette {
@@ -841,6 +930,14 @@ pub fn resolve_palette(id: ThemeId) -> Palette {
             syn_warn: ui.Color.srgb(253, 186, 116, 1.0)
             syn_info: ui.Color.srgb(134, 239, 172, 1.0)
             syn_timestamp: ui.Color.srgb(192, 132, 252, 1.0)
+            diff_add_bg: ui.Color.srgb(74, 222, 128, 0.16)
+            diff_add_gutter: ui.Color.srgb(134, 239, 172, 1.0)
+            diff_del_bg: ui.Color.srgb(244, 114, 182, 0.18)
+            diff_del_gutter: ui.Color.srgb(251, 113, 133, 1.0)
+            diff_mod_gutter: ui.Color.srgb(147, 197, 253, 1.0)
+            diff_word_add_bg: ui.Color.srgb(74, 222, 128, 0.34)
+            diff_word_del_bg: ui.Color.srgb(244, 114, 182, 0.36)
+            diff_empty_bg: ui.Color.srgb(22, 15, 35, 0.60)
         }
         // 6. Synthwave Horizon (GPU FX): Subtle 3D perspective laser grid & warm retro-horizon bloom
         .SynthwaveHorizon => Palette {
@@ -901,6 +998,14 @@ pub fn resolve_palette(id: ThemeId) -> Palette {
             syn_warn: ui.Color.srgb(251, 191, 36, 1.0)
             syn_info: ui.Color.srgb(52, 211, 153, 1.0)
             syn_timestamp: ui.Color.srgb(34, 211, 238, 1.0)
+            diff_add_bg: ui.Color.srgb(52, 211, 153, 0.18)
+            diff_add_gutter: ui.Color.srgb(52, 211, 153, 1.0)
+            diff_del_bg: ui.Color.srgb(244, 63, 94, 0.20)
+            diff_del_gutter: ui.Color.srgb(251, 113, 133, 1.0)
+            diff_mod_gutter: ui.Color.srgb(34, 211, 238, 1.0)
+            diff_word_add_bg: ui.Color.srgb(52, 211, 153, 0.36)
+            diff_word_del_bg: ui.Color.srgb(244, 63, 94, 0.38)
+            diff_empty_bg: ui.Color.srgb(14, 9, 32, 0.62)
         }
         // 7. Solar Silk (Light GPU FX): Warm sunlit alabaster paper with slow-flowing champagne & sky-prism silk
         .SolarSilk => Palette {
@@ -961,6 +1066,14 @@ pub fn resolve_palette(id: ThemeId) -> Palette {
             syn_warn: ui.Color.srgb(180, 83, 9, 1.0)
             syn_info: ui.Color.srgb(21, 128, 61, 1.0)
             syn_timestamp: ui.Color.srgb(3, 105, 161, 1.0)
+            diff_add_bg: ui.Color.srgb(22, 163, 74, 0.15)
+            diff_add_gutter: ui.Color.srgb(21, 128, 61, 1.0)
+            diff_del_bg: ui.Color.srgb(220, 38, 38, 0.14)
+            diff_del_gutter: ui.Color.srgb(190, 18, 60, 1.0)
+            diff_mod_gutter: ui.Color.srgb(2, 132, 199, 1.0)
+            diff_word_add_bg: ui.Color.srgb(22, 163, 74, 0.34)
+            diff_word_del_bg: ui.Color.srgb(220, 38, 38, 0.32)
+            diff_empty_bg: ui.Color.srgb(238, 232, 222, 0.68)
         }
     }
 }

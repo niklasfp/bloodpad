@@ -306,6 +306,7 @@ priv fn draw_settings_modal(
                             v.text("sa_vis_hdr", "Visual Aids, Gutter & Chrome", sec_hdr_st)
                             draw_setting_toggle_row(mut v, p, "sa_mm", "Show Minimap Overview Rail", "Displays scaled code structure and viewport position on the right.", s.show_minimap, .ToggleMinimap)
                             draw_setting_toggle_row(mut v, p, "sa_ln", "Show Line Numbers & Bookmark Gutter", "Auto-scales gutter width from 3 to 8 digits for multi-million-line files.", s.settings.show_line_numbers, .ToggleShowLineNumbers)
+                            draw_setting_toggle_row(mut v, p, "sa_git_gut", "Show Git & Change Gutter Indicators", "Displays live green added, blue/amber modified, and red deleted bars in the gutter.", s.settings.show_git_gutter, .ToggleGitGutter)
                             draw_setting_toggle_row(mut v, p, "sa_hl", "Highlight Active Line", "Subtle background highlight across the line holding the caret.", s.settings.highlight_current_line, .ToggleHighlightCurrentLine)
                             draw_setting_toggle_row(mut v, p, "sa_occ", "Highlight Selection Occurrences (Smart Word)", "Softly highlights all visible viewport occurrences of the currently selected word.", s.settings.highlight_selection_occurrences, .ToggleHighlightOccurrences)
                             draw_setting_toggle_row(mut v, p, "sa_br", "Highlight Matching Brackets", "Highlights matching (), [], and {} pairs around the cursor.", s.settings.match_brackets, .ToggleMatchBrackets)
@@ -1998,10 +1999,16 @@ pub fn draw(s: bloodpad.model.EditorState, mut v: ui.View<bloodpad.model.Msg>) {
     if std.os.macos() {
         v.key(.Char { ch: 'i' }, cmd_opt, .ToggleDevTools)
         v.key(.Char { ch: '[' }, cmd_opt, .ToggleFoldAtCursor)
+        v.key(.Char { ch: 'd' }, cmd_opt, .RequestCompareSaved)
+        v.key(.Char { ch: 'd' }, ui.Mods { cmd: true, opt: true, shift: true }, .RequestCompareGitHead)
     } else {
         v.key(.Char { ch: 'i' }, cmd_sh, .ToggleDevTools)
         v.key(.Char { ch: '[' }, cmd_sh, .ToggleFoldAtCursor)
+        v.key(.Char { ch: 'd' }, ui.Mods { ctrl: true, opt: true }, .RequestCompareSaved)
+        v.key(.Char { ch: 'd' }, ui.Mods { ctrl: true, opt: true, shift: true }, .RequestCompareGitHead)
     }
+    v.key(.F { n: 7u8 }, ui.Mods {}, .NextDiffHunk)
+    v.key(.F { n: 7u8 }, ui.Mods { shift: true }, .PrevDiffHunk)
     if s.modal is .CommandPalette {
         v.key(.Up, ui.Mods {}, .PaletteMoveSelection { delta: -1 })
         v.key(.Down, ui.Mods {}, .PaletteMoveSelection { delta: 1 })
@@ -2024,6 +2031,8 @@ pub fn draw(s: bloodpad.model.EditorState, mut v: ui.View<bloodpad.model.Msg>) {
         .CloseMenu
     } else if !(s.modal is .None) {
         .CancelModal
+    } else if bloodpad.state.diff_is_active(s) {
+        .CloseDiffView
     } else if has_extra_carets {
         .ClearExtraCarets
     } else if s.find_open {
@@ -2164,12 +2173,20 @@ priv fn draw_context_menu_overlay(
                     draw_menu_item_when(mut v, p, "ct_copy", "Copy Path", "", false, t_has_file, .RequestCopyTabPath { idx: tab_idx })
                     draw_menu_item_when(mut v, p, "ct_rev", os_reveal_label(), "", false, t_has_file, .RequestRevealTab { idx: tab_idx })
                     draw_menu_item_when(mut v, p, "ct_rel", "Reload from Disk", "", false, t_has_file, .RequestReloadTab { idx: tab_idx })
+                    draw_menu_divider(mut v, p, "ct_ddiff")
+                    let t_can_diff = t_valid && t_has_file && !s.tabs[tab_idx].buf.is_paged() && s.tabs[tab_idx].buf.total_bytes <= bloodpad.diff_git.DIFF_MAX_BYTES
+                    let t_can_git = t_can_diff && s.tabs[tab_idx].git.in_repo && s.tabs[tab_idx].git.has_head_blob
+                    draw_menu_item_when(mut v, p, "ct_dsav", "Compare with Saved", if std.os.macos() { "⌥⌘D" } else { "Ctrl+Alt+D" }, false, t_can_diff, .CompareTab { idx: tab_idx, target: .Saved })
+                    draw_menu_item_when(mut v, p, "ct_dgit", "Compare with Git HEAD", if std.os.macos() { "⌥⇧⌘D" } else { "Ctrl+Alt+Shift+D" }, false, t_can_git, .CompareTab { idx: tab_idx, target: .GitHead })
                 }
                 .Editor { .. } => {
                     let c_has_doc = !s.tabs.is_empty() && s.active_tab < s.tabs.len()
-                    let c_can_edit = c_has_doc && !s.tabs[s.active_tab].read_only
+                    let c_has_file = c_has_doc && !s.tabs[s.active_tab].path.is_empty()
+                    let c_can_edit = c_has_doc && !s.tabs[s.active_tab].read_only && !bloodpad.state.diff_is_active(s)
                     let c_has_text = c_has_doc && s.tabs[s.active_tab].buf.total_bytes > 0u64
                     let c_has_sel = active_has_selection(s)
+                    let c_can_diff = c_has_file && !s.tabs[s.active_tab].buf.is_paged() && s.tabs[s.active_tab].buf.total_bytes <= bloodpad.diff_git.DIFF_MAX_BYTES
+                    let c_can_git = c_can_diff && s.tabs[s.active_tab].git.in_repo && s.tabs[s.active_tab].git.has_head_blob
                     draw_menu_item_when(mut v, p, "ce_cut", "Cut", "${mk}X", false, c_can_edit && c_has_sel, .RequestCut)
                     draw_menu_item_when(mut v, p, "ce_copy", "Copy", "${mk}C", false, c_has_doc && c_has_sel, .RequestCopy)
                     draw_menu_item_when(mut v, p, "ce_paste", "Paste", "${mk}V", false, c_can_edit, .RequestPaste)
@@ -2188,6 +2205,9 @@ priv fn draw_context_menu_overlay(
                     draw_menu_divider(mut v, p, "ce_d4")
                     draw_menu_item(mut v, p, "ce_p1", "Mark Word — Pen 1", "${mk}1", s.pens.len() > 0u64 && !s.pens[0].is_empty(), .MarkPenAtCursor { pen: 0u64 })
                     draw_menu_item(mut v, p, "ce_scope", "Inspect Syntax Scope…", "", false, .OpenScopeInspector)
+                    draw_menu_divider(mut v, p, "ce_ddiff")
+                    draw_menu_item_when(mut v, p, "ce_dsav", "Compare with Saved", if std.os.macos() { "⌥⌘D" } else { "Ctrl+Alt+D" }, false, c_can_diff, .RequestCompareSaved)
+                    draw_menu_item_when(mut v, p, "ce_dgit", "Compare with Git HEAD", if std.os.macos() { "⌥⇧⌘D" } else { "Ctrl+Alt+Shift+D" }, false, c_can_git, .RequestCompareGitHead)
                 }
             }
         }
@@ -2376,6 +2396,23 @@ pub fn resolve_hover_tooltip(
         let g_name = if tab.grammar_idx < s.grammars.len() { s.grammars[tab.grammar_idx].name.clone() } else { "Plain Text" }
         let g_scope = if tab.grammar_idx < s.grammars.len() { s.grammars[tab.grammar_idx].scope_name.clone() } else { "text.plain" }
         if probe_tip(scene, sbl.child("sb_lang"), ptr_x, ptr_y, "sb_lang", "Syntax Language: $g_name", "Click to switch syntax grammar ($g_scope)", true) is .Some(hit) { return .Some(move hit) }
+        if tab.git.in_repo {
+            let git_title = if tab.git.detached {
+                "Git: Detached HEAD (${tab.git.short_oid})"
+            } else {
+                "Git Branch: ${tab.git.branch}${if !tab.git.short_oid.is_empty() { " (${tab.git.short_oid})" } else { "" }}"
+            }
+            let git_det = if tab.git.unborn {
+                "Unborn repo (${tab.git.repo_root}) — no commits yet"
+            } else if tab.git.is_untracked {
+                "Untracked file in ${tab.git.repo_root}"
+            } else {
+                "+${tab.git.gutter_added} / -${tab.git.gutter_deleted} vs HEAD · ${tab.git.repo_root} (click to diff)"
+            }
+            if probe_tip(scene, sbl.child("sb_git"), ptr_x, ptr_y, "sb_git", git_title, git_det, true) is .Some(hit) {
+                return .Some(move hit)
+            }
+        }
         if probe_tip(scene, sbl.child("sb_scope"), ptr_x, ptr_y, "sb_scope", "Inspect Syntax Scope", "View live token scope and buffer storage details", true) is .Some(hit) { return .Some(move hit) }
         if probe_tip(scene, sbl.child("sb_paged"), ptr_x, ptr_y, "sb_paged", "Paged 64 KiB Large-File Mode", "${tab.buf.cached_pages()} pages cached in bounded O(1) LRU memory", true) is .Some(hit) { return .Some(move hit) }
         for pi in 0u64..5u64 {

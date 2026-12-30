@@ -732,3 +732,245 @@ test "E2E UI: draggable splitters for Search Drawer, Workspace, Outline, and Spl
         assert state.search_drawer_selected == 0u64
     }
 }
+
+// =============================================================================
+// 7. In-Editor Diff View, Gutter Indicators & Status Bar Git Badge E2E
+// =============================================================================
+
+test "E2E UI: Diff View layout toggle, ignore-ws, changes-only, hunk nav, wheel scroll, jump-to-line & Esc dismissal" {
+    let base_s = "line 00\nline 01\nline 02\nline 03\nline 04\nline 05\nline 06\nline 07\nline 08\nline 09\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\n"
+    let cur_s = "line 00\nline 01 modified\nline 02\nline 03\nline 04\nline 05\nline 06\nline 07\nline 08\nline 09\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15 added\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\n"
+
+    let state = bloodpad.state.state_with_tab("diff_demo.blood", "/repo/src/diff_demo.blood", bloodpad.buffer.TextBuffer.from_str(cur_s))
+    bloodpad.state.reduce(mut state, .SetViewportSize { w: 1380.0, h: 860.0 })
+    bloodpad.state.reduce(mut state, .SetViewportRows { rows: 14u64 })
+    let ginfo = bloodpad.diff_git.TabGitInfo {
+        probed: true
+        in_repo: true
+        repo_root: "/repo"
+        rel_path: "src/diff_demo.blood"
+        branch: "feat/diff"
+        short_oid: "9a8b7c6"
+        has_head_blob: true
+        head_bytes: std.bytes.of_str(base_s)
+    }
+    bloodpad.state.reduce(mut state, .ApplyTabGitInfo { tab_idx: 0u64, info: move ginfo })
+
+    let scene = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1380.0, 860.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut scene, state, mut sh)
+
+    // 1. Status bar Git badge is laid out, has hover tooltip, and clicking it requests Git HEAD diff
+    let shell_id = ui.key("root").child("shell")
+    let git_badge_id = shell_id.child("status_bar").child("sb_left").child("sb_git")
+    let gb_rect_opt = scene.rect_of(git_badge_id)
+    assert gb_rect_opt.is_some()
+    if gb_rect_opt is .Some(gr) {
+        let tip = bloodpad.gui.resolve_hover_tooltip(state, scene, gr.x + gr.w * 0.5, gr.y + gr.h * 0.5)
+        assert tip.is_some()
+        if tip is .Some(t) {
+            assert t.title.contains("feat/diff")
+        }
+    }
+    click_widget(mut scene, mut state, git_badge_id)
+    assert state.pending_io == .LoadDiffBase { tab_idx: 0u64, target: .GitHead }
+    state.pending_io = .None
+
+    // 2. Open Diff View & verify header pills and body
+    bloodpad.state.reduce(mut state, .ApplyDiffBaseLoaded {
+        tab_idx: 0u64
+        target: .GitHead
+        base_label: "Git HEAD (feat/diff @ 9a8b7c6)"
+        base_bytes: std.bytes.of_str(base_s)
+        error: ""
+    })
+    assert state.diff_open
+    step_scene(mut scene, state, mut sh)
+
+    let diff_id = shell_id.child("editor_body").child("diff_view")
+    let hdr_r = diff_id.child("diff_hdr").child("diff_hdr_r")
+    assert scene.rect_of(diff_id).is_some()
+
+    // Click layout toggle pill (`df_layout`) -> switches to Inline
+    click_widget(mut scene, mut state, hdr_r.child("df_layout"))
+    assert state.diff_layout is .Inline
+    step_scene(mut scene, state, mut sh)
+
+    // Click layout toggle again -> back to Side-by-Side
+    click_widget(mut scene, mut state, hdr_r.child("df_layout"))
+    assert state.diff_layout is .SideBySide
+    step_scene(mut scene, state, mut sh)
+
+    // Click Ignore WS & Changes Only pills
+    click_widget(mut scene, mut state, hdr_r.child("df_ws"))
+    assert state.diff_ignore_ws
+    step_scene(mut scene, state, mut sh)
+    click_widget(mut scene, mut state, hdr_r.child("df_chg"))
+    assert state.diff_changes_only
+    step_scene(mut scene, state, mut sh)
+    click_widget(mut scene, mut state, hdr_r.child("df_chg"))
+    assert !state.diff_changes_only
+    step_scene(mut scene, state, mut sh)
+
+    // Click Next Hunk & Prev Hunk buttons
+    assert state.diff_doc.active_hunk == 0u64
+    click_widget(mut scene, mut state, hdr_r.child("df_next"))
+    assert state.diff_doc.active_hunk == 1u64
+    step_scene(mut scene, state, mut sh)
+    click_widget(mut scene, mut state, hdr_r.child("df_prev"))
+    assert state.diff_doc.active_hunk == 0u64
+    step_scene(mut scene, state, mut sh)
+
+    // Drive real `.Wheel` scroll + `Esc` dismissal via deterministic `ui.Tape`!
+    let surf_id = diff_id.child("diff_body_row").child("diff_surface")
+    let surf_opt = scene.rect_of(surf_id)
+    assert surf_opt.is_some()
+    if surf_opt is .Some(sr) {
+        let scroll_before = state.diff_scroll_row
+        let tape = ui.Tape {
+            steps: [
+                .Wheel { x: sr.x + 120.0, y: sr.y + 80.0, dy: 120.0, dx: 0.0, phase: .Changed, momentum_phase: .None, precise: true }
+                .Key { key: .Escape, mods: ui.Mods {} }
+                .Tick { now_ns: 650_000_000u64 }
+            ]
+        }
+        let run = tape.run_with(mut scene, mut state, mut sh, ui.OutlineText {}, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        assert run.kinds.len() == 3u64
+        assert state.diff_scroll_row >= scroll_before
+        assert !state.diff_open
+    }
+}
+
+test "E2E: Diff View autofocuses on open and handles navigation keys and real EV_TEXT n/p with zero clicks" {
+    let base_b = std.bytes.Bytes.with_capacity(2048u64)
+    let cur_b = std.bytes.Bytes.with_capacity(2048u64)
+    for i in 0u64..80u64 {
+        if i == 2u64 {
+            base_b.push_str("let hunk_one = 1\n")
+            cur_b.push_str("let hunk_one = 100\n")
+        } else if i == 45u64 {
+            base_b.push_str("let hunk_two = 2\n")
+            cur_b.push_str("let hunk_two = 200\n")
+        } else {
+            base_b.push_str("fn context_line_$i() { let v = $i }\n")
+            cur_b.push_str("fn context_line_$i() { let v = $i }\n")
+        }
+    }
+    let state = bloodpad.state.state_with_tab(
+        "long.blood",
+        "/repo/long.blood",
+        bloodpad.buffer.TextBuffer.from_str(bloodpad.buffer.bytes_to_utf8_lossy(cur_b.view_of())),
+    )
+    bloodpad.state.reduce(mut state, .SetViewportSize { w: 1280.0, h: 720.0 })
+    bloodpad.state.reduce(mut state, .SetViewportRows { rows: 24u64 })
+
+    let scene = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1280.0, 720.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut scene, state, mut sh)
+
+    // Open Diff View and perform the exact post-step `.Focus { id: diff_view_widget_id() }` handoff from `run_desktop`
+    bloodpad.state.reduce(mut state, .ApplyDiffBaseLoaded {
+        tab_idx: 0u64
+        target: .Saved
+        base_label: "Saved on Disk"
+        base_bytes: base_b.view_of().to_vec()
+        error: ""
+    })
+    assert bloodpad.state.diff_is_active(state)
+    assert state.diff_doc.hunk_row_starts.len() == 2u64
+    step_scene(mut scene, state, mut sh)
+
+    let diff_id = bloodpad.gui.diff_view_widget_id()
+    assert scene.rect_of(diff_id).is_some()
+    scene.input_with(mut state, .Focus { id: diff_id }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    step_scene(mut scene, state, mut sh)
+
+    // Zero mouse clicks! Drive Down, PageDown, Up, 'n', 'p', F7, Esc directly via `ui.Tape`
+    let tape1 = ui.Tape {
+        steps: [
+            .Key { key: .Down, mods: ui.Mods {} }
+        ]
+    }
+    let _ = tape1.run_with(mut scene, mut state, mut sh, ui.OutlineText {}, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert state.diff_scroll_row == 1u64
+
+    let tape2 = ui.Tape {
+        steps: [
+            .Key { key: .PageDown, mods: ui.Mods {} }
+        ]
+    }
+    let _ = tape2.run_with(mut scene, mut state, mut sh, ui.OutlineText {}, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    let after_pgdn = state.diff_scroll_row
+    assert after_pgdn > 1u64
+
+    let tape3 = ui.Tape {
+        steps: [
+            .Key { key: .Up, mods: ui.Mods {} }
+        ]
+    }
+    let _ = tape3.run_with(mut scene, mut state, mut sh, ui.OutlineText {}, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert state.diff_scroll_row == after_pgdn - 1u64
+
+    // 'n' advances hunk 0 -> 1 (single step), 'p' goes back 1 -> 0, F7 advances 0 -> 1 (no double-fire!)
+    assert state.diff_doc.active_hunk == 0u64
+    let tape4 = ui.Tape {
+        steps: [
+            .Key { key: .Char { ch: 'n' }, mods: ui.Mods {} }
+        ]
+    }
+    let _ = tape4.run_with(mut scene, mut state, mut sh, ui.OutlineText {}, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert state.diff_doc.active_hunk == 1u64
+
+    let tape5 = ui.Tape {
+        steps: [
+            .Key { key: .Char { ch: 'p' }, mods: ui.Mods {} }
+        ]
+    }
+    let _ = tape5.run_with(mut scene, mut state, mut sh, ui.OutlineText {}, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert state.diff_doc.active_hunk == 0u64
+
+    let tape6 = ui.Tape {
+        steps: [
+            .Key { key: .F { n: 7u8 }, mods: ui.Mods {} }
+        ]
+    }
+    let _ = tape6.run_with(mut scene, mut state, mut sh, ui.OutlineText {}, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert state.diff_doc.active_hunk == 1u64
+
+    let tape7 = ui.Tape {
+        steps: [
+            .Key { key: .Escape, mods: ui.Mods {} }
+        ]
+    }
+    let _ = tape7.run_with(mut scene, mut state, mut sh, ui.OutlineText {}, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    assert !state.diff_open
+
+    // Real host `EV_TEXT` routing under `ui.Window.headless`: plain 'n' (110) and 'p' (112) arrive as `InputKind.Text`!
+    bloodpad.state.reduce(mut state, .ApplyDiffBaseLoaded {
+        tab_idx: 0u64
+        target: .Saved
+        base_label: "Saved on Disk"
+        base_bytes: base_b.view_of().to_vec()
+        error: ""
+    })
+    assert bloodpad.state.diff_is_active(state)
+    assert state.diff_doc.active_hunk == 0u64
+
+    provide { ui.WindowHost } {
+        let hwin = ui.Window.headless(.Dark)
+        let hscene = ui.Scene.new<bloodpad.model.Msg>(1280.0, 720.0)
+        let _ = hscene.step_host_with(state, mut hwin) { st, mut v => bloodpad.gui.draw(st, mut v) }
+        hscene.input_with(mut state, .Focus { id: diff_id }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        let _ = hscene.step_host_with(state, mut hwin) { st, mut v => bloodpad.gui.draw(st, mut v) }
+
+        // Send unmodified EV_TEXT 'n' (ASCII 110) -> advances active_hunk 0 -> 1 with zero clicks!
+        let ev_n = ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0i32, b: 110i32, t_ns: 1_000_000u64 }
+        let _ = ui.engine.route_event_step_with(mut hwin, ev_n, mut hscene, mut state, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        assert state.diff_doc.active_hunk == 1u64
+
+        // Send unmodified EV_TEXT 'p' (ASCII 112) -> retreats active_hunk 1 -> 0 with zero clicks!
+        let ev_p = ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0i32, b: 112i32, t_ns: 2_000_000u64 }
+        let _ = ui.engine.route_event_step_with(mut hwin, ev_p, mut hscene, mut state, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        assert state.diff_doc.active_hunk == 0u64
+    }
+}

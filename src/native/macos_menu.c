@@ -519,6 +519,22 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     bp_add_item(fold_menu, "Fold Level 4", "", 0UL, 157u);
     bp_attach_submenu_tagged(view_menu, "Code Folding", fold_menu, 535u);
     bp_add_sep(view_menu);
+    id diff_menu = bp_make_menu("Diff & Git");
+    bp_add_item(diff_menu, "Compare with Saved", "d", BP_MOD_COMMAND | BP_MOD_OPTION, 183u);
+    bp_add_item(diff_menu, "Compare with Git HEAD", "d", BP_MOD_COMMAND | BP_MOD_OPTION | BP_MOD_SHIFT, 184u);
+    bp_add_sep(diff_menu);
+    bp_add_item(diff_menu, "Next Change Hunk", "", 0UL, 185u);
+    bp_add_item(diff_menu, "Previous Change Hunk", "", 0UL, 186u);
+    bp_add_sep(diff_menu);
+    bp_add_item(diff_menu, "Inline Unified Layout", "", 0UL, 187u);
+    bp_add_item(diff_menu, "Ignore Whitespace", "", 0UL, 188u);
+    bp_add_item(diff_menu, "Changes Only", "", 0UL, 189u);
+    bp_add_item(diff_menu, "Copy Unified Diff Patch", "", 0UL, 191u);
+    bp_add_item(diff_menu, "Close Diff View", "", 0UL, 192u);
+    bp_add_sep(diff_menu);
+    bp_add_item(diff_menu, "Show Git & Change Gutter", "", 0UL, 190u);
+    bp_attach_submenu_tagged(view_menu, "Diff & Git", diff_menu, 536u);
+    bp_add_sep(view_menu);
 
     id theme_menu = bp_make_menu("Theme");
     bp_add_item(theme_menu, "Obsidian Dark", "", 0UL, 100u);

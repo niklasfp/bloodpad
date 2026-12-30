@@ -96,6 +96,7 @@ pub fn CursorStyle.label(c: CursorStyle) -> str {
 pub struct EditorSettings {
     // Appearance
     pub show_line_numbers: bool = true
+    pub show_git_gutter: bool = true
     pub highlight_current_line: bool = true
     pub highlight_selection_occurrences: bool = true
     pub match_brackets: bool = true
@@ -215,6 +216,9 @@ pub enum PendingIo {
     OpenReleaseUrl { url: str }
     ApplyStagedUpdateAndRestart { staged: bloodpad.updates.StagedUpdate, save_dirty_first: bool }
     CleanupStagedDir { path: str }
+    // Diff View & Git Integration (`pkg/diff`, `pkg/git`)
+    LoadDiffBase { tab_idx: u64, target: bloodpad.diff_git.DiffTarget }
+    RefreshTabGit { tab_idx: u64 }
 }
 
 /// One pre-tokenized viewport line cached for 60 FPS GPU rendering without re-lexing every frame.
@@ -273,6 +277,8 @@ pub struct TabDoc {
     // Multi-cursor & rectangular column selection extra carets
     pub extra_carets: Vec<bloodpad.multicursor.CaretSpan> = []
     pub read_only: bool = false
+    // Pure-Blood Git & live gutter diff state (`pkg/diff`, `pkg/git`)
+    pub git: bloodpad.diff_git.TabGitInfo = bloodpad.diff_git.TabGitInfo.empty()
 }
 
 /// One installed system font family discovered from the OS font catalog.
@@ -442,6 +448,17 @@ pub struct EditorState {
     pub update_status: UpdateStatus = UpdateStatus.Idle
     pub update_request_gen: u64 = 0u64
     pub update_capability: bloodpad.updates.InstallCapability = bloodpad.updates.InstallCapability.MacOsAdHocBundle
+    // In-Editor Diff View state (`pkg/diff`, `pkg/git`)
+    pub diff_open: bool = false
+    pub diff_tab_id: u64 = 0u64
+    pub diff_buf_rev: u64 = 18446744073709551615u64
+    pub diff_layout: bloodpad.diff_git.DiffLayout = bloodpad.diff_git.DiffLayout.SideBySide
+    pub diff_ignore_ws: bool = false
+    pub diff_changes_only: bool = false
+    pub diff_scroll_row: u64 = 0u64
+    pub diff_scroll_px_acc: f32 = 0.0
+    pub diff_scroll_col: u64 = 0u64
+    pub diff_doc: bloodpad.diff_git.DiffDocument = bloodpad.diff_git.DiffDocument.empty()
 }
 
 /// One searchable entry in the cross-platform Command Palette (`Cmd+K` / `Ctrl+K`).
@@ -545,6 +562,7 @@ pub enum Msg {
     ReloadLoaded { buf: bloodpad.buffer.TextBuffer }
     GrammarLoaded { grammar: bloodpad.textmate.TmGrammar }
     FileSaved { path: str, title: str }
+    TabFileSaved { tab_idx: u64, path: str, title: str }
     SetToast { text: str }
     // Editing
     InsertText { text: str }
@@ -825,4 +843,29 @@ pub enum Msg {
     RequestOpenReleaseUrl { url: str }
     RequestRestartToUpdate
     ConfirmRestartToUpdate { save_dirty_first: bool }
+    // In-Editor Diff View & Git Integration (`pkg/diff`, `pkg/git`)
+    RequestCompareSaved
+    RequestCompareGitHead
+    CompareTab { idx: u64, target: bloodpad.diff_git.DiffTarget }
+    ApplyDiffBaseLoaded {
+        tab_idx: u64
+        target: bloodpad.diff_git.DiffTarget
+        base_label: str
+        base_bytes: Vec<u8>
+        error: str
+    }
+    CloseDiffView
+    SetDiffTarget { target: bloodpad.diff_git.DiffTarget }
+    ToggleDiffLayout
+    ToggleDiffIgnoreWs
+    ToggleDiffChangesOnly
+    DiffScrollWheel { dx: f32, dy: f32, row_h: f32, char_w: f32, precise: bool }
+    DiffScrollToRow { row: u64 }
+    DiffScrollLines { delta: i64 }
+    NextDiffHunk
+    PrevDiffHunk
+    DiffJumpToEditorLine { line: u64 }
+    CopyUnifiedDiffPatch
+    ToggleGitGutter
+    ApplyTabGitInfo { tab_idx: u64, info: bloodpad.diff_git.TabGitInfo }
 }

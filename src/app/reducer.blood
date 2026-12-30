@@ -3,6 +3,11 @@ namespace bloodpad.state
 
 /// Pure deterministic BloodPad state reducer.
 pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
+    reduce_inner(mut s, move msg)
+    sync_diff_live_state(mut s)
+}
+
+priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
     // Auto-close any open dropdown menu or context menu on non-menu commands.
     let keep_menu = msg is .ToggleMenu || msg is .Noop || msg is .SetViewportRows || msg is .SetViewportSize || msg is .SetViewportCols
     if !keep_menu {
@@ -21,6 +26,12 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
         msg is .ReplaceCurrent || msg is .ReplaceAll || msg is .Undo || msg is .Redo
     if is_edit_msg && s.active_tab < s.tabs.len() && s.tabs[s.active_tab].read_only {
         s.status_toast = "Tab is Read-Only — unlock to edit"
+        return
+    }
+    let is_diff_blocked_edit = is_edit_msg || msg is .PlayLastMacro || msg is .SubmitRunMacroMultiple ||
+        msg is .RunCurrentBufferAsLua || msg is .RunLoadedLuaMacro
+    if is_diff_blocked_edit && diff_is_active(s) {
+        s.status_toast = "Close Diff View (Esc) to edit buffer"
         return
     }
     if s.macro_recording {
@@ -75,6 +86,9 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             if idx < s.tabs.len() {
                 s.active_tab = idx
                 s.tabs[idx].hl_valid = false
+                if !s.tabs[idx].path.is_empty() && !s.tabs[idx].git.probed && (s.pending_io is .None) {
+                    s.pending_io = .RefreshTabGit { tab_idx: idx }
+                }
                 if !s.find_query.is_empty() && s.find_open {
                     recompute_search(mut s)
                 }
@@ -93,6 +107,8 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
                 s.replace_open = false
                 s.inc_search_open = false
                 s.split_open = false
+                s.diff_open = false
+                s.diff_tab_id = 0u64
                 s.outline_symbols.clear()
                 s.session_dirty = true
                 s.status_toast = "Closed last tab — Home"
@@ -202,6 +218,8 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             s.replace_open = false
             s.inc_search_open = false
             s.split_open = false
+            s.diff_open = false
+            s.diff_tab_id = 0u64
             s.outline_symbols.clear()
             s.session_dirty = true
             s.status_toast = "Closed all tabs — Home"
@@ -224,6 +242,9 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             let tab = make_tab(id, item.title, item.path, bloodpad.buffer.TextBuffer.from_str(item.content), g)
             s.tabs.push(move tab)
             s.active_tab = s.tabs.len() - 1u64
+            if !s.tabs[s.active_tab].path.is_empty() && (s.pending_io is .None) {
+                s.pending_io = .RefreshTabGit { tab_idx: s.active_tab }
+            }
             s.status_toast = "Reopened ${item.title}"
             refresh_active_highlights(mut s)
         }
@@ -231,6 +252,9 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             if s.tabs.len() > 1u64 {
                 s.active_tab = (s.active_tab + 1u64) % s.tabs.len()
                 s.tabs[s.active_tab].hl_valid = false
+                if !s.tabs[s.active_tab].path.is_empty() && !s.tabs[s.active_tab].git.probed && (s.pending_io is .None) {
+                    s.pending_io = .RefreshTabGit { tab_idx: s.active_tab }
+                }
                 refresh_active_highlights(mut s)
             }
         }
@@ -238,6 +262,9 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             if s.tabs.len() > 1u64 {
                 s.active_tab = if s.active_tab == 0u64 { s.tabs.len() - 1u64 } else { s.active_tab - 1u64 }
                 s.tabs[s.active_tab].hl_valid = false
+                if !s.tabs[s.active_tab].path.is_empty() && !s.tabs[s.active_tab].git.probed && (s.pending_io is .None) {
+                    s.pending_io = .RefreshTabGit { tab_idx: s.active_tab }
+                }
                 refresh_active_highlights(mut s)
             }
         }
@@ -340,6 +367,18 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             s.tabs[idx].external_changed = false
             s.tabs[idx].needs_prefetch = paged
             s.tabs[idx].hl_valid = false
+            s.tabs[idx].git.gutter_rev = 18446744073709551615u64
+            if diff_is_active(s) {
+                s.diff_buf_rev = 18446744073709551615u64
+                if s.diff_doc.target is .Saved {
+                    if !paged && s.tabs[idx].buf.total_bytes <= bloodpad.diff_git.DIFF_MAX_BYTES {
+                        s.diff_doc.base_bytes = s.tabs[idx].buf.read_range_cached(0u64, s.tabs[idx].buf.total_bytes)
+                    } else {
+                        s.diff_doc.base_bytes.clear()
+                    }
+                    rebuild_active_diff_doc(mut s)
+                }
+            }
             s.status_toast = "Reloaded ${s.tabs[idx].title} from disk"
             refresh_active_highlights(mut s)
         }
@@ -373,12 +412,12 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
         }
         .FileSaved { path, title } => {
             if s.active_tab < s.tabs.len() {
-                push_recent_file(mut s, path)
-                s.tabs[s.active_tab].path = path
-                s.tabs[s.active_tab].title = title.clone()
-                s.tabs[s.active_tab].buf.dirty = false
+                apply_tab_saved(mut s, s.active_tab, path, title.clone())
                 s.status_toast = "Saved $title"
             }
+        }
+        .TabFileSaved { tab_idx, path, title } => {
+            apply_tab_saved(mut s, tab_idx, path, title)
         }
         .SetToast { text } => {
             s.status_toast = text
@@ -2882,6 +2921,8 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
             if idx >= s.tabs.len() { return }
             s.tabs[idx].path = path.clone()
             s.tabs[idx].title = title.clone()
+            s.tabs[idx].git.probed = false
+            s.tabs[idx].git.gutter_rev = 18446744073709551615u64
             if s.settings.auto_detect_grammar {
                 s.tabs[idx].grammar_idx = bloodpad.textmate.detect_grammar_index(s.grammars.view_of(), title)
                 s.tabs[idx].hl_valid = false
@@ -3785,6 +3826,375 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
                     xdg_data_dir: staged.xdg_data_dir.clone()
                 }
                 s.pending_io = .ApplyStagedUpdateAndRestart { staged: move staged_copy, save_dirty_first }
+            }
+        }
+
+        // ---- In-Editor Diff View & Git Integration (`pkg/diff`, `pkg/git`) ----
+        .RequestCompareSaved => {
+            if s.active_tab >= s.tabs.len() { return }
+            let tab = s.tabs[s.active_tab]
+            if tab.path.is_empty() {
+                s.status_toast = "Save the file first to compare with Saved on Disk"
+                return
+            }
+            if tab.buf.is_paged() || tab.buf.total_bytes > bloodpad.diff_git.DIFF_MAX_BYTES {
+                s.status_toast = "Diff is disabled for files over 2 MiB / Paged 64K mode"
+                return
+            }
+            s.pending_io = .LoadDiffBase { tab_idx: s.active_tab, target: .Saved }
+        }
+        .RequestCompareGitHead => {
+            if s.active_tab >= s.tabs.len() { return }
+            let tab = s.tabs[s.active_tab]
+            if tab.path.is_empty() {
+                s.status_toast = "Save or open a file inside a Git repository to compare with HEAD"
+                return
+            }
+            if tab.buf.is_paged() || tab.buf.total_bytes > bloodpad.diff_git.DIFF_MAX_BYTES {
+                s.status_toast = "Diff is disabled for files over 2 MiB / Paged 64K mode"
+                return
+            }
+            if tab.git.probed && !tab.git.in_repo {
+                s.status_toast = "Current file is not inside a Git repository"
+                return
+            }
+            if tab.git.probed && tab.git.unborn {
+                s.status_toast = "Git repository has no commits yet (unborn HEAD)"
+                return
+            }
+            if tab.git.probed && tab.git.is_untracked {
+                s.status_toast = "File is not committed in Git HEAD (untracked)"
+                return
+            }
+            s.pending_io = .LoadDiffBase { tab_idx: s.active_tab, target: .GitHead }
+        }
+        .CompareTab { idx, target } => {
+            if idx >= s.tabs.len() { return }
+            s.active_tab = idx
+            s.tabs[idx].hl_valid = false
+            refresh_active_highlights(mut s)
+            match target {
+                .Saved => reduce_inner(mut s, .RequestCompareSaved)
+                .GitHead => reduce_inner(mut s, .RequestCompareGitHead)
+            }
+        }
+        .SetDiffTarget { target } => {
+            match target {
+                .Saved => reduce_inner(mut s, .RequestCompareSaved)
+                .GitHead => reduce_inner(mut s, .RequestCompareGitHead)
+            }
+        }
+        .ApplyDiffBaseLoaded { tab_idx, target, base_label, base_bytes, error } => {
+            if tab_idx >= s.tabs.len() { return }
+            if !error.is_empty() {
+                s.status_toast = move error
+                return
+            }
+            s.active_tab = tab_idx
+            let tab = s.tabs[tab_idx]
+            let cur = if tab.buf.is_paged() || tab.buf.total_bytes > bloodpad.diff_git.DIFF_MAX_BYTES {
+                []
+            } else {
+                tab.buf.read_range_cached(0u64, tab.buf.total_bytes)
+            }
+            let doc = bloodpad.diff_git.build_diff_document(
+                base_bytes.view_of(),
+                cur.view_of(),
+                target,
+                base_label,
+                tab.title,
+                bloodpad.diff_git.DiffViewOptions {
+                    layout: s.diff_layout
+                    ignore_ws: s.diff_ignore_ws
+                    changes_only: s.diff_changes_only
+                },
+            )
+            let start_row: u64 = if !doc.hunk_row_starts.is_empty() {
+                let first_h = doc.hunk_row_starts[0]
+                if first_h > 3u64 { first_h - 3u64 } else { 0u64 }
+            } else {
+                0u64
+            }
+            let target_short = match target {
+                .Saved => "Saved"
+                .GitHead => "Git HEAD"
+            }
+            let toast_s = if !doc.error.is_empty() {
+                doc.error.clone()
+            } else if doc.stats.added == 0u64 && doc.stats.deleted == 0u64 && !doc.truncated {
+                "No differences found (${target_short})"
+            } else {
+                "Diff vs ${target_short}: +${doc.stats.added} / -${doc.stats.deleted} across ${doc.total_hunks} hunk(s)"
+            }
+            s.diff_doc = move doc
+            s.diff_open = true
+            s.diff_tab_id = tab.id
+            s.diff_buf_rev = tab.buf.rev
+            s.diff_scroll_row = start_row
+            s.diff_scroll_px_acc = 0.0
+            s.diff_scroll_col = 0u64
+            s.status_toast = move toast_s
+        }
+        .CloseDiffView => {
+            if s.diff_open {
+                s.diff_open = false
+                s.diff_tab_id = 0u64
+                s.diff_buf_rev = 18446744073709551615u64
+                s.status_toast = "Closed Diff View"
+            }
+        }
+        .ToggleDiffLayout => {
+            s.diff_layout = match s.diff_layout {
+                .SideBySide => .Inline
+                .Inline => .SideBySide
+            }
+            if s.diff_open {
+                rebuild_active_diff_doc(mut s)
+            }
+            s.status_toast = match s.diff_layout {
+                .SideBySide => "Diff layout: Side-by-Side"
+                .Inline => "Diff layout: Inline Unified"
+            }
+        }
+        .ToggleDiffIgnoreWs => {
+            s.diff_ignore_ws = !s.diff_ignore_ws
+            if s.diff_open {
+                rebuild_active_diff_doc(mut s)
+            }
+            s.status_toast = if s.diff_ignore_ws { "Diff: Ignoring whitespace" } else { "Diff: Exact whitespace" }
+        }
+        .ToggleDiffChangesOnly => {
+            s.diff_changes_only = !s.diff_changes_only
+            if s.diff_open {
+                rebuild_active_diff_doc(mut s)
+                s.diff_scroll_row = 0u64
+                s.diff_scroll_px_acc = 0.0
+            }
+            s.status_toast = if s.diff_changes_only { "Diff: Showing changed hunks only" } else { "Diff: Showing full file" }
+        }
+        .DiffScrollWheel { dx, dy, row_h, char_w, precise } => {
+            if !s.diff_open { return }
+            let step_h = if row_h < 12.0 { 20.0 } else { row_h }
+            let speed_scale = (s.settings.scroll_speed_pct.to_f32()) / 100.0
+            let sdy = dy * speed_scale
+            let sdx = dx * speed_scale
+            let lines_delta: i64 = if precise {
+                let acc = s.diff_scroll_px_acc + sdy
+                let whole = (acc / step_h).to_i64()
+                s.diff_scroll_px_acc = acc - (whole.to_f32() * step_h)
+                whole
+            } else {
+                s.diff_scroll_px_acc = 0.0
+                if sdy > 0.0 {
+                    let d = (sdy / step_h).to_i64()
+                    if d < 1 { 3 } else if d > 12 { 12 } else { d }
+                } else if sdy < 0.0 {
+                    let d = (sdy / step_h).to_i64()
+                    if d > -1 { -3 } else if d < -12 { -12 } else { d }
+                } else {
+                    0
+                }
+            }
+            if lines_delta != 0 {
+                let total = s.diff_doc.rows.len()
+                let max_top = if total > 1u64 { total - 1u64 } else { 0u64 }
+                let cur = s.diff_scroll_row
+                let next = if lines_delta < 0 {
+                    let back = (0 - lines_delta).to_u64()
+                    if cur > back { cur - back } else { 0u64 }
+                } else {
+                    let fwd = lines_delta.to_u64()
+                    if cur + fwd > max_top { max_top } else { cur + fwd }
+                }
+                if next == 0u64 || next == max_top { s.diff_scroll_px_acc = 0.0 }
+                s.diff_scroll_row = next
+            }
+            if sdx != 0.0 {
+                let step_w = if char_w < 5.0 { 8.0 } else { char_w }
+                let cols_d: i64 = if precise {
+                    (sdx / step_w).to_i64()
+                } else if sdx > 0.0 {
+                    4
+                } else {
+                    -4
+                }
+                if cols_d != 0 {
+                    let cur_c = s.diff_scroll_col
+                    let next_c = if cols_d < 0 {
+                        let back = (0 - cols_d).to_u64()
+                        if cur_c > back { cur_c - back } else { 0u64 }
+                    } else {
+                        let fwd = cols_d.to_u64()
+                        if cur_c + fwd > 512u64 { 512u64 } else { cur_c + fwd }
+                    }
+                    s.diff_scroll_col = next_c
+                }
+            }
+        }
+        .DiffScrollToRow { row } => {
+            if !s.diff_open { return }
+            let total = s.diff_doc.rows.len()
+            let max_top = if total > 1u64 { total - 1u64 } else { 0u64 }
+            s.diff_scroll_row = if row > max_top { max_top } else { row }
+            s.diff_scroll_px_acc = 0.0
+        }
+        .DiffScrollLines { delta } => {
+            if !s.diff_open { return }
+            let total = s.diff_doc.rows.len()
+            let max_top = if total > 1u64 { total - 1u64 } else { 0u64 }
+            let cur = s.diff_scroll_row
+            let next = if delta < 0 {
+                let back = (0 - delta).to_u64()
+                if cur > back { cur - back } else { 0u64 }
+            } else {
+                let fwd = delta.to_u64()
+                if cur + fwd > max_top { max_top } else { cur + fwd }
+            }
+            s.diff_scroll_row = next
+            s.diff_scroll_px_acc = 0.0
+        }
+        .NextDiffHunk => {
+            if s.diff_open {
+                let hn = s.diff_doc.hunk_row_starts.len()
+                if hn == 0u64 {
+                    s.status_toast = "No change hunks"
+                    return
+                }
+                let next_i = (s.diff_doc.active_hunk + 1u64) % hn
+                s.diff_doc.active_hunk = next_i
+                let row = s.diff_doc.hunk_row_starts[next_i]
+                s.diff_scroll_row = if row > 3u64 { row - 3u64 } else { 0u64 }
+                s.diff_scroll_px_acc = 0.0
+                s.status_toast = "Hunk ${next_i + 1u64} / $hn"
+            } else if s.active_tab < s.tabs.len() {
+                let idx = s.active_tab
+                let (cur_ln, _) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
+                match bloodpad.diff_git.next_gutter_hunk_line(s.tabs[idx].git.gutter_spans.view_of(), cur_ln, true) {
+                    .Some(target_ln) => {
+                        let max_ln = if s.tabs[idx].buf.total_lines > 0u64 { s.tabs[idx].buf.total_lines - 1u64 } else { 0u64 }
+                        let clamped = if target_ln > max_ln { max_ln } else { target_ln }
+                        if bloodpad.folding.unfold_containing(mut s.tabs[idx].folded_starts, s.tabs[idx].fold_ranges.view_of(), clamped) {
+                            rebuild_fold_hidden(mut s.tabs[idx])
+                        }
+                        let off = s.tabs[idx].buf.line_col_to_offset(clamped, 0u64)
+                        s.tabs[idx].cursor = off
+                        s.tabs[idx].anchor = off
+                        s.tabs[idx].preferred_col = 0u64
+                        ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows, s.viewport_cols, s.word_wrap)
+                        refresh_active_highlights(mut s)
+                        s.status_toast = "Next change hunk: Ln ${clamped + 1u64}"
+                    }
+                    .None => { s.status_toast = "No change hunks in current tab" }
+                }
+            }
+        }
+        .PrevDiffHunk => {
+            if s.diff_open {
+                let hn = s.diff_doc.hunk_row_starts.len()
+                if hn == 0u64 {
+                    s.status_toast = "No change hunks"
+                    return
+                }
+                let prev_i = if s.diff_doc.active_hunk == 0u64 { hn - 1u64 } else { s.diff_doc.active_hunk - 1u64 }
+                s.diff_doc.active_hunk = prev_i
+                let row = s.diff_doc.hunk_row_starts[prev_i]
+                s.diff_scroll_row = if row > 3u64 { row - 3u64 } else { 0u64 }
+                s.diff_scroll_px_acc = 0.0
+                s.status_toast = "Hunk ${prev_i + 1u64} / $hn"
+            } else if s.active_tab < s.tabs.len() {
+                let idx = s.active_tab
+                let (cur_ln, _) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
+                match bloodpad.diff_git.next_gutter_hunk_line(s.tabs[idx].git.gutter_spans.view_of(), cur_ln, false) {
+                    .Some(target_ln) => {
+                        let max_ln = if s.tabs[idx].buf.total_lines > 0u64 { s.tabs[idx].buf.total_lines - 1u64 } else { 0u64 }
+                        let clamped = if target_ln > max_ln { max_ln } else { target_ln }
+                        if bloodpad.folding.unfold_containing(mut s.tabs[idx].folded_starts, s.tabs[idx].fold_ranges.view_of(), clamped) {
+                            rebuild_fold_hidden(mut s.tabs[idx])
+                        }
+                        let off = s.tabs[idx].buf.line_col_to_offset(clamped, 0u64)
+                        s.tabs[idx].cursor = off
+                        s.tabs[idx].anchor = off
+                        s.tabs[idx].preferred_col = 0u64
+                        ensure_cursor_visible(mut s.tabs[idx], s.viewport_rows, s.viewport_cols, s.word_wrap)
+                        refresh_active_highlights(mut s)
+                        s.status_toast = "Previous change hunk: Ln ${clamped + 1u64}"
+                    }
+                    .None => { s.status_toast = "No change hunks in current tab" }
+                }
+            }
+        }
+        .DiffJumpToEditorLine { line } => {
+            s.diff_open = false
+            s.diff_tab_id = 0u64
+            if s.active_tab < s.tabs.len() {
+                let idx = s.active_tab
+                let max_ln = if s.tabs[idx].buf.total_lines > 0u64 { s.tabs[idx].buf.total_lines - 1u64 } else { 0u64 }
+                let clamped = if line > max_ln { max_ln } else { line }
+                if bloodpad.folding.unfold_containing(mut s.tabs[idx].folded_starts, s.tabs[idx].fold_ranges.view_of(), clamped) {
+                    rebuild_fold_hidden(mut s.tabs[idx])
+                }
+                let off = s.tabs[idx].buf.line_col_to_offset(clamped, 0u64)
+                s.tabs[idx].cursor = off
+                s.tabs[idx].anchor = off
+                s.tabs[idx].preferred_col = 0u64
+                let half = s.viewport_rows / 3u64
+                s.tabs[idx].scroll_line = if clamped > half { clamped - half } else { 0u64 }
+                s.tabs[idx].hl_valid = false
+                refresh_active_highlights(mut s)
+                s.status_toast = "Jumped to Ln ${clamped + 1u64}"
+            }
+        }
+        .CopyUnifiedDiffPatch => {
+            if !diff_is_active(s) { return }
+            if s.diff_doc.is_binary || s.diff_doc.too_large {
+                s.status_toast = "Unified patch unavailable for binary or >2 MiB files"
+                return
+            }
+            if !s.diff_doc.has_exact_diff {
+                s.status_toast = "No differences to copy"
+                return
+            }
+            let tab = s.tabs[s.active_tab]
+            let cur = tab.buf.read_range_cached(0u64, tab.buf.total_bytes)
+            let rel = if !tab.git.rel_path.is_empty() { tab.git.rel_path.clone() } else { tab.title.clone() }
+            let patch = bloodpad.diff_git.export_unified_patch(
+                s.diff_doc.base_bytes.view_of(),
+                cur.view_of(),
+                "a/$rel",
+                "b/$rel",
+            )
+            if !patch.is_empty() {
+                s.pending_io = .ClipboardCopy { text: move patch }
+                s.status_toast = "Copied unified diff patch to clipboard"
+            } else {
+                s.status_toast = "No differences to copy"
+            }
+        }
+        .ToggleGitGutter => {
+            s.settings.show_git_gutter = !s.settings.show_git_gutter
+            s.settings_dirty = true
+            if s.active_tab < s.tabs.len() {
+                s.tabs[s.active_tab].git.gutter_rev = 18446744073709551615u64
+                refresh_active_highlights(mut s)
+            }
+            s.status_toast = if s.settings.show_git_gutter { "Git & change gutter indicators enabled" } else { "Git & change gutter indicators hidden" }
+        }
+        .ApplyTabGitInfo { tab_idx, info } => {
+            if tab_idx >= s.tabs.len() { return }
+            s.tabs[tab_idx].git = move info
+            s.tabs[tab_idx].git.gutter_rev = 18446744073709551615u64
+            sync_tab_gutter_diff(mut s.tabs[tab_idx], s.settings.show_git_gutter)
+            if diff_is_active(s) && tab_idx == s.active_tab && (s.diff_doc.target is .GitHead) {
+                if s.tabs[tab_idx].git.in_repo && s.tabs[tab_idx].git.has_head_blob {
+                    s.diff_doc.base_bytes = s.tabs[tab_idx].git.head_bytes.clone()
+                    s.diff_doc.base_label = bloodpad.diff_git.diff_base_label_for_git(s.tabs[tab_idx].git)
+                    rebuild_active_diff_doc(mut s)
+                } else {
+                    s.diff_open = false
+                    s.diff_tab_id = 0u64
+                    s.diff_buf_rev = 18446744073709551615u64
+                    s.status_toast = "Closed Diff View (Git HEAD baseline no longer available)"
+                }
             }
         }
     }

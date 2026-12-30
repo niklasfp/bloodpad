@@ -1,0 +1,610 @@
+/// In-Editor Diff View (Side-by-Side & Inline Unified layouts) rendered inside `editor_body`.
+namespace bloodpad.gui
+
+/// Renders syntax-highlighted text for one Diff View cell, with optional intra-line changed-span tint.
+priv fn draw_diff_code_cell(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    s: bloodpad.model.EditorState,
+    grammar: bloodpad.textmate.TmGrammar,
+    key: str,
+    text: str,
+    scroll_col: u64,
+    diff_lo: u64,
+    diff_hi: u64,
+    word_hl_bg: ui.Color,
+    char_w: f32,
+) {
+    let cfont = code_font(s, s.font_pt)
+    let n = text.len()
+    let (eff_lo, lead_spaces) = bloodpad.diff_git.byte_off_for_display_col(text, scroll_col, 4u64)
+    let lo_col = if diff_hi > diff_lo { bloodpad.diff_git.display_col_for_byte(text, diff_lo, 4u64) } else { 0u64 }
+    let hi_col = if diff_hi > diff_lo { bloodpad.diff_git.display_col_for_byte(text, diff_hi, 4u64) } else { 0u64 }
+    let has_word_hl = hi_col > lo_col && hi_col > scroll_col
+
+    let cell_pad_st = v.style(ui.Style {
+        pad: ui.Insets { left: 6.0, top: 0.0, right: 8.0, bottom: 0.0 }
+        clip_children: true
+    })
+
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, align: .Start, style: cell_pad_st }) { mut v =>
+        if has_word_hl {
+            let vis_lo = if lo_col > scroll_col { lo_col - scroll_col } else { 0u64 }
+            let vis_hi = hi_col - scroll_col
+            if vis_hi > vis_lo {
+                let wx = (vis_lo.to_f32()) * char_w
+                let ww = ((vis_hi - vis_lo).to_f32()) * char_w
+                v.row("${key}_whw", ui.Box {
+                    w: .Fixed { pt: 4800.0 }
+                    h: .Fill
+                    style: v.style(ui.Style { pad: ui.Insets { left: wx, top: 1.5, right: 0.0, bottom: 1.5 } })
+                }) { mut v =>
+                    v.rect("${key}_whr", ui.Box {
+                        w: .Fixed { pt: if ww < 6.0 { 6.0 } else { ww } }
+                        h: .Fill
+                        style: v.style(ui.Style { bg: .Some(word_hl_bg), radius: 2.5 })
+                    })
+                }
+            }
+        }
+        v.row("${key}_toks", ui.Box { w: .Fixed { pt: 4800.0 }, h: .Fill, gap: 0.0, align: .Center }) { mut v =>
+            if lead_spaces > 0u64 {
+                let pad_s = if lead_spaces == 1u64 { " " } else if lead_spaces == 2u64 { "  " } else { "   " }
+                v.text("${key}_lsp", pad_s, v.style(ui.Style { font: cfont, color: .Some(p.ink) }))
+            }
+            if eff_lo >= n {
+                if lead_spaces == 0u64 {
+                    v.text("${key}_sp", " ", v.style(ui.Style { font: cfont, color: .Some(p.ink) }))
+                }
+            } else {
+                let (spans, _) = bloodpad.textmate.tokenize_line(grammar, text, bloodpad.textmate.LineState.initial())
+                if spans.is_empty() {
+                    let sub_v: view str = text[eff_lo..n]
+                    let rendered = if s.show_whitespace { format_visible_ws(sub_v.to_owned()) } else { expand_tabs_plain(sub_v.to_owned()) }
+                    v.text("${key}_pl", rendered, v.style(ui.Style { font: cfont, color: .Some(p.ink) }))
+                } else {
+                    for si in 0u64..spans.len() {
+                        let sp = spans[si]
+                        if sp.end <= eff_lo || sp.start >= n { continue }
+                        let s0 = text.floor_char_boundary(if sp.start > eff_lo { sp.start } else { eff_lo })
+                        let s1 = text.floor_char_boundary(if sp.end < n { sp.end } else { n })
+                        if s1 <= s0 { continue }
+                        let tok_v: view str = text[s0..s1]
+                        let tok_raw = tok_v.to_owned()
+                        let tok_txt = if s.show_whitespace { format_visible_ws(tok_raw) } else { expand_tabs_plain(tok_raw) }
+                        let col = bloodpad.theme.role_color(p, sp.role)
+                        v.text("${key}_t_$si", tok_txt, v.style(ui.Style { font: cfont, color: .Some(col) }))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Renders one Side-by-Side diff row (left = old/base, right = new/current).
+priv fn draw_diff_sbs_row(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    s: bloodpad.model.EditorState,
+    grammar: bloodpad.textmate.TmGrammar,
+    slot: u64,
+    row: bloodpad.diff_git.DiffDisplayRow,
+    row_h: f32,
+    char_w: f32,
+    num_w: f32,
+    digits: u64,
+    is_active_hunk: bool,
+) {
+    if row.kind is .HunkSeparator {
+        let sep_st = v.style(ui.Style {
+            bg: .Some(p.toolbar_bg.with_alpha(if p.is_light { 0.92 } else { 0.88 }))
+            pad: ui.Insets.xy(12.0, 0.0)
+            clip_children: true
+        })
+        v.row_ix(slot, ui.Box { w: .Fill, h: .Fixed { pt: row_h }, align: .Center, style: sep_st }) { mut v =>
+            v.text("hsep", row.separator_text, v.style(ui.Style { font: font_mono(s.font_pt - 2.0), color: .Some(p.accent) }))
+        }
+        return
+    }
+
+    let left_bg = match row.kind {
+        .Deleted | .Modified => p.diff_del_bg
+        .Added => p.diff_empty_bg
+        .Equal | .HunkSeparator => ui.Color.clear()
+    }
+    let right_bg = match row.kind {
+        .Added | .Modified => p.diff_add_bg
+        .Deleted => p.diff_empty_bg
+        .Equal | .HunkSeparator => ui.Color.clear()
+    }
+    let left_sign = match row.kind {
+        .Deleted => "−"
+        .Modified => "~"
+        _ => " "
+    }
+    let right_sign = match row.kind {
+        .Added => "+"
+        .Modified => "~"
+        _ => " "
+    }
+    let left_sign_col = match row.kind {
+        .Deleted => p.diff_del_gutter
+        .Modified => p.diff_mod_gutter
+        _ => p.muted
+    }
+    let right_sign_col = match row.kind {
+        .Added => p.diff_add_gutter
+        .Modified => p.diff_mod_gutter
+        _ => p.muted
+    }
+
+    let l_num_str = match row.old_line {
+        .Some(ln) => format_line_no(ln + 1u64, digits)
+        .None => ""
+    }
+    let r_num_str = match row.new_line {
+        .Some(ln) => format_line_no(ln + 1u64, digits)
+        .None => ""
+    }
+
+    let l_pane_st = v.style(ui.Style { bg: .Some(left_bg), clip_children: true })
+    let r_pane_st = v.style(ui.Style { bg: .Some(right_bg), clip_children: true })
+    let l_is_chg = row.kind is .Deleted | .Modified
+    let r_is_chg = row.kind is .Added | .Modified
+    let l_gut_st = v.style(ui.Style {
+        bg: .Some(if l_is_chg || (row.kind is .Added) { ui.Color.clear() } else { p.gutter_bg })
+        pad: ui.Insets.xy(7.0, 0.0)
+        clip_children: true
+    })
+    let r_gut_st = v.style(ui.Style {
+        bg: .Some(if r_is_chg || (row.kind is .Deleted) { ui.Color.clear() } else { p.gutter_bg })
+        pad: ui.Insets.xy(7.0, 0.0)
+        clip_children: true
+    })
+    let l_num_st = v.style(ui.Style { font: font_mono(s.font_pt - 1.5), color: .Some(if l_is_chg { p.ink_soft } else { p.gutter_num }) })
+    let r_num_st = v.style(ui.Style { font: font_mono(s.font_pt - 1.5), color: .Some(if r_is_chg { p.ink_soft } else { p.gutter_num }) })
+    let l_sign_st = v.style(ui.Style { font: font_mono(s.font_pt - 1.0), color: .Some(left_sign_col) })
+    let r_sign_st = v.style(ui.Style { font: font_mono(s.font_pt - 1.0), color: .Some(right_sign_col) })
+    let rail_col = if is_active_hunk { p.accent } else { ui.Color.clear() }
+
+    v.row_ix(slot, ui.Box { w: .Fill, h: .Fixed { pt: row_h }, gap: 0.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        // Active hunk left edge indicator
+        v.rect("ah_rail", ui.Box { w: .Fixed { pt: 2.5 }, h: .Fill, style: v.style(ui.Style { bg: .Some(rail_col) }) })
+        // Left (Old / Base) Half
+        v.row("dl", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center, style: l_pane_st }) { mut v =>
+            v.row("dlg", ui.Box { w: .Fixed { pt: num_w }, h: .Fill, justify: .SpaceBetween, align: .Center, style: l_gut_st }) { mut v =>
+                v.text("dln", l_num_str, l_num_st)
+                v.text("dls", left_sign, l_sign_st)
+            }
+            v.rect("dlg_sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.hairline.with_alpha(0.45)) }) })
+            if row.old_line.is_some() {
+                draw_diff_code_cell(mut v, p, s, grammar, "dlc", row.old_text, s.diff_scroll_col, row.old_diff_lo, row.old_diff_hi, p.diff_word_del_bg, char_w)
+            } else {
+                v.rect("dle", ui.Box { w: .Fill, h: .Fill })
+            }
+        }
+        // Center Divider
+        v.rect("dmid", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.border_strong.with_alpha(0.75)) }) })
+        // Right (New / Current Buffer) Half — clicking jumps to that line in the editor
+        v.row("dr", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center, style: r_pane_st }) { mut v =>
+            if row.new_line is .Some(nln) {
+                v.on_click(.DiffJumpToEditorLine { line: nln })
+            }
+            v.row("drg", ui.Box { w: .Fixed { pt: num_w }, h: .Fill, justify: .SpaceBetween, align: .Center, style: r_gut_st }) { mut v =>
+                v.text("drn", r_num_str, r_num_st)
+                v.text("drs", right_sign, r_sign_st)
+            }
+            v.rect("drg_sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.hairline.with_alpha(0.45)) }) })
+            if row.new_line.is_some() {
+                draw_diff_code_cell(mut v, p, s, grammar, "drc", row.new_text, s.diff_scroll_col, row.new_diff_lo, row.new_diff_hi, p.diff_word_add_bg, char_w)
+            } else {
+                v.rect("dre", ui.Box { w: .Fill, h: .Fill })
+            }
+        }
+    }
+}
+
+/// Renders one Inline Unified diff row with dual Old | New line numbers and `+` / `−` sign.
+priv fn draw_diff_inline_row(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    s: bloodpad.model.EditorState,
+    grammar: bloodpad.textmate.TmGrammar,
+    slot: u64,
+    row: bloodpad.diff_git.DiffDisplayRow,
+    row_h: f32,
+    char_w: f32,
+    dual_num_w: f32,
+    digits: u64,
+    is_active_hunk: bool,
+) {
+    if row.kind is .HunkSeparator {
+        let sep_st = v.style(ui.Style {
+            bg: .Some(p.toolbar_bg.with_alpha(if p.is_light { 0.92 } else { 0.88 }))
+            pad: ui.Insets.xy(12.0, 0.0)
+            clip_children: true
+        })
+        v.row_ix(slot, ui.Box { w: .Fill, h: .Fixed { pt: row_h }, align: .Center, style: sep_st }) { mut v =>
+            v.text("hsep", row.separator_text, v.style(ui.Style { font: font_mono(s.font_pt - 2.0), color: .Some(p.accent) }))
+        }
+        return
+    }
+
+    let row_bg = match row.kind {
+        .Added => p.diff_add_bg
+        .Deleted => p.diff_del_bg
+        .Modified => p.diff_add_bg
+        .Equal | .HunkSeparator => ui.Color.clear()
+    }
+    let sign = match row.kind {
+        .Added => "+"
+        .Deleted => "−"
+        .Modified => "~"
+        _ => " "
+    }
+    let sign_col = match row.kind {
+        .Added => p.diff_add_gutter
+        .Deleted => p.diff_del_gutter
+        .Modified => p.diff_mod_gutter
+        _ => p.muted
+    }
+    let o_str = match row.old_line {
+        .Some(ln) => format_line_no(ln + 1u64, digits)
+        .None => ""
+    }
+    let n_str = match row.new_line {
+        .Some(ln) => format_line_no(ln + 1u64, digits)
+        .None => ""
+    }
+    let text = if row.kind is .Deleted { row.old_text } else { row.new_text }
+    let (d_lo, d_hi, w_bg) = if row.kind is .Deleted {
+        (row.old_diff_lo, row.old_diff_hi, p.diff_word_del_bg)
+    } else {
+        (row.new_diff_lo, row.new_diff_hi, p.diff_word_add_bg)
+    }
+
+    let is_chg = row.kind is .Added | .Deleted | .Modified
+    let gut_st = v.style(ui.Style {
+        bg: .Some(if is_chg { ui.Color.clear() } else { p.gutter_bg })
+        pad: ui.Insets.xy(8.0, 0.0)
+        clip_children: true
+    })
+    let num_st = v.style(ui.Style { font: font_mono(s.font_pt - 1.5), color: .Some(if is_chg { p.ink_soft } else { p.gutter_num }) })
+    let sign_st = v.style(ui.Style { font: font_mono(s.font_pt - 0.5), color: .Some(sign_col) })
+    let row_st = v.style(ui.Style { bg: .Some(row_bg), clip_children: true })
+    let rail_col = if is_active_hunk { p.accent } else { ui.Color.clear() }
+    let col_w = (digits.to_f32()) * (s.font_pt * 0.61) + 4.0
+
+    v.row_ix(slot, ui.Box { w: .Fill, h: .Fixed { pt: row_h }, gap: 0.0, align: .Center, style: row_st }) { mut v =>
+        if row.new_line is .Some(nln) {
+            v.on_click(.DiffJumpToEditorLine { line: nln })
+        }
+        v.rect("ah_rail", ui.Box { w: .Fixed { pt: 2.5 }, h: .Fill, style: v.style(ui.Style { bg: .Some(rail_col) }) })
+        v.row("dig", ui.Box { w: .Fixed { pt: dual_num_w }, h: .Fill, justify: .SpaceBetween, align: .Center, gap: 6.0, style: gut_st }) { mut v =>
+            v.text_box("dio", o_str, .Fixed { pt: col_w }, .Hug, num_st)
+            v.text_box("din", n_str, .Fixed { pt: col_w }, .Hug, num_st)
+            v.text_box("dis", sign, .Fixed { pt: 14.0 }, .Hug, sign_st)
+        }
+        v.rect("dig_sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.hairline.with_alpha(0.50)) }) })
+        draw_diff_code_cell(mut v, p, s, grammar, "dic", text, s.diff_scroll_col, d_lo, d_hi, w_bg, char_w)
+    }
+}
+
+/// Renders the shared vertical scrollbar for the Diff View body.
+priv fn draw_diff_v_scrollbar(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    s: bloodpad.model.EditorState,
+    total_rows: u64,
+    vis_rows: u64,
+) {
+    let eff_total = if total_rows > 0u64 { total_rows } else { 1u64 }
+    let max_off = if eff_total > 1u64 { eff_total - 1u64 } else { 0u64 }
+    let chrome_h: f32 = 38.0 + 36.0 + 32.0
+        + (if show_in_window_menu(s) { 27.0 } else { 0.0 })
+        + (if s.settings.show_status_bar { 27.0 } else { 0.0 })
+    let track_h: f32 = if s.viewport_h > chrome_h + 80.0 { s.viewport_h - chrome_h } else { 240.0 }
+    let frac_h: f32 = if eff_total <= vis_rows { 1.0 } else {
+        let r = (vis_rows.to_f64() / eff_total.to_f64()).to_f32()
+        if r < 0.06 { 0.06 } else if r > 1.0 { 1.0 } else { r }
+    }
+    let thumb_h = track_h * frac_h
+    let pos_frac: f32 = if max_off == 0u64 { 0.0 } else {
+        let c = if s.diff_scroll_row > max_off { max_off } else { s.diff_scroll_row }
+        (c.to_f64() / max_off.to_f64()).to_f32()
+    }
+    let top_pad = (track_h - thumb_h) * pos_frac
+    let is_mac = std.os.macos()
+    let sb_w: f32 = if is_mac { 10.0 } else { 12.0 }
+    let th_w: f32 = if is_mac { 6.0 } else { 7.0 }
+    let track_st = v.style(ui.Style {
+        bg: .Some(if is_mac { p.minimap_bg } else { p.gutter_bg })
+        pad: ui.Insets { left: 2.0, top: top_pad, right: 2.0, bottom: 0.0 }
+        clip_children: true
+    })
+    let thumb_st = v.style(ui.Style {
+        bg: .Some(p.muted.with_alpha(if is_mac { 0.48 } else { 0.60 }))
+        hover_bg: .Some(p.accent.with_alpha(0.85))
+        corners: .Capsule
+        inherit_hover: true
+        animate: true
+    })
+    v.col("diff_v_scrollbar", ui.Box { w: .Fixed { pt: sb_w }, h: .Fill, align: .Center, style: track_st }) { mut v =>
+        v.on_drag { ev =>
+            if max_off == 0u64 { return .None }
+            match ev.kind {
+                .Start | .Move => {
+                    let cl = ev.ratio_y().to_f64()
+                    .Some(.DiffScrollToRow { row: (cl * max_off.to_f64()).to_u64() })
+                }
+                _ => .None
+            }
+        }
+        v.rect("diff_thumb", ui.Box { w: .Fixed { pt: th_w }, h: .Fixed { pt: thumb_h }, style: thumb_st })
+    }
+}
+
+/// Top-level in-editor Diff View pane rendered inside `editor_body` when `s.diff_open == true`.
+priv fn draw_diff_view(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    s: bloodpad.model.EditorState,
+) {
+    if s.active_tab >= s.tabs.len() { return }
+    let tab = s.tabs[s.active_tab]
+    let doc = s.diff_doc
+    let g_idx = if tab.grammar_idx < s.grammars.len() { tab.grammar_idx } else { 0u64 }
+    let grammar = s.grammars[g_idx]
+    let row_h = line_height_pt(s.font_pt, s.settings.line_height_pct)
+    let char_w = code_char_w(s)
+    let vis_rows = if s.viewport_rows > 2u64 { s.viewport_rows - 1u64 } else { 12u64 }
+    let narrow = s.viewport_w < 1180.0
+
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(p.toolbar_bg)
+        pad: ui.Insets.xy(10.0, 0.0)
+        clip_children: true
+    })
+    let title_st = v.style(ui.Style { font: font_semibold(11.5), color: .Some(p.ink), text_trim: .Cap })
+    let add_pill_st = v.style(ui.Style {
+        bg: .Some(p.diff_add_bg)
+        border_w: 1.0
+        border: .Some(p.diff_add_gutter.with_alpha(0.55))
+        corners: .Capsule
+        pad: ui.Insets.xy(6.0, 1.5)
+    })
+    let del_pill_st = v.style(ui.Style {
+        bg: .Some(p.diff_del_bg)
+        border_w: 1.0
+        border: .Some(p.diff_del_gutter.with_alpha(0.55))
+        corners: .Capsule
+        pad: ui.Insets.xy(6.0, 1.5)
+    })
+    let id_pill_st = v.style(ui.Style {
+        bg: .Some(p.accent_soft)
+        border_w: 1.0
+        border: .Some(p.accent.with_alpha(0.45))
+        corners: .Capsule
+        pad: ui.Insets.xy(7.0, 1.5)
+    })
+    let hunk_st = v.style(ui.Style { font: font_mono(10.5), color: .Some(p.muted), text_trim: .Cap })
+
+    let base_short = if narrow {
+        match doc.target {
+            .Saved => "Saved"
+            .GitHead => if !tab.git.branch.is_empty() { "HEAD (${tab.git.branch})" } else { "HEAD" }
+        }
+    } else {
+        doc.base_label.clone()
+    }
+    let title_budget: u64 = if narrow { 24u64 } else { 46u64 }
+    let full_hdr_title = "${tab.title} — ${base_short}"
+    let hunk_n = doc.hunk_row_starts.len()
+    let hunk_lbl = if hunk_n == 0u64 {
+        if doc.stats.added == 0u64 && doc.stats.deleted == 0u64 && !doc.truncated {
+            "Identical"
+        } else if doc.truncated {
+            "Truncated"
+        } else {
+            "Changed"
+        }
+    } else if narrow {
+        "${doc.active_hunk + 1u64}/${hunk_n}"
+    } else {
+        "Hunk ${doc.active_hunk + 1u64} / ${hunk_n}"
+    }
+    let can_git = !tab.path.is_empty() && tab.git.in_repo && tab.git.has_head_blob
+    let can_patch = !doc.is_binary && !doc.too_large && doc.has_exact_diff
+
+    let total_lines_est = if tab.buf.total_lines > doc.rows.len() { tab.buf.total_lines } else { doc.rows.len() }
+    let digits: u64 = if total_lines_est >= 100_000u64 { 6u64 } else if total_lines_est >= 10_000u64 { 5u64 } else if total_lines_est >= 1_000u64 { 4u64 } else { 3u64 }
+    let sbs_num_w = (digits.to_f32() * (s.font_pt * 0.61)) + 30.0
+    let inline_num_w = (digits.to_f32() * (s.font_pt * 0.61)) * 2.0 + 58.0
+
+    let surface_st = v.style(ui.Style {
+        bg: .Some(p.editor_bg)
+        clip_children: true
+    })
+
+    v.col("diff_view", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        // 36pt Diff Header Bar
+        v.row("diff_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, justify: .SpaceBetween, align: .Center, gap: 8.0, style: hdr_st }) { mut v =>
+            v.row("diff_hdr_l", ui.Box { w: .Fill, h: .Fill, gap: 7.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                sf_icon(mut v, "diff_ic", "arrow.left.arrow.right", 12.0, p.accent)
+                v.text("diff_title", ui.tokens.fit(full_hdr_title, title_budget, .Middle), title_st)
+                if !doc.is_binary && !doc.too_large {
+                    if doc.stats.added == 0u64 && doc.stats.deleted == 0u64 && !doc.truncated {
+                        v.row("diff_id_p", ui.Box { w: .Hug, h: .Hug, align: .Center, style: id_pill_st }) { mut v =>
+                            v.text("diff_id_t", if narrow { "0 diff" } else { "Identical (0)" }, v.style(ui.Style { font: font_mono(10.0), color: .Some(p.accent) }))
+                        }
+                    } else {
+                        v.row("diff_add_p", ui.Box { w: .Hug, h: .Hug, align: .Center, style: add_pill_st }) { mut v =>
+                            v.text("diff_add_t", "+${doc.stats.added}", v.style(ui.Style { font: font_mono(10.0), color: .Some(p.diff_add_gutter) }))
+                        }
+                        v.row("diff_del_p", ui.Box { w: .Hug, h: .Hug, align: .Center, style: del_pill_st }) { mut v =>
+                            v.text("diff_del_t", "−${doc.stats.deleted}", v.style(ui.Style { font: font_mono(10.0), color: .Some(p.diff_del_gutter) }))
+                        }
+                        v.text("diff_hunk", hunk_lbl, hunk_st)
+                        if doc.truncated {
+                            v.text("diff_trunc", "· Truncated", v.style(ui.Style { font: font_mono(10.0), color: .Some(p.dirty_dot) }))
+                        }
+                    }
+                }
+            }
+            v.row("diff_hdr_r", ui.Box { w: .Hug, h: .Fill, gap: 4.0, align: .Center }) { mut v =>
+                draw_text_pill(mut v, p, "df_t_saved", "Saved", doc.target is .Saved, .SetDiffTarget { target: .Saved })
+                if can_git || (doc.target is .GitHead) {
+                    draw_text_pill(mut v, p, "df_t_head", if narrow { "HEAD" } else { "Git HEAD" }, doc.target is .GitHead, .SetDiffTarget { target: .GitHead })
+                }
+                draw_tb_sep(mut v, p, "df_sep1")
+                let lay_lbl = match s.diff_layout {
+                    .SideBySide => if narrow { "Split" } else { "Side-by-Side" }
+                    .Inline => "Inline"
+                }
+                draw_text_pill(mut v, p, "df_layout", lay_lbl, s.diff_layout is .Inline, .ToggleDiffLayout)
+                draw_text_pill(mut v, p, "df_ws", if narrow { "No WS" } else { "Ignore WS" }, s.diff_ignore_ws, .ToggleDiffIgnoreWs)
+                draw_text_pill(mut v, p, "df_chg", if narrow { "Changes" } else { "Changes Only" }, s.diff_changes_only, .ToggleDiffChangesOnly)
+                draw_tb_sep(mut v, p, "df_sep2")
+                if hunk_n > 0u64 {
+                    draw_tb_btn(mut v, p, "df_prev", "chevron.up", "", false, .PrevDiffHunk)
+                    draw_tb_btn(mut v, p, "df_next", "chevron.down", "", false, .NextDiffHunk)
+                } else {
+                    let dis_st = v.style(ui.Style { pad: ui.Insets.xy(5.0, 4.0) })
+                    v.row("df_prev", ui.Box { w: .Hug, h: .Hug, align: .Center, style: dis_st }) { mut v =>
+                        sf_icon(mut v, "df_prev_ic", "chevron.up", 12.0, p.muted.with_alpha(0.38))
+                    }
+                    v.row("df_next", ui.Box { w: .Hug, h: .Hug, align: .Center, style: dis_st }) { mut v =>
+                        sf_icon(mut v, "df_next_ic", "chevron.down", 12.0, p.muted.with_alpha(0.38))
+                    }
+                }
+                if can_patch {
+                    draw_text_pill(mut v, p, "df_patch", if narrow { "Patch" } else { "Copy Patch" }, false, .CopyUnifiedDiffPatch)
+                }
+                draw_tb_btn(mut v, p, "df_close", "xmark", "", false, .CloseDiffView)
+            }
+        }
+        v.rect("diff_hdr_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+
+        // Column subheader in Side-by-Side mode
+        if !doc.is_binary && !doc.too_large && !doc.rows.is_empty() && (s.diff_layout is .SideBySide) {
+            let sub_hdr_st = v.style(ui.Style {
+                bg: .Some(p.gutter_bg)
+                pad: ui.Insets.xy(10.0, 0.0)
+                clip_children: true
+            })
+            let sub_lbl_st = v.style(ui.Style { font: font_mono(10.0), color: .Some(p.muted), text_trim: .Cap })
+            v.row("diff_col_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, gap: 0.0, align: .Center, style: v.style(ui.Style { bg: .Some(p.gutter_bg) }) }) { mut v =>
+                v.row("dch_l", ui.Box { w: .Fill, h: .Fill, align: .Center, style: sub_hdr_st }) { mut v =>
+                    v.text("dch_lt", "Base: ${doc.base_label}", sub_lbl_st)
+                }
+                v.rect("dch_mid", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+                v.row("dch_r", ui.Box { w: .Fill, h: .Fill, align: .Center, style: sub_hdr_st }) { mut v =>
+                    v.text("dch_rt", "Buffer: ${tab.title} (click line to jump)", sub_lbl_st)
+                }
+                v.rect("dch_sb_sp", ui.Box { w: .Fixed { pt: if std.os.macos() { 10.0 } else { 12.0 } }, h: .Fill })
+            }
+            v.rect("diff_sub_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline.with_alpha(0.65)) }) })
+        }
+
+        // Diff Body
+        if doc.is_binary || doc.too_large || doc.rows.is_empty() {
+            let msg_title = if doc.is_binary {
+                "Binary file — line diff not available"
+            } else if doc.too_large {
+                "Diff is disabled for files over 2 MiB / Paged 64K mode"
+            } else {
+                "No differences — buffer matches ${doc.base_label}"
+            }
+            let msg_sub = if doc.is_binary {
+                "Binary NUL bytes were detected; text line comparison is skipped."
+            } else if doc.too_large {
+                "Large files remain in constant-RAM 64 KiB paged mode."
+            } else if s.diff_changes_only {
+                "All lines are identical. Switch off Changes Only to inspect the full file."
+            } else {
+                "Press Esc to return to the editor."
+            }
+            let card_st = v.style(ui.Style {
+                bg: .Some(p.panel_bg)
+                border_w: 1.0
+                border: .Some(p.border_strong)
+                radius: 10.0
+                pad: ui.Insets.all(20.0)
+            })
+            v.col("diff_empty", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center, style: surface_st }) { mut v =>
+                v.col("diff_empty_card", ui.Box { w: .Fixed { pt: 440.0 }, h: .Hug, align: .Center, gap: 10.0, style: card_st }) { mut v =>
+                    sf_icon(mut v, "de_ic", if doc.is_binary || doc.too_large { "exclamationmark.triangle" } else { "checkmark.circle.fill" }, 24.0, if doc.is_binary || doc.too_large { p.dirty_dot } else { p.diff_add_gutter })
+                    v.text("de_t", msg_title, v.style(ui.Style { font: font_semibold(13.0), color: .Some(p.ink) }))
+                    v.text("de_s", msg_sub, v.style(ui.Style { font: font_sans(11.5), color: .Some(p.muted) }))
+                    v.row("de_btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        if s.diff_changes_only && !doc.is_binary && !doc.too_large {
+                            draw_text_pill(mut v, p, "de_full", "Show Full File", true, .ToggleDiffChangesOnly)
+                        }
+                        draw_text_pill(mut v, p, "de_close", "Close Diff (Esc)", false, .CloseDiffView)
+                    }
+                }
+            }
+        } else {
+            let total_rows = doc.rows.len()
+            let start_row = if s.diff_scroll_row < total_rows { s.diff_scroll_row } else { total_rows }
+            let end_row = if start_row + vis_rows < total_rows { start_row + vis_rows } else { total_rows }
+
+            v.row("diff_body_row", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                v.col("diff_surface", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: surface_st }) { mut v =>
+                    let slot: u64 = 0u64
+                    for ri in start_row..end_row {
+                        let r = doc.rows[ri]
+                        let is_act_h = match r.hunk_idx {
+                            .Some(hi) => hi == doc.active_hunk
+                            .None => false
+                        }
+                        match s.diff_layout {
+                            .SideBySide => draw_diff_sbs_row(mut v, p, s, grammar, slot, r, row_h, char_w, sbs_num_w, digits, is_act_h)
+                            .Inline => draw_diff_inline_row(mut v, p, s, grammar, slot, r, row_h, char_w, inline_num_w, digits, is_act_h)
+                        }
+                        slot += 1u64
+                    }
+                }
+                draw_diff_v_scrollbar(mut v, p, s, total_rows, vis_rows)
+            }
+        }
+    }
+    let diff_mask = ui.InputMask.of(.Wheel).with(.Key).with(.Text)
+    v.on_input_masked(diff_mask) { move ev =>
+        match ev.kind {
+            .Wheel { dx, dy, precise, .. } => {
+                if dy != 0.0 || dx != 0.0 {
+                    .Send(.DiffScrollWheel { dx, dy, row_h, char_w, precise })
+                } else {
+                    .Pass
+                }
+            }
+            .Text { text } => {
+                if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.opt {
+                    if text == "n" { .Send(.NextDiffHunk) }
+                    else if text == "p" { .Send(.PrevDiffHunk) }
+                    else { .Pass }
+                } else {
+                    .Pass
+                }
+            }
+            .Key { key, .. } => {
+                match key {
+                    .Up => .Send(.DiffScrollLines { delta: -1 })
+                    .Down => .Send(.DiffScrollLines { delta: 1 })
+                    .PageUp => .Send(.DiffScrollLines { delta: 0 - (if vis_rows > 2u64 { vis_rows - 2u64 } else { 8u64 }).to_i64() })
+                    .PageDown => .Send(.DiffScrollLines { delta: (if vis_rows > 2u64 { vis_rows - 2u64 } else { 8u64 }).to_i64() })
+                    .Char { ch } => if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.opt {
+                        if ch == 'n' { .Send(.NextDiffHunk) }
+                        else if ch == 'p' { .Send(.PrevDiffHunk) }
+                        else { .Pass }
+                    } else {
+                        .Pass
+                    }
+                    _ => .Pass
+                }
+            }
+            _ => .Pass
+        }
+    }
+}

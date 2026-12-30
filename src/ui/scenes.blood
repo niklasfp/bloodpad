@@ -6,7 +6,73 @@ namespace bloodpad.gui
 // =============================================================================
 
 pub fn list_scenes() -> str {
-    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\nfind-in-files\ncode-folding\nsplit-view\nsummary-modal\ntier3-sidebars\nmacro-modal\nhome-page\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\ncommand-palette\nquick-open-modal\nquick-open-empty\ncontext-menu-editor\ncontext-menu-tab\nhover-tooltip\nsettings-modal\nsettings-typography\nsettings-updates\nsettings-updates-available\nsettings-updates-staged\nabout-modal\nabout-update-available\nupdate-restart-modal\nfile-menu\nnarrow-1024\n"
+    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\nfind-in-files\ncode-folding\nsplit-view\nsummary-modal\ntier3-sidebars\nmacro-modal\nhome-page\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\ncommand-palette\nquick-open-modal\nquick-open-empty\ncontext-menu-editor\ncontext-menu-tab\nhover-tooltip\nsettings-modal\nsettings-typography\nsettings-updates\nsettings-updates-available\nsettings-updates-staged\nabout-modal\nabout-update-available\nupdate-restart-modal\nfile-menu\nnarrow-1024\ndiff-side-by-side\ndiff-inline\ngit-gutter-status\n"
+}
+
+/// Deterministic fixture base text for `diff-side-by-side`, `diff-inline`, and `git-gutter-status` scenes.
+priv fn diff_scene_base_blood() -> str {
+    "/// BloodPad Piece Table Engine\nnamespace bloodpad.buffer\n\npub const PAGE_SIZE: u64 = 32_768u64\npub const MAX_CACHED_PAGES: u64 = 16u64\n\npub struct Piece {\n    pub source: PieceSource\n    pub start: u64\n    pub len: u64\n    pub newlines: u64\n}\n\n// Legacy single-threaded page evictor\npriv fn evict_oldest_page(mut cache: Vec<PageEntry>) {\n    if cache.len() > MAX_CACHED_PAGES {\n        let _ = cache.pop()\n    }\n}\n\npub fn open_file(path: str) -> TextBuffer needs { std.sys.Fs } {\n    let thresh: u64 = 2_097_152u64\n    open_file_with_threshold(path, thresh)\n}\n"
+}
+
+/// Deterministic fixture current buffer text producing added (+5), modified, and deleted (-2) hunks.
+priv fn diff_scene_current_blood() -> str {
+    "/// BloodPad Piece Table Engine (64 KiB LRU)\nnamespace bloodpad.buffer\n\npub const PAGE_SIZE: u64 = 65_536u64\npub const MAX_CACHED_PAGES: u64 = 32u64\npub const CHECKPOINT_STRIDE: u64 = 256u64\n\npub struct Piece {\n    pub source: PieceSource\n    pub start: u64\n    pub len: u64\n    pub newlines: u64\n}\n\npub fn open_file(path: str) -> TextBuffer needs { std.sys.Fs } {\n    let thresh: u64 = 4_194_304u64\n    // Pure-Blood atomic O(1) sparse checkpoint indexing\n    open_file_with_threshold(path, thresh)\n}\n\npub fn is_large_paged(buf: TextBuffer) -> bool {\n    buf.is_paged() && buf.total_bytes > 4_194_304u64\n}\n"
+}
+
+/// Deterministic fixture for `git-gutter-status` producing exact `+5 -2` vs HEAD with added, modified, and deleted bars.
+priv fn git_gutter_scene_base() -> str {
+    "/// BloodPad Piece Table Engine\nnamespace bloodpad.buffer\n\npub const PAGE_SIZE: u64 = 32_768u64\npub const MAX_CACHED_PAGES: u64 = 32u64\n\n// Legacy helper removed in refactor\npub struct Piece {\n    pub source: PieceSource\n    pub start: u64\n    pub len: u64\n    pub newlines: u64\n}\n\npub fn open_file(path: str) -> TextBuffer needs { std.sys.Fs } {\n    let thresh: u64 = 4_194_304u64\n    open_file_with_threshold(path, thresh)\n}\n"
+}
+
+priv fn git_gutter_scene_current() -> str {
+    "/// BloodPad Piece Table Engine\nnamespace bloodpad.buffer\n\npub const PAGE_SIZE: u64 = 65_536u64\npub const MAX_CACHED_PAGES: u64 = 32u64\npub const CHECKPOINT_STRIDE: u64 = 256u64\n\npub struct Piece {\n    pub source: PieceSource\n    pub start: u64\n    pub len: u64\n    pub newlines: u64\n}\n\npub fn open_file(path: str) -> TextBuffer needs { std.sys.Fs } {\n    let thresh: u64 = 4_194_304u64\n    open_file_with_threshold(path, thresh)\n}\npub fn is_large_paged(buf: TextBuffer) -> bool {\n    buf.is_paged() && buf.total_bytes > 4_194_304u64\n}\n"
+}
+
+priv fn setup_diff_fixture(
+    mut state: bloodpad.model.EditorState,
+    base_str: str,
+    cur_str: str,
+    open_diff: bool,
+    inline_layout: bool,
+) {
+    let g_idx = bloodpad.textmate.detect_grammar_index(state.grammars.view_of(), "piece_table.blood")
+    let buf = bloodpad.buffer.TextBuffer.from_str(cur_str)
+    let tab = bloodpad.state.make_tab(101u64, "piece_table.blood", "/workspace/bloodpad/src/editor/piece_table.blood", move buf, g_idx)
+    tab.buf.dirty = true
+    let base_bytes = std.bytes.of_str(base_str)
+    let git_info = bloodpad.diff_git.TabGitInfo {
+        probed: true
+        in_repo: true
+        repo_root: "/workspace/bloodpad"
+        rel_path: "src/editor/piece_table.blood"
+        branch: "main"
+        short_oid: "0b57cd6"
+        detached: false
+        unborn: false
+        has_head_blob: true
+        is_untracked: false
+        head_bytes: base_bytes.clone()
+    }
+    state.tabs[0] = move tab
+    state.active_tab = 0u64
+    bloodpad.state.reduce(mut state, .ApplyTabGitInfo { tab_idx: 0u64, info: move git_info })
+    if open_diff {
+        if inline_layout {
+            state.diff_layout = .Inline
+        } else {
+            state.diff_layout = .SideBySide
+        }
+        bloodpad.state.reduce(mut state, .ApplyDiffBaseLoaded {
+            tab_idx: 0u64
+            target: .GitHead
+            base_label: "Git HEAD (main @ 0b57cd6)"
+            base_bytes: move base_bytes
+            error: ""
+        })
+    } else {
+        bloodpad.state.reduce(mut state, .ClickPosition { line: 4u64, col: 12u64, extend: false })
+        state.status_toast = "Ready · Pure-Blood Git & Diff"
+    }
 }
 
 /// Captures one settled Retina 2x offscreen GPU screenshot (with `.Tick` animation settle).
@@ -375,6 +441,15 @@ pub fn render_single_scene(
         bloodpad.state.reduce(mut state, .ToggleMenu { id: .File })
     } else if scene_name == "narrow-1024" {
         bloodpad.state.reduce(mut state, .SelectTab { idx: 2u64 })
+    } else if scene_name == "diff-side-by-side" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        setup_diff_fixture(mut state, diff_scene_base_blood(), diff_scene_current_blood(), true, false)
+    } else if scene_name == "diff-inline" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ClassicLight })
+        setup_diff_fixture(mut state, diff_scene_base_blood(), diff_scene_current_blood(), true, true)
+    } else if scene_name == "git-gutter-status" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        setup_diff_fixture(mut state, git_gutter_scene_base(), git_gutter_scene_current(), false, false)
     } else {
         // Default: obsidian-blood with selection + bracket match
         bloodpad.state.reduce(mut state, .ClickPosition { line: 23u64, col: 44u64, extend: false })
