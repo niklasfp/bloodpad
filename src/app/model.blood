@@ -16,6 +16,64 @@ pub fn has_embedded_update_keys() -> bool {
     !EMBEDDED_UPDATE_PUBLIC_KEYS.trim().is_empty()
 }
 
+/// Content presentation mode of an open tab.
+@derive(Copy, Eq, Hash, Show)
+pub enum TabKind {
+    Text
+    Svg
+    Image
+}
+
+/// Preview pane layout mode for Markdown, SVG, and Raster Image tabs.
+@derive(Copy, Eq, Hash, Show)
+pub enum PreviewLayout {
+    Off
+    Split
+    Full
+}
+
+/// Backdrop matte drawn behind transparent raster images and SVGs.
+@derive(Copy, Eq, Hash, Show)
+pub enum PreviewBackdrop {
+    Checkerboard
+    Dark
+    Light
+}
+
+/// One local relative image loaded for inline display inside a Markdown preview tab (max 16/tab).
+pub struct MdInlineTexture {
+    pub dest: str
+    pub w: u32 = 0u32
+    pub h: u32 = 0u32
+    pub gpu_image_id: ui.ImageId = ui.ImageId.none()
+    pub pending_rgba: Option<bloodpad.preview.PendingTexture> = .None
+    pub failed: bool = false
+}
+
+/// Per-tab rich preview state (Split Markdown, SVG Preview/Split/Source, and Native Raster Image).
+pub struct PreviewState {
+    pub kind: TabKind = TabKind.Text
+    pub preview_layout: PreviewLayout = PreviewLayout.Off
+    pub preview_zoom_pct: u64 = 100u64
+    pub preview_fit: bool = true
+    pub preview_backdrop: PreviewBackdrop = PreviewBackdrop.Checkerboard
+    pub preview_scroll_y: f32 = 0.0
+    pub preview_pan_x: f32 = 0.0
+    pub preview_pan_y: f32 = 0.0
+    pub preview_pan_origin_x: f32 = 0.0
+    pub preview_pan_origin_y: f32 = 0.0
+    pub preview_sync_scroll: bool = true
+    pub md_doc: Option<bloodpad.preview.MdDoc> = .None
+    pub md_inline_images: Vec<MdInlineTexture> = []
+    pub media_meta: Option<bloodpad.preview.MediaMeta> = .None
+    pub pending_rgba: Option<bloodpad.preview.PendingTexture> = .None
+    pub gpu_image_id: ui.ImageId = ui.ImageId.none()
+    pub gpu_image_rev: u64 = 0u64
+    pub svg_raster_zoom_pct: u64 = 0u64
+    pub svg_raster_rev: u64 = 18446744073709551615u64
+    pub md_inline_loaded_rev: u64 = 18446744073709551615u64
+}
+
 /// Active modal dialog overlay.
 @derive(Copy, Eq, Hash, Show)
 pub enum ModalKind {
@@ -219,6 +277,11 @@ pub enum PendingIo {
     // Diff View & Git Integration (`pkg/diff`, `pkg/git`)
     LoadDiffBase { tab_idx: u64, target: bloodpad.diff_git.DiffTarget }
     RefreshTabGit { tab_idx: u64 }
+    // Rich Preview Tabs (`pkg/md`, `pkg/svg`, `pkg/image`)
+    LoadMediaFile { path: str, replace_active: bool }
+    RasterizeSvgTab { tab_id: u64, zoom_pct: u64 }
+    LoadMarkdownInlineImages { tab_id: u64, base_dir: str, rel_paths: Vec<str> }
+    StepGifFrame { tab_id: u64, frame_idx: u64 }
 }
 
 /// One pre-tokenized viewport line cached for 60 FPS GPU rendering without re-lexing every frame.
@@ -279,6 +342,8 @@ pub struct TabDoc {
     pub read_only: bool = false
     // Pure-Blood Git & live gutter diff state (`pkg/diff`, `pkg/git`)
     pub git: bloodpad.diff_git.TabGitInfo = bloodpad.diff_git.TabGitInfo.empty()
+    // Rich Preview state (Split Markdown, SVG, Raster Image)
+    pub preview: PreviewState = PreviewState {}
 }
 
 /// One installed system font family discovered from the OS font catalog.
@@ -459,6 +524,8 @@ pub struct EditorState {
     pub diff_scroll_px_acc: f32 = 0.0
     pub diff_scroll_col: u64 = 0u64
     pub diff_doc: bloodpad.diff_git.DiffDocument = bloodpad.diff_git.DiffDocument.empty()
+    // Deferred GPU texture release queue (freed post-present to prevent stale-frame UAF)
+    pub stale_gpu_images: Vec<ui.ImageId> = []
 }
 
 /// One searchable entry in the cross-platform Command Palette (`Cmd+K` / `Ctrl+K`).
@@ -868,4 +935,47 @@ pub enum Msg {
     CopyUnifiedDiffPatch
     ToggleGitGutter
     ApplyTabGitInfo { tab_idx: u64, info: bloodpad.diff_git.TabGitInfo }
+    // Rich Preview Tabs (`pkg/md`, `pkg/svg`, `pkg/image`)
+    ToggleMarkdownPreview
+    ToggleMarkdownPreviewForTab { idx: u64 }
+    SetPreviewLayout { layout: PreviewLayout }
+    OpenMediaLoaded {
+        title: str
+        path: str
+        meta: bloodpad.preview.MediaMeta
+        rgba: Option<bloodpad.preview.PendingTexture>
+        replace_active: bool
+    }
+    SvgRasterReady {
+        tab_id: u64
+        rev: u64
+        zoom_pct: u64
+        meta: bloodpad.preview.MediaMeta
+        rgba: Option<bloodpad.preview.PendingTexture>
+    }
+    MarkdownInlineImageLoaded {
+        tab_id: u64
+        dest: str
+        tex: Option<bloodpad.preview.PendingTexture>
+    }
+    PreviewZoomIn
+    PreviewZoomOut
+    PreviewZoomFit
+    PreviewZoomReset
+    PreviewPan { dx: f32, dy: f32 }
+    PreviewPanStart
+    PreviewPanDrag { dx: f32, dy: f32 }
+    PreviewPanReset
+    CyclePreviewBackdrop
+    TogglePreviewSyncScroll
+    PreviewJumpToSourceLine { line: u64 }
+    GifTogglePlay
+    GifStepFrame { delta: i64 }
+    GifFrameReady {
+        tab_id: u64
+        frame_idx: u64
+        delay_ms: u32
+        tex: bloodpad.preview.PendingTexture
+    }
+    OpenMarkdownLink { href: str }
 }

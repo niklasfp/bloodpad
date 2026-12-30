@@ -1990,6 +1990,7 @@ pub fn draw(s: bloodpad.model.EditorState, mut v: ui.View<bloodpad.model.Msg>) {
     v.key(.Char { ch: 'g' }, cmd_m, .OpenGoToLine)
     v.key(.Char { ch: 'k' }, cmd_m, .OpenCommandPalette)
     v.key(.Char { ch: 'p' }, cmd_m, .OpenQuickOpen)
+    v.key(.Char { ch: 'v' }, cmd_sh, .ToggleMarkdownPreview)
     v.key(.Char { ch: '\\' }, cmd_m, .ToggleSplitView)
     v.key(.Char { ch: 'b' }, cmd_m, .ToggleWorkspaceSidebar)
     v.key(.Char { ch: 'o' }, cmd_sh, .ToggleOutlineSidebar)
@@ -2150,6 +2151,9 @@ priv fn draw_context_menu_overlay(
                 .None => {}
                 .Tab { tab_idx, .. } => {
                     let t_valid = tab_idx < s.tabs.len()
+                    let t_is_img = t_valid && (s.tabs[tab_idx].preview.kind is .Image)
+                    let t_is_text = t_valid && !t_is_img
+                    let t_can_prev = t_is_text && bloodpad.state.can_preview_tab(s.tabs[tab_idx], s.grammars.view_of())
                     let t_has_file = t_valid && !s.tabs[tab_idx].path.is_empty()
                     let t_has_others = s.tabs.len() > 1u64
                     let t_has_right = t_valid && (tab_idx + 1u64 < s.tabs.len())
@@ -2160,51 +2164,71 @@ priv fn draw_context_menu_overlay(
                     draw_menu_divider(mut v, p, "ct_d1")
                     draw_menu_item(mut v, p, "ct_new", "New Tab", "${mk}N", false, .NewTab)
                     draw_menu_item_when(mut v, p, "ct_reopen", "Reopen Closed Tab", "${smk}T", false, !s.closed_tabs.is_empty(), .ReopenClosedTab)
-                    draw_menu_divider(mut v, p, "ct_dsplit")
-                    draw_menu_item_when(mut v, p, "ct_sclone", "Clone to Right Split View", "", false, t_valid, .CloneTabToSplit { idx: tab_idx })
-                    draw_menu_item_when(mut v, p, "ct_smove", "Open in Right Split View", "", false, t_valid, .MoveTabToSplit { idx: tab_idx })
+                    if t_can_prev {
+                        let p_on = !(s.tabs[tab_idx].preview.preview_layout is .Off)
+                        draw_menu_divider(mut v, p, "ct_dprev")
+                        draw_menu_item(mut v, p, "ct_prev", "Toggle Preview", "${smk}V", p_on, .ToggleMarkdownPreviewForTab { idx: tab_idx })
+                    }
+                    if t_is_text {
+                        draw_menu_divider(mut v, p, "ct_dsplit")
+                        draw_menu_item_when(mut v, p, "ct_sclone", "Clone to Right Split View", "", false, t_is_text, .CloneTabToSplit { idx: tab_idx })
+                        draw_menu_item_when(mut v, p, "ct_smove", "Open in Right Split View", "", false, t_is_text, .MoveTabToSplit { idx: tab_idx })
+                    }
                     draw_menu_divider(mut v, p, "ct_d2")
-                    let tab_ro = t_valid && s.tabs[tab_idx].read_only
-                    draw_menu_item_when(mut v, p, "ct_ro", "Read-Only Lock", "", tab_ro, t_valid, .ToggleReadOnlyTab { idx: tab_idx })
+                    let tab_ro = t_is_text && s.tabs[tab_idx].read_only
+                    if t_is_text {
+                        draw_menu_item_when(mut v, p, "ct_ro", "Read-Only Lock", "", tab_ro, t_is_text, .ToggleReadOnlyTab { idx: tab_idx })
+                    }
                     draw_menu_item_when(mut v, p, "ct_ren", "Rename File…", "", false, t_valid, .OpenRenameFile { idx: tab_idx })
                     draw_menu_item_when(mut v, p, "ct_trash", "Move to Trash", "", false, t_has_file, .RequestTrashTab { idx: tab_idx })
-                    draw_menu_item_when(mut v, p, "ct_sum", "Document Summary…", "", false, t_valid, .OpenDocumentSummary)
+                    if t_is_text {
+                        draw_menu_item_when(mut v, p, "ct_sum", "Document Summary…", "", false, t_is_text, .OpenDocumentSummary)
+                    }
                     draw_menu_divider(mut v, p, "ct_d3")
                     draw_menu_item_when(mut v, p, "ct_copy", "Copy Path", "", false, t_has_file, .RequestCopyTabPath { idx: tab_idx })
                     draw_menu_item_when(mut v, p, "ct_rev", os_reveal_label(), "", false, t_has_file, .RequestRevealTab { idx: tab_idx })
                     draw_menu_item_when(mut v, p, "ct_rel", "Reload from Disk", "", false, t_has_file, .RequestReloadTab { idx: tab_idx })
                     draw_menu_divider(mut v, p, "ct_ddiff")
-                    let t_can_diff = t_valid && t_has_file && !s.tabs[tab_idx].buf.is_paged() && s.tabs[tab_idx].buf.total_bytes <= bloodpad.diff_git.DIFF_MAX_BYTES
+                    let t_can_diff = t_is_text && t_has_file && !s.tabs[tab_idx].buf.is_paged() && s.tabs[tab_idx].buf.total_bytes <= bloodpad.diff_git.DIFF_MAX_BYTES
                     let t_can_git = t_can_diff && s.tabs[tab_idx].git.in_repo && s.tabs[tab_idx].git.has_head_blob
                     draw_menu_item_when(mut v, p, "ct_dsav", "Compare with Saved", if std.os.macos() { "⌥⌘D" } else { "Ctrl+Alt+D" }, false, t_can_diff, .CompareTab { idx: tab_idx, target: .Saved })
                     draw_menu_item_when(mut v, p, "ct_dgit", "Compare with Git HEAD", if std.os.macos() { "⌥⇧⌘D" } else { "Ctrl+Alt+Shift+D" }, false, t_can_git, .CompareTab { idx: tab_idx, target: .GitHead })
                 }
                 .Editor { .. } => {
                     let c_has_doc = !s.tabs.is_empty() && s.active_tab < s.tabs.len()
+                    let c_is_img = c_has_doc && (s.tabs[s.active_tab].preview.kind is .Image)
+                    let c_is_text = c_has_doc && !c_is_img
                     let c_has_file = c_has_doc && !s.tabs[s.active_tab].path.is_empty()
-                    let c_can_edit = c_has_doc && !s.tabs[s.active_tab].read_only && !bloodpad.state.diff_is_active(s)
-                    let c_has_text = c_has_doc && s.tabs[s.active_tab].buf.total_bytes > 0u64
-                    let c_has_sel = active_has_selection(s)
-                    let c_can_diff = c_has_file && !s.tabs[s.active_tab].buf.is_paged() && s.tabs[s.active_tab].buf.total_bytes <= bloodpad.diff_git.DIFF_MAX_BYTES
+                    let c_src_vis = bloodpad.state.is_source_visible(s)
+                    let c_can_edit = c_src_vis && !s.tabs[s.active_tab].read_only && !bloodpad.state.diff_is_active(s)
+                    let c_has_text = c_src_vis && s.tabs[s.active_tab].buf.total_bytes > 0u64
+                    let c_has_sel = c_src_vis && active_has_selection(s)
+                    let c_can_prev = c_is_text && bloodpad.state.can_preview_tab(s.tabs[s.active_tab], s.grammars.view_of())
+                    let c_can_diff = c_is_text && c_has_file && !s.tabs[s.active_tab].buf.is_paged() && s.tabs[s.active_tab].buf.total_bytes <= bloodpad.diff_git.DIFF_MAX_BYTES
                     let c_can_git = c_can_diff && s.tabs[s.active_tab].git.in_repo && s.tabs[s.active_tab].git.has_head_blob
                     draw_menu_item_when(mut v, p, "ce_cut", "Cut", "${mk}X", false, c_can_edit && c_has_sel, .RequestCut)
-                    draw_menu_item_when(mut v, p, "ce_copy", "Copy", "${mk}C", false, c_has_doc && c_has_sel, .RequestCopy)
+                    draw_menu_item_when(mut v, p, "ce_copy", "Copy", "${mk}C", false, c_src_vis && c_has_sel, .RequestCopy)
                     draw_menu_item_when(mut v, p, "ce_paste", "Paste", "${mk}V", false, c_can_edit, .RequestPaste)
                     draw_menu_divider(mut v, p, "ce_d1")
                     draw_menu_item_when(mut v, p, "ce_sall", "Select All", "${mk}A", false, c_has_text, .SelectAll)
-                    draw_menu_item_when(mut v, p, "ce_sline", "Select Line", "${mk}L", false, c_has_doc, .SelectLine)
-                    draw_menu_item_when(mut v, p, "ce_sword", "Expand Selection to Word", "", false, c_has_doc, .ExpandSelectionToWord)
+                    draw_menu_item_when(mut v, p, "ce_sline", "Select Line", "${mk}L", false, c_src_vis, .SelectLine)
+                    draw_menu_item_when(mut v, p, "ce_sword", "Expand Selection to Word", "", false, c_src_vis, .ExpandSelectionToWord)
                     draw_menu_divider(mut v, p, "ce_d2")
                     draw_menu_item_when(mut v, p, "ce_cmt", "Toggle Line Comment", "${mk}/", false, c_can_edit, .ToggleLineComment)
                     draw_menu_item_when(mut v, p, "ce_dup", "Duplicate Line", "${mk}D", false, c_can_edit, .DuplicateLine)
                     draw_menu_item_when(mut v, p, "ce_del", "Delete Line", "${smk}K", false, c_can_edit, .DeleteLine)
                     draw_menu_divider(mut v, p, "ce_d3")
-                    draw_menu_item(mut v, p, "ce_find", "Find…", "${mk}F", false, .OpenFind { with_replace: false })
-                    draw_menu_item(mut v, p, "ce_goto", "Go to Line…", "${mk}G", false, .OpenGoToLine)
-                    draw_menu_item(mut v, p, "ce_bm", "Toggle Bookmark", "", false, .ToggleBookmarkAtCursor)
+                    draw_menu_item_when(mut v, p, "ce_find", "Find…", "${mk}F", false, c_src_vis, .OpenFind { with_replace: false })
+                    draw_menu_item_when(mut v, p, "ce_goto", "Go to Line…", "${mk}G", false, c_src_vis, .OpenGoToLine)
+                    draw_menu_item_when(mut v, p, "ce_bm", "Toggle Bookmark", "", false, c_src_vis, .ToggleBookmarkAtCursor)
+                    if c_can_prev {
+                        let p_on = !(s.tabs[s.active_tab].preview.preview_layout is .Off)
+                        draw_menu_divider(mut v, p, "ce_dprev")
+                        draw_menu_item(mut v, p, "ce_prev", "Toggle Preview", "${smk}V", p_on, .ToggleMarkdownPreview)
+                    }
                     draw_menu_divider(mut v, p, "ce_d4")
-                    draw_menu_item(mut v, p, "ce_p1", "Mark Word — Pen 1", "${mk}1", s.pens.len() > 0u64 && !s.pens[0].is_empty(), .MarkPenAtCursor { pen: 0u64 })
-                    draw_menu_item(mut v, p, "ce_scope", "Inspect Syntax Scope…", "", false, .OpenScopeInspector)
+                    draw_menu_item_when(mut v, p, "ce_p1", "Mark Word — Pen 1", "${mk}1", s.pens.len() > 0u64 && !s.pens[0].is_empty(), c_src_vis, .MarkPenAtCursor { pen: 0u64 })
+                    draw_menu_item_when(mut v, p, "ce_scope", "Inspect Syntax Scope…", "", false, c_src_vis, .OpenScopeInspector)
                     draw_menu_divider(mut v, p, "ce_ddiff")
                     draw_menu_item_when(mut v, p, "ce_dsav", "Compare with Saved", if std.os.macos() { "⌥⌘D" } else { "Ctrl+Alt+D" }, false, c_can_diff, .RequestCompareSaved)
                     draw_menu_item_when(mut v, p, "ce_dgit", "Compare with Git HEAD", if std.os.macos() { "⌥⇧⌘D" } else { "Ctrl+Alt+Shift+D" }, false, c_can_git, .RequestCompareGitHead)

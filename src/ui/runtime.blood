@@ -218,6 +218,81 @@ priv fn enqueue_coalesced_update_job(
     job_ch.try_send(move job) is .Ok(())
 }
 
+/// Uploads any staged CPU RGBA8 preview textures (raster images, SVG previews, and local inline
+/// Markdown images) onto the GPU window host and immediately drops CPU pixel buffers to avoid
+/// duplicating RAM. Old texture IDs are staged in `s.stale_gpu_images` for post-present release.
+pub fn sync_preview_textures(
+    mut sh: ui.Window,
+    mut s: bloodpad.model.EditorState,
+) -> bool needs { ui.WindowHost } {
+    let uploaded = false
+    for ti in 0u64..s.tabs.len() {
+        let pend = std.mem.replace(mut s.tabs[ti].preview.pending_rgba, .None)
+        if move pend is .Some(pt) {
+            if pt.w > 0u32 && pt.h > 0u32 && pt.rgba.len() >= (pt.w.to_u64() * pt.h.to_u64() * 4u64) {
+                let cur_id = s.tabs[ti].preview.gpu_image_id
+                if cur_id.is_none() {
+                    s.tabs[ti].preview.gpu_image_id = sh.upload_image(pt.rgba.view_of(), pt.w.to_u64(), pt.h.to_u64())
+                } else {
+                    let next_id = sh.replace_image(cur_id, pt.rgba.view_of(), pt.w.to_u64(), pt.h.to_u64())
+                    if !(next_id == cur_id) {
+                        s.stale_gpu_images.push(cur_id)
+                    }
+                    s.tabs[ti].preview.gpu_image_id = next_id
+                }
+                uploaded = true
+            }
+            // `pt` (and its CPU RGBA8 Vec) is dropped immediately upon scope exit.
+        }
+
+        for ii in 0u64..s.tabs[ti].preview.md_inline_images.len() {
+            let ipend = std.mem.replace(mut s.tabs[ti].preview.md_inline_images[ii].pending_rgba, .None)
+            if move ipend is .Some(pt) {
+                if pt.w > 0u32 && pt.h > 0u32 && pt.rgba.len() >= (pt.w.to_u64() * pt.h.to_u64() * 4u64) {
+                    let cur_id = s.tabs[ti].preview.md_inline_images[ii].gpu_image_id
+                    if cur_id.is_none() {
+                        s.tabs[ti].preview.md_inline_images[ii].gpu_image_id = sh.upload_image(pt.rgba.view_of(), pt.w.to_u64(), pt.h.to_u64())
+                    } else {
+                        let next_id = sh.replace_image(cur_id, pt.rgba.view_of(), pt.w.to_u64(), pt.h.to_u64())
+                        if !(next_id == cur_id) {
+                            s.stale_gpu_images.push(cur_id)
+                        }
+                        s.tabs[ti].preview.md_inline_images[ii].gpu_image_id = next_id
+                    }
+                    uploaded = true
+                }
+            }
+        }
+    }
+    uploaded
+}
+
+/// Releases deferred `stale_gpu_images` AFTER a replacement frame has been drawn and presented
+/// (preventing use-after-free in retained `pkg/ui` frames).
+pub fn flush_stale_gpu_images(
+    mut sh: ui.Window,
+    mut s: bloodpad.model.EditorState,
+) needs { ui.WindowHost } {
+    if s.stale_gpu_images.is_empty() { return }
+    let ids = std.mem.take(mut s.stale_gpu_images)
+    for i in 0u64..ids.len() {
+        if !ids[i].is_none() {
+            sh.release_image(ids[i])
+        }
+    }
+}
+
+/// Releases all live and queued GPU texture IDs before closing `sh`.
+pub fn release_all_preview_textures(
+    mut sh: ui.Window,
+    mut s: bloodpad.model.EditorState,
+) needs { ui.WindowHost } {
+    for ti in 0u64..s.tabs.len() {
+        bloodpad.state.queue_tab_gpu_images_for_release(mut s.stale_gpu_images, mut s.tabs[ti])
+    }
+    flush_stale_gpu_images(mut sh, mut s)
+}
+
 /// Pure reducer hook passed to `ui.Scene.input_with` / `ui.Tape`.
 pub fn on_msg(
     mut s: bloodpad.model.EditorState,
@@ -245,6 +320,7 @@ priv fn refresh_tab_git_now(mut s: bloodpad.model.EditorState, tab_idx: u64) nee
 pub fn save_all_modified_tabs(mut s: bloodpad.model.EditorState) -> u64 needs { std.sys.Fs } {
     let saved_n: u64 = 0u64
     for ti in 0u64..s.tabs.len() {
+        if s.tabs[ti].preview.kind is .Image { continue }
         let tp = s.tabs[ti].path.clone()
         if !tp.is_empty() && s.tabs[ti].buf.dirty {
             let ok = try {
@@ -271,12 +347,13 @@ pub fn save_all_modified_tabs(mut s: bloodpad.model.EditorState) -> u64 needs { 
 }
 
 /// Executes any deferred `PendingIo` action (native Open/Save/Grammar dialogs, Linguist fetch,
-/// background update checks/staging, verified release link opening, and atomic Linux restart).
+/// preview media decode / SVG re-raster / GIF stepping, background updates, and atomic Linux restart).
 priv fn process_pending_io(
     mut s: bloodpad.model.EditorState,
     mut sh: ui.Window,
     mut scene: ui.Scene<bloodpad.model.Msg>,
     job_ch: std.sync.Channel<UpdateBgJob>,
+    mut svg_ctx: svg.Context,
 )
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, walk.DarwinBulkSys, ui.WindowHost, ui.desktop.Host }
 {
@@ -297,24 +374,7 @@ priv fn process_pending_io(
                 .Err(msg) => bloodpad.state.reduce(mut s, .SetToast { text: msg })
                 .Ok(.Some(paths)) => {
                     for i in 0u64..paths.len() {
-                        let p = paths[i].clone()
-                        let res: Result<bloodpad.buffer.TextBuffer, str> = try {
-                            let buf = bloodpad.buffer.TextBuffer.open_file_with_threshold(p, threshold)?
-                            Result.Ok(move buf)
-                        } catch {
-                            std.sys.IoError { .. } => Result.Err("Failed to open $p")
-                        }
-                        match move res {
-                            .Ok(buf) => {
-                                bloodpad.state.reduce(mut s, .OpenFileLoaded {
-                                    title: bloodpad.state.basename_of(p)
-                                    path: p
-                                    buf: move buf
-                                })
-                                refresh_tab_git_now(mut s, s.active_tab)
-                            }
-                            .Err(err) => bloodpad.state.reduce(mut s, .SetToast { text: err })
-                        }
+                        let _ = open_path_into_state(mut s, paths[i].clone(), threshold, false)
                     }
                 }
                 .Ok(.None) => {}
@@ -322,30 +382,15 @@ priv fn process_pending_io(
         }
         .OpenSpecificPath { path } => {
             let threshold = s.settings.paged_threshold_mb * 1_048_576u64
-            let res: Result<bloodpad.buffer.TextBuffer, str> = try {
-                let buf = bloodpad.buffer.TextBuffer.open_file_with_threshold(path, threshold)?
-                Result.Ok(move buf)
-            } catch {
-                std.sys.IoError { .. } => Result.Err("Failed to open $path")
-            }
-            match move res {
-                .Ok(buf) => {
-                    bloodpad.state.reduce(mut s, .OpenFileLoaded {
-                        title: bloodpad.state.basename_of(path)
-                        path
-                        buf: move buf
-                    })
-                    refresh_tab_git_now(mut s, s.active_tab)
-                }
-                .Err(err) => bloodpad.state.reduce(mut s, .SetToast { text: err })
-            }
+            let _ = open_path_into_state(mut s, path, threshold, false)
         }
         .SaveActiveTab => {
             if s.active_tab >= s.tabs.len() { return }
+            if s.tabs[s.active_tab].preview.kind is .Image { return }
             let existing_path = s.tabs[s.active_tab].path.clone()
             if existing_path.is_empty() {
                 s.pending_io = .SaveActiveTabAs
-                process_pending_io(mut s, mut sh, mut scene, job_ch)
+                process_pending_io(mut s, mut sh, mut scene, job_ch, mut svg_ctx)
                 return
             }
             if s.settings.trim_trailing_on_save && !s.tabs[s.active_tab].buf.is_paged() {
@@ -389,20 +434,7 @@ priv fn process_pending_io(
                 return
             }
             let threshold = s.settings.paged_threshold_mb * 1_048_576u64
-            let res: Result<bloodpad.buffer.TextBuffer, str> = try {
-                let buf = bloodpad.buffer.TextBuffer.open_file_with_threshold(tp, threshold)?
-                Result.Ok(move buf)
-            } catch {
-                std.sys.IoError { .. } => Result.Err("Reload failed: $tp")
-            }
-            match move res {
-                .Ok(buf) => {
-                    bloodpad.state.reduce(mut s, .ReloadLoaded { buf: move buf })
-                    s.tabs[s.active_tab].disk_stamp = bloodpad.watch.stat_file(tp)
-                    refresh_tab_git_now(mut s, s.active_tab)
-                }
-                .Err(err) => bloodpad.state.reduce(mut s, .SetToast { text: err })
-            }
+            let _ = open_path_into_state(mut s, tp, threshold, true)
         }
         .ReloadTabAt { idx } => {
             if idx >= s.tabs.len() { return }
@@ -413,20 +445,7 @@ priv fn process_pending_io(
                 return
             }
             let threshold = s.settings.paged_threshold_mb * 1_048_576u64
-            let res: Result<bloodpad.buffer.TextBuffer, str> = try {
-                let buf = bloodpad.buffer.TextBuffer.open_file_with_threshold(tp, threshold)?
-                Result.Ok(move buf)
-            } catch {
-                std.sys.IoError { .. } => Result.Err("Reload failed: $tp")
-            }
-            match move res {
-                .Ok(buf) => {
-                    bloodpad.state.reduce(mut s, .ReloadLoaded { buf: move buf })
-                    s.tabs[s.active_tab].disk_stamp = bloodpad.watch.stat_file(tp)
-                    refresh_tab_git_now(mut s, s.active_tab)
-                }
-                .Err(err) => bloodpad.state.reduce(mut s, .SetToast { text: err })
-            }
+            let _ = open_path_into_state(mut s, tp, threshold, true)
         }
         .RevealActiveFile => {
             if s.active_tab >= s.tabs.len() { return }
@@ -1045,6 +1064,80 @@ priv fn process_pending_io(
                 }
             }
         }
+        .LoadMediaFile { path, replace_active } => {
+            let dec = bloodpad.preview.decode_raster_file(path, bloodpad.preview.MAX_PREVIEW_TEX_EDGE)
+            bloodpad.state.reduce(mut s, .OpenMediaLoaded {
+                title: bloodpad.state.basename_of(path)
+                path: path.clone()
+                meta: move dec.meta
+                rgba: move dec.texture
+                replace_active
+            })
+        }
+        .RasterizeSvgTab { tab_id, zoom_pct } => {
+            for ti in 0u64..s.tabs.len() {
+                if s.tabs[ti].id == tab_id {
+                    let rev = s.tabs[ti].buf.rev
+                    if s.tabs[ti].buf.total_bytes > bloodpad.preview.MAX_SVG_FILE_BYTES {
+                        bloodpad.state.reduce(mut s, .SvgRasterReady {
+                            tab_id
+                            rev
+                            zoom_pct
+                            meta: bloodpad.preview.svg_size_limit_meta(s.tabs[ti].buf.total_bytes)
+                            rgba: .None
+                        })
+                    } else {
+                        let raw_svg = s.tabs[ti].buf.read_range_cached(0u64, s.tabs[ti].buf.total_bytes)
+                        let max_edge: u32 = if zoom_pct > 200u64 { 4096u32 } else { 2048u32 }
+                        let dec = bloodpad.preview.rasterize_svg_with_ctx(raw_svg.view_of(), zoom_pct, 2.0, max_edge, mut svg_ctx)
+                        bloodpad.state.reduce(mut s, .SvgRasterReady {
+                            tab_id
+                            rev
+                            zoom_pct
+                            meta: move dec.meta
+                            rgba: move dec.texture
+                        })
+                    }
+                    break
+                }
+            }
+        }
+        .LoadMarkdownInlineImages { tab_id, base_dir, rel_paths } => {
+            let lim = if rel_paths.len() > 16u64 { 16u64 } else { rel_paths.len() }
+            for ri in 0u64..lim {
+                let rel = rel_paths[ri].clone()
+                let tex = bloodpad.preview.decode_markdown_inline_image(base_dir, rel, bloodpad.preview.MAX_INLINE_TEX_EDGE)
+                bloodpad.state.reduce(mut s, .MarkdownInlineImageLoaded {
+                    tab_id
+                    dest: move rel
+                    tex: move tex
+                })
+            }
+        }
+        .StepGifFrame { tab_id, frame_idx } => {
+            for ti in 0u64..s.tabs.len() {
+                if s.tabs[ti].id == tab_id {
+                    let gp = s.tabs[ti].path.clone()
+                    if !gp.is_empty() {
+                        let st = bloodpad.watch.stat_file(gp)
+                        if st.exists && st.size <= bloodpad.preview.MAX_IMAGE_FILE_BYTES {
+                            let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(gp)?) } catch { std.sys.IoError { .. } => .None }
+                            if raw_opt is .Some(bytes) {
+                                if bloodpad.preview.decode_gif_frame(bytes.view_of(), frame_idx, bloodpad.preview.MAX_PREVIEW_TEX_EDGE) is .Some((tex, delay_ms)) {
+                                    bloodpad.state.reduce(mut s, .GifFrameReady {
+                                        tab_id
+                                        frame_idx
+                                        delay_ms
+                                        tex: move tex
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+        }
     }
 }
 
@@ -1090,6 +1183,7 @@ priv fn apply_live_msg(
     find_input_id: ui.Id,
     mut pending_focus: Option<ui.Id>,
     job_ch: std.sync.Channel<UpdateBgJob>,
+    mut svg_ctx: svg.Context,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, walk.DarwinBulkSys, ui.WindowHost, ui.desktop.Host, MacMenuSys } {
     let sink = ui.dispatch_prepare(mut scene)
     let prev_theme = state.theme
@@ -1195,7 +1289,7 @@ priv fn apply_live_msg(
             let bfk = scene.step_host_with(state, mut sh) { st, mut v => draw(st, mut v) }
             let _ = sh.present(mut scene, bfk, true)
         }
-        process_pending_io(mut state, mut sh, mut scene, job_ch)
+        process_pending_io(mut state, mut sh, mut scene, job_ch, mut svg_ctx)
         state.busy_status = ""
     }
     if state.grammars.len() != prev_grammars_n {
@@ -1315,6 +1409,12 @@ pub fn resolve_editor_cursor(
     if !(state.modal is .None) || !(state.open_menu is .None) || !(state.ctx_menu is .None) || bloodpad.state.diff_is_active(state) {
         return .Default
     }
+    if state.active_tab < state.tabs.len() {
+        let act = state.tabs[state.active_tab]
+        if bloodpad.state.is_full_preview_tab(act, state.grammars.view_of()) {
+            return .Default
+        }
+    }
     let active_total_lines = if state.active_tab < state.tabs.len() { state.tabs[state.active_tab].buf.total_lines } else { 1u64 }
     let gut_w: f32 = if state.settings.show_line_numbers { gutter_width_pt(active_total_lines, state.font_pt, state.settings.show_git_gutter) + 1.0 } else { 0.0 }
     let text_left = code_rect.x + gut_w
@@ -1359,7 +1459,8 @@ priv fn resolve_window_cursor(
             if rect_contains_pt(r, ptr_x, ptr_y) { return .ResizeEW }
         }
     }
-    if state.split_open {
+    let has_any_split = state.split_open || (state.active_tab < state.tabs.len() && (state.tabs[state.active_tab].preview.preview_layout is .Split))
+    if has_any_split {
         if scene.rect_of(body_id.child("split_splitter")) is .Some(r) {
             if rect_contains_pt(r, ptr_x, ptr_y) { return .ResizeEW }
         }
@@ -1376,29 +1477,19 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
 {
     let boot_ns = std.perf.now_ns()
     let state = if open_paths.len() > 0u64 {
-        let p0 = open_paths[0].clone()
-        let b0 = try {
-            bloodpad.buffer.TextBuffer.open_file(p0)?
-        } catch {
-            std.sys.IoError { .. } => bloodpad.buffer.TextBuffer.empty()
+        let st = bloodpad.state.initial_state()
+        st.tabs.clear()
+        st.active_tab = 0u64
+        st.next_tab_id = 1u64
+        let threshold = st.settings.paged_threshold_mb * 1_048_576u64
+        for i in 0u64..open_paths.len() {
+            let _ = open_path_into_state(mut st, open_paths[i].clone(), threshold, false)
         }
-        let st = bloodpad.state.state_with_tab(bloodpad.state.basename_of(p0), p0, move b0)
-        for i in 1u64..open_paths.len() {
-            let pi = open_paths[i].clone()
-            let res: Result<bloodpad.buffer.TextBuffer, u8> = try {
-                let bi = bloodpad.buffer.TextBuffer.open_file(pi)?
-                Result.Ok(move bi)
-            } catch {
-                std.sys.IoError { .. } => Result.Err(0u8)
-            }
-            match move res {
-                .Ok(bi) => bloodpad.state.reduce(mut st, .OpenFileLoaded {
-                    title: bloodpad.state.basename_of(pi)
-                    path: pi
-                    buf: move bi
-                })
-                .Err(_) => {}
-            }
+        if st.tabs.is_empty() {
+            let plain_g = if st.grammars.len() > 0u64 { st.grammars.len() - 1u64 } else { 0u64 }
+            let t = bloodpad.state.make_tab(1u64, bloodpad.state.basename_of(open_paths[0]), open_paths[0].clone(), bloodpad.buffer.TextBuffer.empty(), plain_g)
+            st.tabs.push(move t)
+            st.next_tab_id = 2u64
         }
         move st
     } else {
@@ -1487,6 +1578,8 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
     defer std.sync.Channel.release(move watch_evt_ch)
     let live_pool = ui.LiveRelayoutPool.empty()
     defer live_pool.close()
+    let svg_ctx = svg.svg_context_new()
+    defer release_all_preview_textures(mut sh, mut state)
     defer {
         let closing_dw = std.mem.replace(mut dev_win, .None)
         if move closing_dw is .Some(dw) {
@@ -1502,7 +1595,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
         is_headless: false
         is_ci: bloodpad.updates.is_ci_environment()
     }) {
-        apply_live_msg(mut state, mut sh, mut scene, .RequestUpdateCheck, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch)
+        apply_live_msg(mut state, mut sh, mut scene, .RequestUpdateCheck, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch, mut svg_ctx)
     }
 
     let ev_buf = Vec.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
@@ -1531,6 +1624,11 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
     let watch_fallback_all = false
     let watch_failed_dirs: Vec<str> = []
     let watch_host_handle = sh.host_handle()
+    let last_svg_rast_ns: u64 = 0u64
+    let last_md_parse_ns: u64 = 0u64
+    let last_gif_tick_ns = anim_start_ns
+    let last_md_sync_line: u64 = 18446744073709551615u64
+    let last_md_sync_tab_id: u64 = 0u64
     let sess_sync = bloodpad.config.SessionSyncState.capture(state, anim_start_ns)
 
     let upd_cancel = std.sync.Atomic.new(false)
@@ -1619,6 +1717,115 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
             scene.invalidate()
         }
 
+        // Live SVG source-edit re-rasterization, debounced large Markdown re-parse (80ms for >=64 KiB),
+        // Markdown inline local image loading (session restore + live edits), and Split scroll sync.
+        let gif_active_delay_ms: u64 = 0u64
+        if state.active_tab < state.tabs.len() {
+            let act_i = state.active_tab
+            if (state.tabs[act_i].preview.kind is .Svg) && !(state.tabs[act_i].preview.preview_layout is .Off) {
+                if state.tabs[act_i].preview.svg_raster_rev != state.tabs[act_i].buf.rev {
+                    let now_svg_ns = std.perf.now_ns()
+                    let is_small = state.tabs[act_i].buf.total_bytes < 65_536u64
+                    if is_small || last_svg_rast_ns == 0u64 || (now_svg_ns > last_svg_rast_ns && now_svg_ns - last_svg_rast_ns >= 80_000_000u64) {
+                        last_svg_rast_ns = now_svg_ns
+                        let zp = state.tabs[act_i].preview.preview_zoom_pct
+                        if state.tabs[act_i].buf.total_bytes > bloodpad.preview.MAX_SVG_FILE_BYTES {
+                            bloodpad.state.reduce(mut state, .SvgRasterReady {
+                                tab_id: state.tabs[act_i].id
+                                rev: state.tabs[act_i].buf.rev
+                                zoom_pct: zp
+                                meta: bloodpad.preview.svg_size_limit_meta(state.tabs[act_i].buf.total_bytes)
+                                rgba: .None
+                            })
+                        } else {
+                            let raw_svg = state.tabs[act_i].buf.read_range_cached(0u64, state.tabs[act_i].buf.total_bytes)
+                            let max_edge: u32 = if zp > 200u64 { 4096u32 } else { 2048u32 }
+                            let dec = bloodpad.preview.rasterize_svg_with_ctx(raw_svg.view_of(), zp, 2.0, max_edge, mut svg_ctx)
+                            bloodpad.state.reduce(mut state, .SvgRasterReady {
+                                tab_id: state.tabs[act_i].id
+                                rev: state.tabs[act_i].buf.rev
+                                zoom_pct: zp
+                                meta: move dec.meta
+                                rgba: move dec.texture
+                            })
+                        }
+                        scene.invalidate()
+                    }
+                }
+            }
+            if bloodpad.state.is_markdown_tab(state.tabs[act_i], state.grammars.view_of()) && !(state.tabs[act_i].preview.preview_layout is .Off) {
+                let md_stale = match state.tabs[act_i].preview.md_doc {
+                    .Some(doc) => doc.rev != state.tabs[act_i].buf.rev
+                    .None => true
+                }
+                if md_stale {
+                    let now_md_ns = std.perf.now_ns()
+                    let is_small_md = state.tabs[act_i].buf.total_bytes < 65_536u64 || state.tabs[act_i].preview.md_doc.is_none()
+                    if is_small_md || last_md_parse_ns == 0u64 || (now_md_ns > last_md_parse_ns && now_md_ns - last_md_parse_ns >= 80_000_000u64) {
+                        last_md_parse_ns = now_md_ns
+                        if bloodpad.state.refresh_markdown_preview_if_needed(mut state.tabs[act_i], state.grammars.view_of()) {
+                            scene.invalidate()
+                        }
+                    }
+                }
+                let md_ready = match state.tabs[act_i].preview.md_doc {
+                    .Some(doc) => doc.rev == state.tabs[act_i].buf.rev
+                    .None => false
+                }
+                if md_ready && state.tabs[act_i].preview.md_inline_loaded_rev != state.tabs[act_i].buf.rev && (state.pending_io is .None) {
+                    bloodpad.state.sync_active_markdown_preview(mut state)
+                    if !(state.pending_io is .None) {
+                        process_pending_io(mut state, mut sh, mut scene, job_ch, mut svg_ctx)
+                        scene.invalidate()
+                    }
+                }
+            }
+            if bloodpad.state.is_markdown_tab(state.tabs[act_i], state.grammars.view_of()) && (state.tabs[act_i].preview.preview_layout is .Split) && state.tabs[act_i].preview.preview_sync_scroll {
+                let tid = state.tabs[act_i].id
+                let sln = state.tabs[act_i].scroll_line
+                if tid != last_md_sync_tab_id || sln != last_md_sync_line {
+                    last_md_sync_tab_id = tid
+                    last_md_sync_line = sln
+                    let md_scroll_id = ui.key("root").child("shell").child("editor_body").child("md_preview_pane").child("md_preview_scroll")
+                    let md_inner_id = md_scroll_id.child("md_scroll_center")
+                    if scene.rect_of(md_scroll_id) is .Some(vr) {
+                        if scene.rect_of(md_inner_id) is .Some(cr) {
+                            let most = if cr.h > vr.h { cr.h - vr.h } else { 0.0 }
+                            let total_l = if state.tabs[act_i].buf.total_lines > 1u64 { state.tabs[act_i].buf.total_lines - 1u64 } else { 1u64 }
+                            let ratio = (sln.to_f64() / total_l.to_f64()).to_f32()
+                            let target_y = most * (if ratio > 1.0 { 1.0 } else { ratio })
+                            let cur_y = scene.scroll_of(md_scroll_id)
+                            if most > 0.0 && (target_y - cur_y > 4.0 || cur_y - target_y > 4.0) {
+                                let _ = scene.eph.scroll_by(md_scroll_id, target_y - cur_y, most, scene.now_ns)
+                                scene.invalidate()
+                            }
+                        }
+                    }
+                }
+            }
+            if state.tabs[act_i].preview.kind is .Image {
+                if state.tabs[act_i].preview.media_meta is .Some(m) {
+                    let is_anim = match m.kind {
+                        .Raster { is_animated, frame_count, .. } => is_animated && frame_count > 1u64
+                        _ => false
+                    }
+                    if is_anim && m.gif_playing && !state.tabs[act_i].path.is_empty() {
+                        let d_ms = if m.gif_frame_delay_ms >= 20u32 { m.gif_frame_delay_ms.to_u64() } else { 100u64 }
+                        gif_active_delay_ms = d_ms
+                        let now_gif_ns = std.perf.now_ns()
+                        if now_gif_ns > last_gif_tick_ns && (now_gif_ns - last_gif_tick_ns) >= d_ms * 1_000_000u64 {
+                            last_gif_tick_ns = now_gif_ns
+                            apply_live_msg(mut state, mut sh, mut scene, .GifStepFrame { delta: 1 }, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch, mut svg_ctx)
+                        }
+                    }
+                }
+            }
+        }
+
+        if sync_preview_textures(mut sh, mut state) {
+            scene.invalidate()
+        }
+
         let f_t0 = std.perf.now_ns()
         let fk = scene.step_host_with(state, mut sh) { st, mut v => draw(st, mut v) }
         if pending_focus is .Some(fid) {
@@ -1629,6 +1836,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
         }
         let f_t1 = std.perf.now_ns()
         let _ = sh.present(mut scene, fk, is_gpu_anim || !(fk is .Idle))
+        flush_stale_gpu_images(mut sh, mut state)
         let f_t2 = std.perf.now_ns()
         if !first_present_done {
             first_present_done = true
@@ -1751,7 +1959,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
         }
 
         let ev_slice = ev_buf.items.slice_mut(0u64, 32u64)
-        let poll_wait_ms: u64 = compute_idle_poll_wait_ms(
+        let base_wait_ms: u64 = compute_idle_poll_wait_ms(
             state,
             IdlePollContext {
                 is_linux: std.os.linux()
@@ -1759,6 +1967,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
                 has_failed_watch_dirs: !watch_failed_dirs.is_empty()
             },
         )
+        let poll_wait_ms: u64 = if gif_active_delay_ms > 0u64 && gif_active_delay_ms < base_wait_ms { gif_active_delay_ms } else { base_wait_ms }
         let poll_dw = std.mem.replace(mut dev_win, .None)
         let n: u64 = if move poll_dw is .Some(dw) {
             let main_handle = sh.host_handle()
@@ -1824,7 +2033,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
                         pump = move next_p
                     }
                     .On { msg } => {
-                        apply_live_msg(mut state, mut sh, mut scene, move msg, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch)
+                        apply_live_msg(mut state, mut sh, mut scene, move msg, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch, mut svg_ctx)
                         pump = rd.after_on(mut scene)
                     }
                 }
@@ -1888,7 +2097,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
                 if cmd == 0u32 { break }
                 if is_menu_tag_enabled(state, cmd) {
                     if map_macos_menu_cmd(cmd, state) is .Some(m) {
-                        apply_live_msg(mut state, mut sh, mut scene, move m, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch)
+                        apply_live_msg(mut state, mut sh, mut scene, move m, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch, mut svg_ctx)
                     }
                 }
             }
@@ -1937,7 +2146,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
                         }
                         .On { msg } => {
                             let is_force = msg is .DevForceRepaint
-                            apply_live_msg(mut state, mut sh, mut scene, move msg, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch)
+                            apply_live_msg(mut state, mut sh, mut scene, move msg, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch, mut svg_ctx)
                             if is_force { scene.invalidate() }
                             dev_scene.invalidate()
                             dpump = drd.after_on(mut dev_scene)
@@ -1963,11 +2172,11 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
         loop {
             match evt_ch.try_recv() {
                 .Ok(.CheckDone { gen, channel, outcome }) => {
-                    apply_live_msg(mut state, mut sh, mut scene, .ApplyUpdateCheckResult { gen, channel, outcome }, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch)
+                    apply_live_msg(mut state, mut sh, mut scene, .ApplyUpdateCheckResult { gen, channel, outcome }, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch, mut svg_ctx)
                     scene.invalidate()
                 }
                 .Ok(.StageDone { gen, res }) => {
-                    apply_live_msg(mut state, mut sh, mut scene, .ApplyUpdateStageResult { gen, res }, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch)
+                    apply_live_msg(mut state, mut sh, mut scene, .ApplyUpdateStageResult { gen, res }, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch, mut svg_ctx)
                     scene.invalidate()
                 }
                 .Err(_) => break

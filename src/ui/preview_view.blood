@@ -1,0 +1,1087 @@
+/// Rich Preview UI panes: Split/Full GFM Markdown Live Preview, Native SVG Preview/Split/Source,
+/// and Native Raster Image Preview (with procedural checkerboard, zoom HUD, 16-bit badge, and GIF controls).
+namespace bloodpad.gui
+
+/// Draws a solid axis-aligned rectangle onto `ui.canvas.Ctx` using 2 triangles.
+priv fn canvas_fill_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    let p00 = ui.canvas.Pt.new(x, y)
+    let p10 = ui.canvas.Pt.new(x + w, y)
+    let p01 = ui.canvas.Pt.new(x, y + h)
+    let p11 = ui.canvas.Pt.new(x + w, y + h)
+    c.tri_solid(p00, p10, p11, ink, 0u32)
+    c.tri_solid(p00, p11, p01, ink, 0u32)
+}
+
+/// Estimates inline horizontal width of a text fragment for conservative word-wrapping of multi-style Markdown lines.
+priv fn est_md_word_w(text: str, font_pt: f32, is_mono: bool, is_bold: bool) -> f32 {
+    let ratio: f32 = if is_mono { 0.63 } else if is_bold { 0.56 } else { 0.52 }
+    (text.len().to_f32()) * font_pt * ratio
+}
+
+/// Appends one fragment into a line's run list, coalescing adjacent runs with identical `(kind, href, safe)`.
+priv fn push_line_run(mut line: Vec<bloodpad.preview.MdRun>, move r: bloodpad.preview.MdRun) {
+    if r.text.is_empty() { return }
+    let n = line.len()
+    if n > 0u64 {
+        let last = n - 1u64
+        if line[last].kind == r.kind && line[last].href == r.href && line[last].safe == r.safe {
+            line[last].text.push(r.text)
+            return
+        }
+    }
+    line.push(move r)
+}
+
+/// Greedily word-wraps a sequence of styled `MdRun`s to `max_w` points, coalescing adjacent same-style runs per line.
+priv fn wrap_md_runs(
+    runs: [bloodpad.preview.MdRun],
+    max_w: f32,
+    font_pt: f32,
+) -> Vec<Vec<bloodpad.preview.MdRun>> {
+    let cap_w = if max_w < 120.0 { 120.0 } else { max_w }
+    let lines: Vec<Vec<bloodpad.preview.MdRun>> = []
+    let cur: Vec<bloodpad.preview.MdRun> = []
+    let cur_w: f32 = 0.0
+
+    for ri in 0u64..runs.len() {
+        let run = runs[ri]
+        let is_pill = (run.kind is .Code) || (run.kind is .ImageAlt)
+        let is_bold = (run.kind is .Strong) || (run.kind is .StrongEm)
+
+        if is_pill {
+            let pw = est_md_word_w(run.text, font_pt - 0.5, true, false) + 12.0
+            if cur_w > 0.0 && cur_w + pw > cap_w {
+                lines.push(std.mem.replace(mut cur, []))
+                cur_w = 0.0
+            }
+            push_line_run(mut cur, move bloodpad.preview.MdRun {
+                text: run.text.clone()
+                kind: run.kind
+                href: run.href.clone()
+                safe: run.safe
+            })
+            cur_w += pw
+            continue
+        }
+
+        // Split non-pill text on hard newlines and spaces so lines wrap cleanly at word boundaries.
+        let n = run.text.len()
+        let pos: u64 = 0u64
+        while pos < n {
+            let b = run.text.byte(pos)
+            if b == '\n' {
+                lines.push(std.mem.replace(mut cur, []))
+                cur_w = 0.0
+                pos += 1u64
+                continue
+            }
+            // Capture one word plus any immediately following single space.
+            let start = pos
+            while pos < n && run.text.byte(pos) != ' ' && run.text.byte(pos) != '\n' {
+                pos += 1u64
+            }
+            while pos < n && run.text.byte(pos) == ' ' {
+                pos += 1u64
+            }
+            let safe_s = run.text.floor_char_boundary(start)
+            let safe_e = run.text.floor_char_boundary(pos)
+            if safe_e <= safe_s {
+                pos += 1u64
+                continue
+            }
+            let word_v: view str = run.text[safe_s..safe_e]
+            let word = word_v.to_owned()
+            let ww = est_md_word_w(word, font_pt, false, is_bold)
+            if cur_w > 0.0 && cur_w + ww > cap_w {
+                lines.push(std.mem.replace(mut cur, []))
+                cur_w = 0.0
+                // Trim leading spaces at start of wrapped continuation line.
+                let trimmed = word.trim_start()
+                if !trimmed.is_empty() {
+                    let tw = est_md_word_w(trimmed, font_pt, false, is_bold)
+                    push_line_run(mut cur, move bloodpad.preview.MdRun {
+                        text: move trimmed
+                        kind: run.kind
+                        href: run.href.clone()
+                        safe: run.safe
+                    })
+                    cur_w += tw
+                }
+            } else {
+                push_line_run(mut cur, move bloodpad.preview.MdRun {
+                    text: move word
+                    kind: run.kind
+                    href: run.href.clone()
+                    safe: run.safe
+                })
+                cur_w += ww
+            }
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(move cur)
+    }
+    lines
+}
+
+/// Renders one styled `MdRun` inside a `w: .Hug` flow row.
+priv fn draw_md_single_run(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    key: str,
+    run: bloodpad.preview.MdRun,
+    font_pt: f32,
+    base_ink: ui.Color,
+    is_heading: bool,
+) {
+    match run.kind {
+        .Plain => {
+            let st = v.style(ui.Style {
+                font: if is_heading { font_semibold(font_pt) } else { font_sans(font_pt) }
+                color: .Some(base_ink)
+            })
+            v.text(key, run.text, st)
+        }
+        .Strong => {
+            let f = if p.is_light { font_medium(font_pt) } else { ui.Font.sized(font_pt, ui.FACE_BOLD) }
+            let st = v.style(ui.Style {
+                font: f
+                color: .Some(p.ink)
+            })
+            v.text(key, run.text, st)
+        }
+        .Em => {
+            let em_col = if p.is_light { p.syn_type } else { p.syn_keyword }
+            let st = v.style(ui.Style {
+                font: font_sans(font_pt)
+                color: .Some(em_col)
+            })
+            v.text(key, run.text, st)
+        }
+        .StrongEm => {
+            let f = if p.is_light { font_medium(font_pt) } else { ui.Font.sized(font_pt, ui.FACE_BOLD) }
+            let em_col = if p.is_light { p.syn_type } else { p.syn_keyword }
+            let st = v.style(ui.Style {
+                font: f
+                color: .Some(em_col)
+            })
+            v.text(key, run.text, st)
+        }
+        .Strike => {
+            let st = v.style(ui.Style {
+                font: font_sans(font_pt)
+                color: .Some(p.muted)
+            })
+            let bar_wrap_st = v.style(ui.Style {
+                pad: ui.Insets { left: 0.0, top: font_pt * 0.56, right: 0.0, bottom: 0.0 }
+            })
+            let rule_st = v.style(ui.Style {
+                bg: .Some(p.muted.with_alpha(0.72))
+            })
+            v.stack(key, ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                v.text("${key}_t", run.text, st)
+                v.col("${key}_sw", ui.Box { w: .Fill, h: .Hug, style: bar_wrap_st }) { mut v =>
+                    v.rect("${key}_s", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+                }
+            }
+        }
+        .Code => {
+            let pill_st = v.style(ui.Style {
+                bg: .Some(p.input_bg)
+                border_w: 1.0
+                border: .Some(p.hairline)
+                radius: 4.0
+                pad: ui.Insets.xy(5.0, 1.0)
+            })
+            let c_st = v.style(ui.Style {
+                font: font_mono(if font_pt > 2.0 { font_pt - 1.0 } else { 10.5 })
+                color: .Some(p.syn_string)
+            })
+            v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: pill_st }) { mut v =>
+                v.text("${key}_t", run.text, c_st)
+            }
+        }
+        .Link => {
+            let l_st = v.style(ui.Style {
+                font: font_medium(font_pt)
+                color: .Some(p.accent)
+            })
+            let wrap_st = v.style(ui.Style {
+                bg: .Some(ui.Color.clear())
+                hover_bg: .Some(p.accent_soft)
+                radius: 3.0
+                pad: ui.Insets.xy(2.0, 0.0)
+            })
+            let href = run.href.clone()
+            let can_open = run.safe && !href.is_empty()
+            v.col(key, ui.Box { w: .Hug, h: .Hug, gap: 0.0, style: wrap_st }) { mut v =>
+                if can_open {
+                    v.on_click(.OpenMarkdownLink { href })
+                }
+                v.text("${key}_t", run.text, l_st)
+                v.rect("${key}_u", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.accent.with_alpha(0.55)) }) })
+            }
+        }
+        .ImageAlt => {
+            let pill_st = v.style(ui.Style {
+                bg: .Some(p.accent_soft)
+                border_w: 1.0
+                border: .Some(p.accent.with_alpha(0.40))
+                radius: 4.0
+                pad: ui.Insets.xy(6.0, 1.5)
+            })
+            v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: pill_st }) { mut v =>
+                sf_icon(mut v, "${key}_ic", "photo", 11.0, p.accent)
+                v.text("${key}_t", run.text, v.style(ui.Style { font: font_mono(11.0), color: .Some(p.accent) }))
+            }
+        }
+    }
+}
+
+/// Renders rich inline Markdown runs cleanly wrapped to `avail_w` without overflow or mid-word clipping.
+priv fn draw_md_runs(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    key: str,
+    runs: [bloodpad.preview.MdRun],
+    avail_w: f32,
+    font_pt: f32,
+    base_ink: ui.Color,
+    is_heading: bool,
+) {
+    if runs.is_empty() { return }
+    // Fast native-wrapping path when the block consists of a single plain run.
+    if runs.len() == 1u64 && (runs[0].kind is .Plain) {
+        let st = v.style(ui.Style {
+            font: if is_heading { font_semibold(font_pt) } else { font_sans(font_pt) }
+            color: .Some(base_ink)
+        })
+        v.text(key, runs[0].text, st)
+        return
+    }
+    let wrapped = wrap_md_runs(runs, avail_w, font_pt)
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+        for li in 0u64..wrapped.len() {
+            let line_runs = wrapped[li]
+            v.row("${key}_l_$li", ui.Box { w: .Hug, h: .Hug, gap: 0.0, align: .Center }) { mut v =>
+                for ri in 0u64..line_runs.len() {
+                    draw_md_single_run(mut v, p, "${key}_r_${li}_${ri}", line_runs[ri], font_pt, base_ink, is_heading)
+                }
+            }
+        }
+    }
+}
+
+/// Looks up an uploaded local inline image texture for `dest` on `tab`.
+priv fn find_md_inline_tex(
+    tab: bloodpad.model.TabDoc,
+    dest: str,
+) -> Option<(ui.ImageId, u32, u32, bool)> {
+    for i in 0u64..tab.preview.md_inline_images.len() {
+        let item = tab.preview.md_inline_images[i]
+        if item.dest == dest {
+            return .Some((item.gpu_image_id, item.w, item.h, item.failed))
+        }
+    }
+    .None
+}
+
+/// Renders one `MdBlock` inside the Markdown preview column (supports recursive blockquotes).
+priv fn draw_md_block(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    s: bloodpad.model.EditorState,
+    tab: bloodpad.model.TabDoc,
+    key: str,
+    blk: bloodpad.preview.MdBlock,
+    avail_w: f32,
+    can_jump: bool,
+) {
+    match blk {
+        .Heading { level, src_line, runs, .. } => {
+            let hpt: f32 = if level <= 1u64 {
+                21.0
+            } else if level == 2u64 {
+                17.0
+            } else if level == 3u64 {
+                14.5
+            } else if level == 4u64 {
+                13.5
+            } else {
+                12.5
+            }
+            let hcol = if level <= 2u64 { p.ink } else if level <= 4u64 { p.syn_heading } else { p.ink_soft }
+            let top_pad: f32 = if level <= 1u64 { 4.0 } else if level == 2u64 { 8.0 } else { 5.0 }
+            let h_st = v.style(ui.Style {
+                pad: ui.Insets { left: 0.0, top: top_pad, right: 0.0, bottom: 2.0 }
+                hover_bg: .Some(if can_jump { p.tab_hover_bg.with_alpha(0.45) } else { ui.Color.clear() })
+                radius: 4.0
+            })
+            v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 5.0, style: h_st }) { mut v =>
+                v.describe_heading()
+                if can_jump {
+                    v.on_click(.PreviewJumpToSourceLine { line: src_line })
+                }
+                draw_md_runs(mut v, p, "${key}_runs", runs.view_of(), avail_w, hpt, hcol, true)
+                if level <= 2u64 {
+                    v.rect("${key}_hr", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+                }
+            }
+        }
+        .Paragraph { src_line, runs, .. } => {
+            let p_st = v.style(ui.Style {
+                hover_bg: .Some(if can_jump { p.tab_hover_bg.with_alpha(0.30) } else { ui.Color.clear() })
+                radius: 4.0
+                pad: ui.Insets.xy(2.0, 1.0)
+            })
+            v.col(key, ui.Box { w: .Fill, h: .Hug, style: p_st }) { mut v =>
+                if can_jump {
+                    v.on_click(.PreviewJumpToSourceLine { line: src_line })
+                }
+                draw_md_runs(mut v, p, "${key}_runs", runs.view_of(), avail_w - 4.0, 13.0, p.ink_soft, false)
+            }
+        }
+        .CodeBlock { lang, hl_lines, total_lines, src_line, .. } => {
+            let box_st = v.style(ui.Style {
+                bg: .Some(p.panel_bg)
+                border_w: 1.0
+                border: .Some(p.hairline)
+                radius: 7.0
+                clip_children: true
+            })
+            let hdr_st = v.style(ui.Style {
+                bg: .Some(p.toolbar_bg)
+                pad: ui.Insets.xy(10.0, 4.0)
+            })
+            let body_st = v.style(ui.Style {
+                pad: ui.Insets.xy(12.0, 9.0)
+                clip_children: true
+            })
+            let cfont = code_font(s, 12.0)
+            let lim = if hl_lines.len() > 80u64 { 80u64 } else { hl_lines.len() }
+            let eff_total_ln = if total_lines > hl_lines.len() { total_lines } else { hl_lines.len() }
+            let code_trunc = eff_total_ln > lim
+            v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: box_st }) { mut v =>
+                if can_jump {
+                    v.on_click(.PreviewJumpToSourceLine { line: src_line })
+                }
+                if !lang.is_empty() || code_trunc {
+                    let hdr_lang = if lang.is_empty() { "CODE" } else { lang.upper() }
+                    let lns_lbl = if code_trunc { "${lim} / ${eff_total_ln} ln" } else { "${eff_total_ln} ln" }
+                    v.row("${key}_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: hdr_st }) { mut v =>
+                        v.text("${key}_lang", hdr_lang, v.style(ui.Style { font: font_mono(10.0), color: .Some(p.accent) }))
+                        v.text("${key}_lns", lns_lbl, v.style(ui.Style { font: font_mono(9.5), color: .Some(p.muted) }))
+                    }
+                    v.rect("${key}_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+                }
+                v.col("${key}_body", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: body_st }) { mut v =>
+                    for li in 0u64..lim {
+                        let cl = hl_lines[li]
+                        v.row("${key}_cl_$li", ui.Box { w: .Hug, h: .Fixed { pt: 17.0 }, gap: 0.0, align: .Center }) { mut v =>
+                            if cl.text.is_empty() {
+                                v.text("${key}_sp_$li", " ", v.style(ui.Style { font: cfont, color: .Some(p.ink) }))
+                            } else if cl.spans.is_empty() {
+                                v.text("${key}_pl_$li", expand_tabs_plain(cl.text), v.style(ui.Style { font: cfont, color: .Some(p.ink) }))
+                            } else {
+                                for si in 0u64..cl.spans.len() {
+                                    let sp = cl.spans[si]
+                                    let s0 = cl.text.floor_char_boundary(if sp.start < cl.text.len() { sp.start } else { cl.text.len() })
+                                    let s1 = cl.text.floor_char_boundary(if sp.end < cl.text.len() { sp.end } else { cl.text.len() })
+                                    if s1 <= s0 { continue }
+                                    let tv: view str = cl.text[s0..s1]
+                                    let col = bloodpad.theme.role_color(p, sp.role)
+                                    v.text("${key}_tk_${li}_${si}", expand_tabs_plain(tv.to_owned()), v.style(ui.Style { font: cfont, color: .Some(col) }))
+                                }
+                            }
+                        }
+                    }
+                }
+                if code_trunc {
+                    v.rect("${key}_tsep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+                    v.row("${key}_trunc", ui.Box { w: .Fill, h: .Hug, style: hdr_st }) { mut v =>
+                        v.text("${key}_tr_t", "… ${eff_total_ln - lim} more line(s) truncated in preview", v.style(ui.Style { font: font_mono(10.0), color: .Some(p.muted) }))
+                    }
+                }
+            }
+        }
+        .BlockQuote { depth, blocks, src_line, .. } => {
+            let bq_st = v.style(ui.Style {
+                bg: .Some(p.accent.with_alpha(if p.is_light { 0.07 } else { 0.10 }))
+                border_w: 1.0
+                border: .Some(p.accent.with_alpha(if p.is_light { 0.22 } else { 0.28 }))
+                radius: 6.0
+                pad: ui.Insets { left: 0.0, top: 8.0, right: 12.0, bottom: 8.0 }
+            })
+            let bar_w: f32 = if depth > 1u64 { 4.5 } else { 3.5 }
+            let inner_w = if avail_w > 40.0 { avail_w - 32.0 } else { 140.0 }
+            v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: bq_st }) { mut v =>
+                if can_jump {
+                    v.on_click(.PreviewJumpToSourceLine { line: src_line })
+                }
+                v.rect("${key}_bar", ui.Box {
+                    w: .Fixed { pt: bar_w }
+                    h: .Fill
+                    style: v.style(ui.Style { bg: .Some(p.accent), radius: 2.0 })
+                })
+                v.col("${key}_in", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    for bi in 0u64..blocks.len() {
+                        draw_md_block(mut v, p, s, tab, "${key}_b_$bi", blocks[bi], inner_w, can_jump)
+                    }
+                }
+            }
+        }
+        .ListItem { depth, ordered, ordinal, task, runs, src_line, .. } => {
+            let indent: f32 = if depth > 1u64 { ((depth - 1u64).to_f32()) * 18.0 } else { 0.0 }
+            let row_st = v.style(ui.Style {
+                pad: ui.Insets { left: indent + 4.0, top: 1.0, right: 2.0, bottom: 1.0 }
+                hover_bg: .Some(if can_jump { p.tab_hover_bg.with_alpha(0.30) } else { ui.Color.clear() })
+                radius: 4.0
+            })
+            let item_w = if avail_w > indent + 34.0 { avail_w - indent - 34.0 } else { 120.0 }
+            v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Start, style: row_st }) { mut v =>
+                if can_jump {
+                    v.on_click(.PreviewJumpToSourceLine { line: src_line })
+                }
+                match task {
+                    .Checked => {
+                        v.text_box("${key}_m", "☑", .Fixed { pt: 18.0 }, .Fixed { pt: 18.0 }, v.style(ui.Style { font: font_semibold(13.5), color: .Some(p.accent) }))
+                    }
+                    .Unchecked => {
+                        v.text_box("${key}_m", "☐", .Fixed { pt: 18.0 }, .Fixed { pt: 18.0 }, v.style(ui.Style { font: font_sans(13.5), color: .Some(p.muted) }))
+                    }
+                    .None => {
+                        let m_lbl = if ordered { "${ordinal}." } else if depth > 1u64 { "◦" } else { "•" }
+                        let m_w: f32 = if ordered { 22.0 } else { 14.0 }
+                        v.text_box("${key}_m", m_lbl, .Fixed { pt: m_w }, .Fixed { pt: 18.0 }, v.style(ui.Style { font: font_mono(12.0), color: .Some(p.accent) }))
+                    }
+                }
+                v.col("${key}_tx", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    draw_md_runs(mut v, p, "${key}_runs", runs.view_of(), item_w, 13.0, p.ink_soft, false)
+                }
+            }
+        }
+        .Table { headers, aligns, rows, total_rows, src_line, .. } => {
+            let col_n = headers.len()
+            if col_n == 0u64 { return }
+            let tbl_st = v.style(ui.Style {
+                bg: .Some(p.panel_bg)
+                border_w: 1.0
+                border: .Some(p.border_strong)
+                radius: 7.0
+                clip_children: true
+            })
+            let hdr_row_st = v.style(ui.Style {
+                bg: .Some(p.toolbar_bg)
+            })
+            let cell_w = if avail_w > 32.0 { (avail_w - 24.0) / col_n.to_f32() } else { 100.0 }
+
+            v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: tbl_st }) { mut v =>
+                if can_jump {
+                    v.on_click(.PreviewJumpToSourceLine { line: src_line })
+                }
+                // Header row
+                v.row("${key}_hr", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: hdr_row_st }) { mut v =>
+                    for ci in 0u64..col_n {
+                        let alg: md.Align = if ci < aligns.len() { aligns[ci] } else { .None }
+                        let align_x: ui.Align = match alg {
+                            .Center => .Center
+                            .Right => .End
+                            .Left | .None => .Start
+                        }
+                        if ci > 0u64 {
+                            v.rect("${key}_hsep_$ci", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+                        }
+                        v.col("${key}_hc_$ci", ui.Box {
+                            w: .Fill
+                            h: .Hug
+                            align: align_x
+                            style: v.style(ui.Style { pad: ui.Insets.xy(10.0, 7.0) })
+                        }) { mut v =>
+                            draw_md_runs(mut v, p, "${key}_hcr_$ci", headers[ci].runs.view_of(), cell_w - 20.0, 12.0, p.ink, true)
+                        }
+                    }
+                }
+                v.rect("${key}_hrule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.border_strong) }) })
+                // Body rows with zebra shading & hairline dividers
+                let row_lim = if rows.len() > 64u64 { 64u64 } else { rows.len() }
+                for ri in 0u64..row_lim {
+                    if ri > 0u64 {
+                        v.rect("${key}_rsep_$ri", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline.with_alpha(0.65)) }) })
+                    }
+                    let zebra = (ri % 2u64) == 1u64
+                    let r_st = v.style(ui.Style {
+                        bg: .Some(if zebra { p.toolbar_bg.with_alpha(0.42) } else { ui.Color.clear() })
+                    })
+                    let rcells = rows[ri]
+                    v.row("${key}_br_$ri", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: r_st }) { mut v =>
+                        for ci in 0u64..col_n {
+                            let alg: md.Align = if ci < aligns.len() { aligns[ci] } else { .None }
+                            let align_x: ui.Align = match alg {
+                                .Center => .Center
+                                .Right => .End
+                                .Left | .None => .Start
+                            }
+                            if ci > 0u64 {
+                                v.rect("${key}_csep_${ri}_${ci}", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.hairline.with_alpha(0.55)) }) })
+                            }
+                            v.col("${key}_bc_${ri}_${ci}", ui.Box {
+                                w: .Fill
+                                h: .Hug
+                                align: align_x
+                                style: v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0) })
+                            }) { mut v =>
+                                if ci < rcells.len() {
+                                    draw_md_runs(mut v, p, "${key}_bcr_${ri}_${ci}", rcells[ci].runs.view_of(), cell_w - 20.0, 12.0, p.ink_soft, false)
+                                }
+                            }
+                        }
+                    }
+                }
+                let eff_rows = if total_rows > rows.len() { total_rows } else { rows.len() }
+                if eff_rows > row_lim {
+                    v.rect("${key}_ttrunc_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+                    v.row("${key}_ttrunc", ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { bg: .Some(p.toolbar_bg), pad: ui.Insets.xy(10.0, 5.0) }) }) { mut v =>
+                        v.text("${key}_ttrunc_t", "Showing first ${row_lim} of ${eff_rows} rows in preview", v.style(ui.Style { font: font_mono(10.0), color: .Some(p.muted) }))
+                    }
+                }
+            }
+        }
+        .HorizontalRule { .. } => {
+            v.row(key, ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { pad: ui.Insets.xy(0.0, 6.0) }) }) { mut v =>
+                v.rect("${key}_ln", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.border_strong) }) })
+            }
+        }
+        .ImageBlock { alt, dest, title, src_line, .. } => {
+            let card_st = v.style(ui.Style {
+                bg: .Some(p.panel_bg)
+                border_w: 1.0
+                border: .Some(p.hairline)
+                radius: 8.0
+                pad: ui.Insets.all(10.0)
+            })
+            let cap_lbl = if !alt.is_empty() {
+                alt.clone()
+            } else if !title.is_empty() {
+                title.clone()
+            } else {
+                dest.clone()
+            }
+            v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: card_st }) { mut v =>
+                if can_jump {
+                    v.on_click(.PreviewJumpToSourceLine { line: src_line })
+                }
+                if bloodpad.preview.is_safe_relative_local_image(dest) {
+                    match find_md_inline_tex(tab, dest) {
+                        .Some((img_id, iw, ih, failed)) => {
+                            if !img_id.is_none() && iw > 0u32 && ih > 0u32 {
+                                let max_iw = if avail_w > 48.0 { avail_w - 36.0 } else { 220.0 }
+                                let max_ih: f32 = 340.0
+                                let sw = iw.to_f32()
+                                let sh = ih.to_f32()
+                                let sc_w = if sw > max_iw { max_iw / sw } else { 1.0 }
+                                let sc_h = if sh > max_ih { max_ih / sh } else { 1.0 }
+                                let sc = if sc_w < sc_h { sc_w } else { sc_h }
+                                let dw = sw * sc
+                                let dh = sh * sc
+                                let ist = v.style(ui.Style { radius: 5.0, clip_children: true })
+                                v.image_styled("${key}_img", ui.Size { w: dw, h: dh }, img_id, ist)
+                                v.describe_image(cap_lbl)
+                            } else {
+                                v.row("${key}_miss", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                    sf_icon(mut v, "${key}_mic", "photo", 14.0, p.muted)
+                                    let note = if failed { "Local image not found: $dest" } else { "Loading local image: $dest" }
+                                    v.text("${key}_mt", note, v.style(ui.Style { font: font_mono(11.0), color: .Some(p.muted) }))
+                                }
+                            }
+                        }
+                        .None => {
+                            v.row("${key}_pend", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                sf_icon(mut v, "${key}_pic", "photo", 14.0, p.muted)
+                                v.text("${key}_pt", "Local image: $dest", v.style(ui.Style { font: font_mono(11.0), color: .Some(p.muted) }))
+                            }
+                        }
+                    }
+                } else {
+                    // Privacy-first: never auto-fetch remote http/https images!
+                    v.row("${key}_rem", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        sf_icon(mut v, "${key}_ric", "globe", 13.0, p.accent)
+                        v.text("${key}_rt", "Remote image (not fetched): ${ui.tokens.fit(dest, 54, .Middle)}", v.style(ui.Style { font: font_mono(11.0), color: .Some(p.muted) }))
+                    }
+                }
+                if !cap_lbl.is_empty() {
+                    v.text("${key}_cap", cap_lbl, v.style(ui.Style { font: font_sans(11.0), color: .Some(p.muted) }))
+                }
+            }
+        }
+        .RawHtmlNotice { preview, src_line, .. } => {
+            let notice_st = v.style(ui.Style {
+                bg: .Some(p.toolbar_bg.with_alpha(0.55))
+                border_w: 1.0
+                border: .Some(p.hairline)
+                radius: 5.0
+                pad: ui.Insets.xy(10.0, 5.0)
+            })
+            v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: notice_st }) { mut v =>
+                if can_jump {
+                    v.on_click(.PreviewJumpToSourceLine { line: src_line })
+                }
+                v.text("${key}_tag", "HTML", v.style(ui.Style { font: font_mono(9.5), color: .Some(p.muted) }))
+                v.text("${key}_pv", preview, v.style(ui.Style { font: font_mono(11.0), color: .Some(p.muted) }))
+            }
+        }
+    }
+}
+
+/// Renders the live GFM Markdown Preview pane (both Split right-hand pane and Full-tab preview).
+priv fn draw_markdown_preview_pane(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    s: bloodpad.model.EditorState,
+    tab: bloodpad.model.TabDoc,
+    pane_w: f32,
+) {
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(p.toolbar_bg)
+        pad: ui.Insets.xy(10.0, 0.0)
+    })
+    let body_bg = v.style(ui.Style {
+        bg: .Some(p.editor_bg)
+        clip_children: true
+    })
+    let is_split = tab.preview.preview_layout is .Split
+    let is_full = tab.preview.preview_layout is .Full
+    let content_w_raw = if pane_w > 64.0 { pane_w - 56.0 } else { 320.0 }
+    let content_w = if content_w_raw > 760.0 { 760.0 } else { content_w_raw }
+
+    v.col("md_preview_pane", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        // Compact Preview Header Bar matching `split_hdr`
+        v.row("md_preview_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, justify: .SpaceBetween, align: .Center, gap: 6.0, style: hdr_st }) { mut v =>
+            v.row("md_hdr_l", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                sf_icon(mut v, "md_hdr_ic", "doc.richtext", 12.0, p.accent)
+                v.text("md_hdr_t", "Markdown Preview", v.style(ui.Style { font: font_semibold(11.5), color: .Some(p.ink) }))
+                if tab.preview.md_doc is .Some(doc) {
+                    if doc.truncated {
+                        let tr_st = v.style(ui.Style {
+                            bg: .Some(p.dirty_dot.with_alpha(0.18))
+                            border_w: 1.0
+                            border: .Some(p.dirty_dot.with_alpha(0.45))
+                            corners: .Capsule
+                            pad: ui.Insets.xy(6.0, 1.0)
+                        })
+                        v.row("md_trunc_b", ui.Box { w: .Hug, h: .Hug, style: tr_st }) { mut v =>
+                            v.text("md_trunc_t", "Truncated (512 KiB)", v.style(ui.Style { font: font_mono(9.5), color: .Some(p.dirty_dot) }))
+                        }
+                    }
+                }
+            }
+            v.row("md_hdr_r", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                draw_text_pill(mut v, p, "md_lay_split", "Split", is_split, .SetPreviewLayout { layout: .Split })
+                draw_text_pill(mut v, p, "md_lay_full", "Full", is_full, .SetPreviewLayout { layout: .Full })
+                if is_split {
+                    draw_text_pill(mut v, p, "md_sync", "Sync", tab.preview.preview_sync_scroll, .TogglePreviewSyncScroll)
+                }
+                draw_tb_btn(mut v, p, "md_close", "xmark", "", false, .SetPreviewLayout { layout: .Off })
+            }
+        }
+        v.rect("md_hdr_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+
+        // Scrollable Prose Reading Viewport
+        v.scroll("md_preview_scroll", ui.Box { w: .Fill, h: .Fill, style: body_bg }) { mut v =>
+            v.col("md_scroll_center", ui.Box {
+                w: .Fill
+                h: .Hug
+                align: .Center
+                style: v.style(ui.Style { pad: ui.Insets.xy(24.0, 20.0) })
+            }) { mut v =>
+                v.col("md_prose", ui.Box { w: .Fixed { pt: content_w }, h: .Hug, gap: 11.0 }) { mut v =>
+                    match tab.preview.md_doc {
+                        .Some(doc) => {
+                            if doc.blocks.is_empty() {
+                                v.text("md_empty", "Empty Markdown document.", v.style(ui.Style { font: font_sans(13.0), color: .Some(p.muted) }))
+                            } else {
+                                let lim = if doc.blocks.len() > 400u64 { 400u64 } else { doc.blocks.len() }
+                                for bi in 0u64..lim {
+                                    draw_md_block(mut v, p, s, tab, "mdb_$bi", doc.blocks[bi], content_w, is_split)
+                                }
+                                if doc.blocks.len() > lim {
+                                    let btr_st = v.style(ui.Style {
+                                        bg: .Some(p.toolbar_bg)
+                                        border_w: 1.0
+                                        border: .Some(p.hairline)
+                                        radius: 6.0
+                                        pad: ui.Insets.xy(12.0, 8.0)
+                                    })
+                                    v.row("md_blocks_trunc", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: btr_st }) { mut v =>
+                                        sf_icon(mut v, "md_btr_ic", "info.circle", 12.0, p.muted)
+                                        v.text("md_btr_t", "Showing first ${lim} of ${doc.blocks.len()} blocks in preview", v.style(ui.Style { font: font_mono(11.0), color: .Some(p.muted) }))
+                                    }
+                                }
+                            }
+                        }
+                        .None => {
+                            v.text("md_loading", "Parsing Markdown preview…", v.style(ui.Style { font: font_sans(13.0), color: .Some(p.muted) }))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Renders the Native Raster Image & SVG Preview pane with metadata HUD, zoom/fit/1:1,
+/// procedural checkerboard/dark/light backdrop, SVG mode switcher, and GIF playback controls.
+priv fn draw_media_preview_pane(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    s: bloodpad.model.EditorState,
+    tab: bloodpad.model.TabDoc,
+    pane_w: f32,
+    pane_h: f32,
+) {
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(p.toolbar_bg)
+        pad: ui.Insets.xy(10.0, 0.0)
+        clip_children: true
+    })
+    let is_svg = tab.preview.kind is .Svg
+    let meta_opt = tab.preview.media_meta
+
+    let fmt_badge = match meta_opt {
+        .Some(m) => match m.kind {
+            .Raster { format, .. } => bloodpad.preview.format_label(format)
+            .Svg { .. } => "SVG"
+        }
+        .None => if is_svg { "SVG" } else { "IMAGE" }
+    }
+    let is_16bit = match meta_opt {
+        .Some(m) => match m.kind {
+            .Raster { bit_depth, .. } => bit_depth == 16u8
+            _ => false
+        }
+        .None => false
+    }
+    let color_label = match meta_opt {
+        .Some(m) => match m.kind {
+            .Raster { color_type, .. } => color_type.clone()
+            .Svg { .. } => "Vector RGBA"
+        }
+        .None => ""
+    }
+    let (src_w, src_h, file_bytes, has_err, err_msg) = match meta_opt {
+        .Some(m) => (m.src_w, m.src_h, m.file_bytes, !m.error.is_empty(), m.error.clone())
+        .None => (0u32, 0u32, 0u64, false, "")
+    }
+    let (svg_unsup, svg_hint) = match meta_opt {
+        .Some(m) => match m.kind {
+            .Svg { has_unsupported_features, unsupported_hint } => (has_unsupported_features, unsupported_hint.clone())
+            _ => (false, "")
+        }
+        .None => (false, "")
+    }
+    let (gif_anim, gif_frames, gif_idx, gif_playing) = match meta_opt {
+        .Some(m) => match m.kind {
+            .Raster { is_animated, frame_count, .. } => (is_animated, frame_count, m.gif_frame_idx, m.gif_playing)
+            _ => (false, 1u64, 0u64, false)
+        }
+        .None => (false, 1u64, 0u64, false)
+    }
+
+    let badge_st = v.style(ui.Style {
+        bg: .Some(p.accent_soft)
+        border_w: 1.0
+        border: .Some(p.accent.with_alpha(0.50))
+        corners: .Capsule
+        pad: ui.Insets.xy(7.0, 1.5)
+    })
+    let bit16_col = p.paged_badge
+    let bit16_st = v.style(ui.Style {
+        bg: .Some(bit16_col.with_alpha(0.20))
+        border_w: 1.0
+        border: .Some(bit16_col.with_alpha(0.65))
+        corners: .Capsule
+        pad: ui.Insets.xy(7.0, 1.5)
+    })
+    let warn_st = v.style(ui.Style {
+        bg: .Some(p.dirty_dot.with_alpha(0.16))
+        border_w: 1.0
+        border: .Some(p.dirty_dot.with_alpha(0.50))
+        corners: .Capsule
+        pad: ui.Insets.xy(7.0, 1.5)
+    })
+    let hud_txt_st = v.style(ui.Style { font: font_mono(11.0), color: .Some(p.ink_soft) })
+    let hud_muted_st = v.style(ui.Style { font: font_mono(10.5), color: .Some(p.muted) })
+
+    let bg_lbl = match tab.preview.preview_backdrop {
+        .Checkerboard => "Grid"
+        .Dark => "Dark"
+        .Light => "Light"
+    }
+    let nat_w: f32 = if src_w > 0u32 { src_w.to_f32() } else { 320.0 }
+    let nat_h: f32 = if src_h > 0u32 { src_h.to_f32() } else { 240.0 }
+    let avail_w = if pane_w > 64.0 { pane_w - 48.0 } else { 240.0 }
+    let avail_h = if pane_h > 96.0 { pane_h - 82.0 } else { 200.0 }
+    let scale: f32 = if tab.preview.preview_fit {
+        let sw = avail_w / nat_w
+        let sh = avail_h / nat_h
+        let fit_s = if sw < sh { sw } else { sh }
+        let max_fit: f32 = if is_svg { 2.0 } else if nat_w < 160.0 && nat_h < 160.0 { 2.0 } else { 1.0 }
+        if fit_s > max_fit { max_fit } else if fit_s < 0.05 { 0.05 } else { fit_s }
+    } else {
+        (tab.preview.preview_zoom_pct.to_f32()) / 100.0
+    }
+    let eff_zoom_pct = (scale * 100.0 + 0.5).to_u64()
+    let zoom_lbl = "${eff_zoom_pct}%"
+    let disp_w = if nat_w * scale < 16.0 { 16.0 } else { nat_w * scale }
+    let disp_h = if nat_h * scale < 16.0 { 16.0 } else { nat_h * scale }
+    let (max_pan_x, max_pan_y) = bloodpad.state.media_preview_max_pan(tab, pane_w, pane_h)
+    let raw_px = if tab.preview.preview_fit { 0.0 } else { tab.preview.preview_pan_x }
+    let raw_py = if tab.preview.preview_fit { 0.0 } else { tab.preview.preview_pan_y }
+    let eff_pan_x: f32 = if raw_px < (0.0 - max_pan_x) { 0.0 - max_pan_x } else if raw_px > max_pan_x { max_pan_x } else { raw_px }
+    let eff_pan_y: f32 = if raw_py < (0.0 - max_pan_y) { 0.0 - max_pan_y } else if raw_py > max_pan_y { max_pan_y } else { raw_py }
+    let can_pan_x = max_pan_x > 1.0
+    let can_pan_any = max_pan_x > 1.0 || max_pan_y > 1.0
+    let is_panned = eff_pan_x > 1.0 || eff_pan_x < -1.0 || eff_pan_y > 1.0 || eff_pan_y < -1.0
+
+    v.col("media_preview_pane", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        // Compact Top Preview Toolbar
+        v.row("media_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, justify: .SpaceBetween, align: .Center, gap: 8.0, style: hdr_st }) { mut v =>
+            v.row("media_hdr_l", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                v.row("media_fmt_b", ui.Box { w: .Hug, h: .Hug, style: badge_st }) { mut v =>
+                    v.text("media_fmt_t", fmt_badge, v.style(ui.Style { font: font_semibold(10.0), color: .Some(p.accent) }))
+                }
+                if is_16bit {
+                    v.row("media_16b", ui.Box { w: .Hug, h: .Hug, style: bit16_st }) { mut v =>
+                        v.text("media_16bt", "16-bit", v.style(ui.Style { font: font_semibold(10.0), color: .Some(bit16_col) }))
+                    }
+                }
+                if src_w > 0u32 && src_h > 0u32 {
+                    let dim_s = if is_svg { "${src_w}×${src_h} viewBox" } else { "${src_w}×${src_h}" }
+                    v.text("media_dims", dim_s, hud_txt_st)
+                }
+                if !color_label.is_empty() && pane_w >= 640.0 {
+                    v.text("media_col", "· $color_label", hud_muted_st)
+                }
+                if file_bytes > 0u64 && pane_w >= 760.0 {
+                    v.text("media_sz", "· ${bloodpad.state.format_byte_size(file_bytes)}", hud_muted_st)
+                }
+                if svg_unsup && pane_w >= 860.0 {
+                    v.row("media_svg_warn", ui.Box { w: .Hug, h: .Hug, style: warn_st }) { mut v =>
+                        v.text("media_svg_wt", ui.tokens.fit(svg_hint, 38, .Right), v.style(ui.Style { font: font_mono(9.5), color: .Some(p.dirty_dot) }))
+                    }
+                }
+            }
+
+            v.row("media_hdr_r", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                if gif_anim {
+                    draw_text_pill(mut v, p, "gif_play", if gif_playing { "Pause" } else { "Play" }, gif_playing, .GifTogglePlay)
+                    draw_text_pill(mut v, p, "gif_prev", "◀", false, .GifStepFrame { delta: -1 })
+                    v.text("gif_fr", "${gif_idx + 1u64}/${gif_frames}", hud_muted_st)
+                    draw_text_pill(mut v, p, "gif_next", "▶", false, .GifStepFrame { delta: 1 })
+                    draw_tb_sep(mut v, p, "gif_sep")
+                }
+                if is_svg {
+                    draw_text_pill(mut v, p, "svg_m_prev", "Preview", tab.preview.preview_layout is .Full, .SetPreviewLayout { layout: .Full })
+                    draw_text_pill(mut v, p, "svg_m_split", "Split", tab.preview.preview_layout is .Split, .SetPreviewLayout { layout: .Split })
+                    draw_text_pill(mut v, p, "svg_m_src", "Source", tab.preview.preview_layout is .Off, .SetPreviewLayout { layout: .Off })
+                    draw_tb_sep(mut v, p, "svg_sep")
+                }
+                if can_pan_x || is_panned {
+                    draw_text_pill(mut v, p, "media_pan_l", "◀", false, .PreviewPan { dx: 120.0, dy: 0.0 })
+                    draw_text_pill(mut v, p, "media_pan_r", "▶", false, .PreviewPan { dx: -120.0, dy: 0.0 })
+                    if is_panned {
+                        draw_text_pill(mut v, p, "media_pan_c", "Center", false, .PreviewPanReset)
+                    }
+                    draw_tb_sep(mut v, p, "media_psep")
+                }
+                draw_text_pill(mut v, p, "media_bg_btn", bg_lbl, !(tab.preview.preview_backdrop is .Checkerboard), .CyclePreviewBackdrop)
+                draw_tb_sep(mut v, p, "media_zsep")
+                draw_text_pill(mut v, p, "media_zout", "−", false, .PreviewZoomOut)
+                draw_text_pill(mut v, p, "media_zval", zoom_lbl, !tab.preview.preview_fit, .PreviewZoomReset)
+                draw_text_pill(mut v, p, "media_zin", "+", false, .PreviewZoomIn)
+                draw_text_pill(mut v, p, "media_zfit", "Fit", tab.preview.preview_fit, .PreviewZoomFit)
+            }
+        }
+        v.rect("media_hdr_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+
+        // Optional non-crashing SVG 1.1 unsupported feature notice banner when toolbar is narrow
+        if svg_unsup && pane_w < 860.0 {
+            let nb_st = v.style(ui.Style {
+                bg: .Some(p.dirty_dot.with_alpha(0.14))
+                pad: ui.Insets.xy(12.0, 4.0)
+            })
+            v.row("svg_unsup_bar", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: nb_st }) { mut v =>
+                sf_icon(mut v, "svg_u_ic", "info.circle", 11.5, p.dirty_dot)
+                v.text("svg_u_t", svg_hint, v.style(ui.Style { font: font_sans(11.0), color: .Some(p.ink_soft) }))
+            }
+        }
+
+        // Main Media Canvas Area
+        let stage_bg = match tab.preview.preview_backdrop {
+            .Checkerboard => p.editor_bg
+            .Dark => ui.Color.srgb(16, 18, 24, 1.0)
+            .Light => ui.Color.srgb(242, 244, 248, 1.0)
+        }
+        let stage_st = v.style(ui.Style {
+            bg: .Some(stage_bg)
+            clip_children: true
+        })
+
+        if has_err {
+            // Graceful diagnostic error card
+            let err_card_st = v.style(ui.Style {
+                bg: .Some(p.panel_bg)
+                border_w: 1.0
+                border: .Some(p.border_strong)
+                radius: 10.0
+                pad: ui.Insets.all(20.0)
+                shadow_blur: 16.0
+                shadow_dy: 4.0
+                shadow_alpha: if p.is_light { 0.12 } else { 0.40 }
+            })
+            v.col("media_err_wrap", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center, style: stage_st }) { mut v =>
+                v.col("media_err_card", ui.Box { w: .Fixed { pt: 440.0 }, h: .Hug, gap: 10.0, align: .Center, style: err_card_st }) { mut v =>
+                    sf_icon(mut v, "merr_ic", "exclamationmark.triangle", 26.0, p.dirty_dot)
+                    v.text("merr_title", "Preview Unavailable", v.style(ui.Style { font: font_semibold(15.0), color: .Some(p.ink) }))
+                    v.text("merr_msg", err_msg, v.style(ui.Style { font: font_sans(12.5), color: .Some(p.muted) }))
+                    v.row("merr_acts", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        if is_svg {
+                            draw_text_pill(mut v, p, "merr_raw", "Open as Raw Text", true, .SetPreviewLayout { layout: .Off })
+                        } else {
+                            if !tab.path.is_empty() {
+                                draw_text_pill(mut v, p, "merr_rev", os_reveal_label(), false, .RequestRevealInFinder)
+                            }
+                            draw_text_pill(mut v, p, "merr_cls", "Close Tab", false, .CloseTab { idx: s.active_tab })
+                        }
+                    }
+                }
+            }
+        } else {
+            let frame_bg = match tab.preview.preview_backdrop {
+                .Checkerboard => if p.is_light { ui.Color.srgb(236, 238, 242, 1.0) } else { ui.Color.srgb(44, 48, 56, 1.0) }
+                .Dark => ui.Color.srgb(20, 22, 28, 1.0)
+                .Light => ui.Color.srgb(250, 251, 253, 1.0)
+            }
+            let frame_st = v.style(ui.Style {
+                bg: .Some(frame_bg)
+                border_w: 1.0
+                border: .Some(p.border_strong)
+                radius: 4.0
+                shadow_blur: 18.0
+                shadow_dy: 5.0
+                shadow_alpha: if p.is_light { 0.14 } else { 0.44 }
+                clip_children: true
+            })
+            let img_st = v.style(ui.Style { radius: 3.0 })
+            let chk_dark = if p.is_light {
+                ui.Color.srgb(212, 216, 224, 1.0)
+            } else {
+                ui.Color.srgb(30, 33, 40, 1.0)
+            }
+            let is_checker = tab.preview.preview_backdrop is .Checkerboard
+
+            // 2D-pannable clipped media viewport: supports drag-to-pan, horizontal/vertical wheel &
+            // Shift+wheel panning, Cmd/Ctrl+wheel zoom, double-click Fit/100%, and toolbar pan buttons.
+            // Uses explicit `.Fixed` wrapper dimensions with asymmetric non-negative padding inside a
+            // centered parent so `pkg/ui` preserves negative overflow lead cleanly on both axes!
+            let pad_l: f32 = if eff_pan_x > 0.0 { eff_pan_x * 2.0 } else { 0.0 }
+            let pad_r: f32 = if eff_pan_x < 0.0 { (0.0 - eff_pan_x) * 2.0 } else { 0.0 }
+            let pad_t: f32 = if eff_pan_y > 0.0 { eff_pan_y * 2.0 } else { 0.0 }
+            let pad_b: f32 = if eff_pan_y < 0.0 { (0.0 - eff_pan_y) * 2.0 } else { 0.0 }
+            let wrap_w = disp_w + pad_l + pad_r
+            let wrap_h = disp_h + pad_t + pad_b
+            let pad_st = v.style(ui.Style {
+                pad: ui.Insets { left: pad_l, top: pad_t, right: pad_r, bottom: pad_b }
+            })
+            v.col("media_scroll", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: stage_st }) { mut v =>
+                v.on_drag { ev =>
+                    if !can_pan_any { return .None }
+                    match ev.kind {
+                        .Start => .Some(.PreviewPanStart)
+                        .Move => .Some(.PreviewPanDrag { dx: ev.dx, dy: ev.dy })
+                        .End | .Cancel => .None
+                    }
+                }
+                v.on_input_masked(ui.InputMask.of(.Wheel).with(.Down)) { move ev =>
+                    match ev.kind {
+                        .Wheel { dx, dy, .. } => {
+                            let mod_z = if std.os.macos() { ev.mods.cmd } else { ev.mods.ctrl }
+                            if mod_z && dy != 0.0 {
+                                if dy < 0.0 { .Send(.PreviewZoomIn) } else { .Send(.PreviewZoomOut) }
+                            } else if can_pan_any && (dx != 0.0 || dy != 0.0) {
+                                if ev.mods.shift && dx == 0.0 {
+                                    .Send(.PreviewPan { dx: 0.0 - dy, dy: 0.0 })
+                                } else {
+                                    .Send(.PreviewPan { dx: 0.0 - dx, dy: 0.0 - dy })
+                                }
+                            } else {
+                                .Pass
+                            }
+                        }
+                        .Down { button, clicks } => {
+                            if (button is .Left) && clicks == 2u32 {
+                                if tab.preview.preview_fit {
+                                    .Send(.PreviewZoomReset)
+                                } else {
+                                    .Send(.PreviewZoomFit)
+                                }
+                            } else {
+                                .Pass
+                            }
+                        }
+                        _ => .Pass
+                    }
+                }
+                v.col("media_stage_pad", ui.Box { w: .Fixed { pt: wrap_w }, h: .Fixed { pt: wrap_h }, align: .Start, justify: .Start, style: pad_st }) { mut v =>
+                    v.stack("media_frame", ui.Box { w: .Fixed { pt: disp_w }, h: .Fixed { pt: disp_h }, style: frame_st }) { mut v =>
+                        if is_checker {
+                            // Split checkerboard into horizontal canvas bands (<= 114 tris per canvas, strictly under `CTX_TRIS = 128`)
+                            // so 100% of the canvas area renders crisp alternating alpha tiles at any zoom level.
+                            let raw_tile = disp_w / 36.0
+                            let tile: f32 = if raw_tile > 16.0 { raw_tile } else { 16.0 }
+                            let cols = (disp_w / tile).to_u64() + 1u64
+                            let total_rows = (disp_h / tile).to_u64() + 1u64
+                            let dark_per_row = (cols + 1u64) / 2u64
+                            let rows_per_band_raw = if dark_per_row > 0u64 { 56u64 / dark_per_row } else { 4u64 }
+                            let rows_per_band = if rows_per_band_raw < 1u64 { 1u64 } else if rows_per_band_raw > 6u64 { 6u64 } else { rows_per_band_raw }
+                            let band_count = (total_rows + rows_per_band - 1u64) / rows_per_band
+                            v.col("media_checker", ui.Box { w: .Fixed { pt: disp_w }, h: .Fixed { pt: disp_h }, gap: 0.0 }) { mut v =>
+                                for bi in 0u64..band_count {
+                                    let r_start = bi * rows_per_band
+                                    let y_band = (r_start.to_f32()) * tile
+                                    if y_band >= disp_h { break }
+                                    let rem_h = disp_h - y_band
+                                    let want_h = (rows_per_band.to_f32()) * tile
+                                    let bh = if want_h > rem_h { rem_h } else { want_h }
+                                    v.canvas("mchk_$bi", ui.Size { w: disp_w, h: bh }) { mut c, _t =>
+                                        for dr in 0u64..rows_per_band {
+                                            let ry = r_start + dr
+                                            let ly = (dr.to_f32()) * tile
+                                            if ly >= bh { break }
+                                            let rh = if ly + tile > bh { bh - ly } else { tile }
+                                            for rx in 0u64..cols {
+                                                if ((rx + ry) % 2u64) == 0u64 { continue }
+                                                let x0 = (rx.to_f32()) * tile
+                                                if x0 >= disp_w { break }
+                                                let rw = if x0 + tile > disp_w { disp_w - x0 } else { tile }
+                                                canvas_fill_rect(mut c, x0, ly, rw, rh, chk_dark)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !tab.preview.gpu_image_id.is_none() {
+                            v.image_styled("media_img", ui.Size { w: disp_w, h: disp_h }, tab.preview.gpu_image_id, img_st)
+                            v.describe_image("${tab.title} (${src_w}×${src_h} $fmt_badge)")
+                        } else {
+                            v.col("media_placeholder", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center, gap: 6.0 }) { mut v =>
+                                sf_icon(mut v, "mph_ic", "photo", 24.0, p.muted)
+                                v.text("mph_t", "${fmt_badge} · ${src_w}×${src_h}", v.style(ui.Style { font: font_mono(11.5), color: .Some(p.muted) }))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

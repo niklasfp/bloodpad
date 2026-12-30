@@ -1577,3 +1577,402 @@ test "Diff & Git: live diff rebuild on save/reload/HEAD, edit gating, tab owners
     bloodpad.state.reduce(mut st, .Noop)
     assert !st.diff_open
 }
+
+test "rich preview reducer state transitions, stale GPU texture queueing, and session persistence without binary .bak" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad-preview-sess")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let root = tmp.path().clone()
+        let cfg_dir = std.path.join(root, "cfg")
+
+        // 1. Markdown Split / Full / Off toggle + mutual exclusion with code Split View + jump to source line
+        let st = bloodpad.state.state_with_tab("notes.md", "", bloodpad.buffer.TextBuffer.from_str("# Title\n\nParagraph line.\n\n## Section 2\n"))
+        bloodpad.state.reduce(mut st, .ToggleSplitView)
+        assert st.split_open
+        bloodpad.state.reduce(mut st, .ToggleMarkdownPreview)
+        assert !st.split_open
+        assert st.tabs[0].preview.preview_layout is .Split
+        assert st.tabs[0].preview.md_doc.is_some()
+
+        bloodpad.state.reduce(mut st, .PreviewJumpToSourceLine { line: 4u64 })
+        let (jln, _) = st.tabs[0].buf.offset_to_line_col(st.tabs[0].cursor)
+        assert jln == 4u64
+
+        bloodpad.state.reduce(mut st, .TogglePreviewSyncScroll)
+        assert !st.tabs[0].preview.preview_sync_scroll
+        bloodpad.state.reduce(mut st, .SetPreviewLayout { layout: .Full })
+        assert st.tabs[0].preview.preview_layout is .Full
+        bloodpad.state.reduce(mut st, .ToggleMarkdownPreview)
+        assert st.tabs[0].preview.preview_layout is .Off
+
+        // 2. SVG opens in Preview mode with live Split / Source switching + zoom & backdrop controls
+        let svg_src = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"64\" viewBox=\"0 0 64 64\"><circle cx=\"32\" cy=\"32\" r=\"24\" fill=\"#e11d48\"/></svg>"
+        bloodpad.state.reduce(mut st, .OpenFileLoaded {
+            title: "icon.svg"
+            path: ""
+            buf: bloodpad.buffer.TextBuffer.from_str(svg_src)
+        })
+        let svg_i = st.active_tab
+        assert st.tabs[svg_i].preview.kind is .Svg
+        assert st.tabs[svg_i].preview.preview_layout is .Full
+        assert st.tabs[svg_i].preview.media_meta.is_some()
+        assert st.tabs[svg_i].preview.pending_rgba.is_some()
+        // ZoomIn routes to PreviewZoomIn on Full SVG preview!
+        bloodpad.state.reduce(mut st, .ZoomIn)
+        assert !st.tabs[svg_i].preview.preview_fit
+        assert st.tabs[svg_i].preview.preview_zoom_pct == 125u64
+        bloodpad.state.reduce(mut st, .PreviewZoomIn)
+        assert st.tabs[svg_i].preview.preview_zoom_pct == 150u64
+        assert st.pending_io is .RasterizeSvgTab { .. }
+        st.pending_io = .None
+        bloodpad.state.reduce(mut st, .CyclePreviewBackdrop)
+        assert st.tabs[svg_i].preview.preview_backdrop is .Dark
+        bloodpad.state.reduce(mut st, .CyclePreviewBackdrop)
+        assert st.tabs[svg_i].preview.preview_backdrop is .Light
+        bloodpad.state.reduce(mut st, .CyclePreviewBackdrop)
+        assert st.tabs[svg_i].preview.preview_backdrop is .Checkerboard
+        bloodpad.state.reduce(mut st, .SetPreviewLayout { layout: .Split })
+        assert st.tabs[svg_i].preview.preview_layout is .Split
+        bloodpad.state.reduce(mut st, .SetPreviewLayout { layout: .Off })
+        assert st.tabs[svg_i].preview.preview_layout is .Off
+
+        // 3. Binary Raster Image tab: never decodes UTF-8, ignores text edits/Find/GoToLine/Save, routes Zoom, queues stale GPU ID on close!
+        let px = Vec.filled<u8>(8u64 * 8u64 * 4u64, 200u8)
+        let img_png = image.png_encode(image.Image { w: 8u32, h: 8u32, pixels: move px })?
+        let img_path = std.path.join(root, "sample.png")
+        std.sys.Fs.write(img_path, img_png)?
+        let dec = bloodpad.preview.decode_raster_file(img_path, 4096u32)
+        bloodpad.state.reduce(mut st, .OpenMediaLoaded {
+            title: "sample.png"
+            path: img_path.clone()
+            meta: move dec.meta
+            rgba: move dec.texture
+            replace_active: false
+        })
+        let img_i = st.active_tab
+        assert st.tabs[img_i].preview.kind is .Image
+        assert st.tabs[img_i].read_only
+        assert st.tabs[img_i].buf.total_bytes == 0u64
+
+        // Guard checks: text-only actions no-op on Image tabs
+        bloodpad.state.reduce(mut st, .InsertText { text: "corrupt" })
+        assert st.tabs[img_i].buf.total_bytes == 0u64
+        bloodpad.state.reduce(mut st, .OpenFind { with_replace: false })
+        assert !st.find_open
+        bloodpad.state.reduce(mut st, .OpenGoToLine)
+        assert st.modal is .None
+        bloodpad.state.reduce(mut st, .RequestSave)
+        assert st.pending_io is .None
+
+        // Zoom routing on Image tab
+        bloodpad.state.reduce(mut st, .ZoomIn)
+        assert st.tabs[img_i].preview.preview_zoom_pct == 125u64
+        bloodpad.state.reduce(mut st, .ZoomOut)
+        assert st.tabs[img_i].preview.preview_zoom_pct == 100u64
+        bloodpad.state.reduce(mut st, .PreviewZoomFit)
+        assert st.tabs[img_i].preview.preview_fit
+
+        // 4. Session persistence: save & restore preview tabs without writing any `.bak` for binary Image tab!
+        bloodpad.state.reduce(mut st, .SelectTab { idx: 0u64 })
+        bloodpad.state.reduce(mut st, .SetPreviewLayout { layout: .Split })
+        assert bloodpad.config.save_session_to_dir(st, cfg_dir)
+        let img_bak = std.path.join(std.path.join(cfg_dir, "backup"), "tab_${st.tabs[img_i].id}.bak")
+        let has_img_bak = try { std.sys.Fs.exists(img_bak)? } catch { std.sys.IoError { .. } => false }
+        assert !has_img_bak
+
+        let restored = bloodpad.state.initial_state()
+        assert bloodpad.config.restore_session_from_dir(mut restored, cfg_dir)
+        assert restored.tabs.len() == 3u64
+        assert restored.tabs[0].preview.preview_layout is .Split
+        assert restored.tabs[1].preview.kind is .Svg
+        assert restored.tabs[2].preview.kind is .Image
+        assert restored.tabs[2].buf.total_bytes == 0u64
+        assert restored.tabs[2].preview.media_meta.is_some()
+
+        // 5. Closing an image tab with a live GPU handle queues it in `stale_gpu_images` for post-present release!
+        st.tabs[img_i].preview.gpu_image_id = ui.ImageId.external(ui.ExternalSlot { raw: 77u32 })
+        bloodpad.state.reduce(mut st, .CloseTab { idx: img_i })
+        assert st.stale_gpu_images.len() == 1u64
+        assert st.stale_gpu_images[0] == ui.ImageId.external(ui.ExternalSlot { raw: 77u32 })
+    }
+}
+
+test "review fixes: tab-indexed preview toggle, media pan, Full preview guards, links, busy IO retry, and session active_tab" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad-review-fixes")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let root = tmp.path().clone()
+        let cfg_dir = std.path.join(root, "cfg")
+
+        // 1. ToggleMarkdownPreviewForTab toggles background tab without disturbing active_tab
+        let st = bloodpad.state.state_with_tab("main.blood", "", bloodpad.buffer.TextBuffer.from_str("fn main() {}\n"))
+        let md_path = std.path.join(root, "README.md")
+        let md_text = "# Overview\n\nSee ![Logo](logo.png) and [Details](#details-section).\n\n## Details Section\n\nTarget paragraph.\n"
+        std.sys.Fs.write(md_path, std.bytes.of_str(md_text))?
+        bloodpad.state.reduce(mut st, .OpenFileLoaded {
+            title: "README.md"
+            path: md_path.clone()
+            buf: bloodpad.buffer.TextBuffer.from_str(md_text)
+        })
+        bloodpad.state.reduce(mut st, .SelectTab { idx: 0u64 })
+        assert st.active_tab == 0u64
+        assert st.tabs[1].preview.preview_layout is .Off
+        bloodpad.state.reduce(mut st, .ToggleMarkdownPreviewForTab { idx: 1u64 })
+        assert st.active_tab == 0u64
+        assert st.tabs[1].preview.preview_layout is .Split
+        assert st.tabs[1].preview.md_doc.is_some()
+        assert st.tabs[0].preview.preview_layout is .Off
+
+        // 2. Busy pending_io does NOT permanently drop inline image loading for that revision
+        bloodpad.state.reduce(mut st, .SelectTab { idx: 1u64 })
+        st.pending_io = .RefreshWorkspace
+        st.tabs[1].preview.md_inline_loaded_rev = 18446744073709551615u64
+        bloodpad.state.sync_active_markdown_preview(mut st)
+        assert st.tabs[1].preview.md_inline_loaded_rev != st.tabs[1].buf.rev
+        assert st.pending_io is .RefreshWorkspace
+        st.pending_io = .None
+        bloodpad.state.sync_active_markdown_preview(mut st)
+        assert st.tabs[1].preview.md_inline_loaded_rev == st.tabs[1].buf.rev
+        assert st.pending_io is .LoadMarkdownInlineImages { .. }
+        st.pending_io = .None
+
+        // 3. Full preview mode gates Find, GoToLine, IncrementalSearch, ScopeInspector, SplitView, and text edits
+        bloodpad.state.reduce(mut st, .SetPreviewLayout { layout: .Full })
+        let bytes_before = st.tabs[1].buf.total_bytes
+        bloodpad.state.reduce(mut st, .InsertText { text: "blocked" })
+        assert st.tabs[1].buf.total_bytes == bytes_before
+        bloodpad.state.reduce(mut st, .OpenFind { with_replace: false })
+        assert !st.find_open
+        bloodpad.state.reduce(mut st, .OpenGoToLine)
+        assert st.modal is .None
+        bloodpad.state.reduce(mut st, .OpenIncrementalSearch)
+        assert !st.inc_search_open
+        bloodpad.state.reduce(mut st, .OpenScopeInspector)
+        assert st.modal is .None
+        bloodpad.state.reduce(mut st, .ToggleSplitView)
+        assert !st.split_open
+
+        // 4. OpenMarkdownLink handles #anchor, relative#fragment, and ../ traversal cleanly
+        bloodpad.state.reduce(mut st, .OpenMarkdownLink { href: "#details-section" })
+        let (anchor_ln, _) = st.tabs[1].buf.offset_to_line_col(st.tabs[1].cursor)
+        assert anchor_ln == 4u64
+        bloodpad.state.reduce(mut st, .OpenMarkdownLink { href: "docs/guide.md#install" })
+        assert st.pending_io is .OpenSpecificPath { .. }
+        if st.pending_io is .OpenSpecificPath { path } {
+            assert path.ends_with("guide.md")
+            assert !path.contains("#")
+        }
+        st.pending_io = .None
+        bloodpad.state.reduce(mut st, .OpenMarkdownLink { href: "../outside.md" })
+        assert st.pending_io is .None
+        assert st.status_toast.contains("outside document folder")
+
+        // 5. Media pan clamping (zero dead zone) + zoom-out re-clamp + reset on Fit/100% + ConvertEncoding guard
+        let px = Vec.filled<u8>(16u64 * 16u64 * 4u64, 150u8)
+        let img_png = image.png_encode(image.Image { w: 16u32, h: 16u32, pixels: move px })?
+        let img_path = std.path.join(root, "vanish.png")
+        std.sys.Fs.write(img_path, img_png)?
+        let dec = bloodpad.preview.decode_raster_file(img_path, 4096u32)
+        // Use a large natural resolution (1600x1200) so 200% zoom overflows the 1380x860 viewport cleanly
+        dec.meta.src_w = 1600u32
+        dec.meta.src_h = 1200u32
+        bloodpad.state.reduce(mut st, .OpenMediaLoaded {
+            title: "vanish.png"
+            path: img_path.clone()
+            meta: move dec.meta
+            rgba: move dec.texture
+            replace_active: false
+        })
+        let img_idx = st.active_tab
+        bloodpad.state.reduce(mut st, .PreviewZoomIn) // 125%
+        bloodpad.state.reduce(mut st, .PreviewZoomIn) // 150%
+        bloodpad.state.reduce(mut st, .PreviewZoomIn) // 200% (3200x2400)
+        bloodpad.state.reduce(mut st, .PreviewPan { dx: -80.0, dy: 40.0 })
+        assert st.tabs[img_idx].preview.preview_pan_x == -80.0
+        assert st.tabs[img_idx].preview.preview_pan_y == 40.0
+        bloodpad.state.reduce(mut st, .PreviewPanStart)
+        bloodpad.state.reduce(mut st, .PreviewPanDrag { dx: 30.0, dy: -10.0 })
+        assert st.tabs[img_idx].preview.preview_pan_x == -50.0
+        assert st.tabs[img_idx].preview.preview_pan_y == 30.0
+        // Panning far past the edge clamps tightly to max_pan with ZERO dead zone!
+        let (pw_cur, ph_cur) = bloodpad.state.active_media_pane_size(st)
+        let (mx, my) = bloodpad.state.media_preview_max_pan(st.tabs[img_idx], pw_cur, ph_cur)
+        assert mx > 200.0 && my > 200.0
+        bloodpad.state.reduce(mut st, .PreviewPan { dx: 9000.0, dy: -9000.0 })
+        assert st.tabs[img_idx].preview.preview_pan_x == mx
+        assert st.tabs[img_idx].preview.preview_pan_y == 0.0 - my
+        // Reversing immediately moves off the edge (zero overshoot dead travel!)
+        bloodpad.state.reduce(mut st, .PreviewPan { dx: -25.0, dy: 25.0 })
+        assert st.tabs[img_idx].preview.preview_pan_x < mx - 20.0
+        assert st.tabs[img_idx].preview.preview_pan_y > (0.0 - my) + 20.0
+        // Zooming out re-clamps pan to the smaller zoom's drawable range (and 0 once it fits!)
+        bloodpad.state.reduce(mut st, .PreviewZoomOut) // 150%
+        bloodpad.state.reduce(mut st, .PreviewZoomOut) // 125%
+        bloodpad.state.reduce(mut st, .PreviewZoomOut) // 100%
+        bloodpad.state.reduce(mut st, .PreviewZoomOut) // 75%
+        bloodpad.state.reduce(mut st, .PreviewZoomOut) // 67%
+        bloodpad.state.reduce(mut st, .PreviewZoomOut) // 50% (800x600 fits completely -> pan clamps to 0!)
+        assert st.tabs[img_idx].preview.preview_pan_x == 0.0
+        assert st.tabs[img_idx].preview.preview_pan_y == 0.0
+        bloodpad.state.reduce(mut st, .PreviewZoomFit)
+        assert st.tabs[img_idx].preview.preview_pan_x == 0.0
+        assert st.tabs[img_idx].preview.preview_pan_y == 0.0
+        bloodpad.state.reduce(mut st, .ConvertEncoding { enc: .Utf16Le })
+        assert !st.tabs[img_idx].buf.dirty
+
+        // 6. Session restore adjusts active_tab when an earlier missing image tab is skipped AND schedules MD inline images
+        let s2 = bloodpad.state.initial_state()
+        s2.tabs.clear()
+        let dec2 = bloodpad.preview.decode_raster_file(img_path, 4096u32)
+        bloodpad.state.reduce(mut s2, .OpenMediaLoaded {
+            title: "vanish.png"
+            path: img_path.clone()
+            meta: move dec2.meta
+            rgba: move dec2.texture
+            replace_active: false
+        })
+        bloodpad.state.reduce(mut s2, .OpenFileLoaded {
+            title: "README.md"
+            path: md_path.clone()
+            buf: bloodpad.buffer.TextBuffer.from_str(md_text)
+        })
+        bloodpad.state.reduce(mut s2, .SetPreviewLayout { layout: .Split })
+        assert s2.active_tab == 1u64
+        assert bloodpad.config.save_session_to_dir(s2, cfg_dir)
+        // Delete the first tab's image file so session restore must skip index 0
+        std.sys.Fs.remove(img_path)?
+        let restored = bloodpad.state.initial_state()
+        assert bloodpad.config.restore_session_from_dir(mut restored, cfg_dir)
+        assert restored.tabs.len() == 1u64
+        assert restored.active_tab == 0u64
+        assert restored.tabs[0].title == "README.md"
+        assert restored.tabs[0].preview.preview_layout is .Split
+        assert restored.pending_io is .LoadMarkdownInlineImages { .. }
+
+        // 7. R2 fix: tab in .Full preview losing previewability (rename / grammar change / Save As) resets to .Off & stays editable!
+        let r2 = bloodpad.state.state_with_tab("notes.md", md_path, bloodpad.buffer.TextBuffer.from_str("# Title\n\nBody\n"))
+        bloodpad.state.reduce(mut r2, .SetPreviewLayout { layout: .Full })
+        assert r2.tabs[0].preview.preview_layout is .Full
+        assert !bloodpad.state.is_source_visible(r2)
+        // Rename file from notes.md -> notes.txt
+        let txt_path = std.path.join(root, "notes.txt")
+        bloodpad.state.reduce(mut r2, .FileRenamed { idx: 0u64, path: txt_path.clone(), title: "notes.txt" })
+        assert r2.tabs[0].preview.preview_layout is .Off
+        assert bloodpad.state.is_source_visible(r2)
+        let b0 = r2.tabs[0].buf.total_bytes
+        bloodpad.state.reduce(mut r2, .InsertText { text: "edited!" })
+        assert r2.tabs[0].buf.total_bytes == b0 + 7u64
+        bloodpad.state.reduce(mut r2, .OpenFind { with_replace: false })
+        assert r2.find_open
+
+        // Grammar change from Markdown -> Plain Text on an untitled tab in .Full preview also resets to .Off & allows editing!
+        let r2g = bloodpad.state.state_with_tab("untitled-1.txt", "", bloodpad.buffer.TextBuffer.from_str("# Scratch\n"))
+        let md_g = bloodpad.textmate.detect_grammar_index(r2g.grammars.view_of(), "x.md")
+        let plain_g = r2g.grammars.len() - 1u64
+        bloodpad.state.reduce(mut r2g, .SelectGrammar { idx: md_g })
+        bloodpad.state.reduce(mut r2g, .SetPreviewLayout { layout: .Full })
+        assert r2g.tabs[0].preview.preview_layout is .Full
+        bloodpad.state.reduce(mut r2g, .SelectGrammar { idx: plain_g })
+        assert r2g.tabs[0].preview.preview_layout is .Off
+        assert bloodpad.state.is_source_visible(r2g)
+        let gb0 = r2g.tabs[0].buf.total_bytes
+        bloodpad.state.reduce(mut r2g, .InsertText { text: "ok" })
+        assert r2g.tabs[0].buf.total_bytes == gb0 + 2u64
+        bloodpad.state.reduce(mut r2g, .OpenFind { with_replace: false })
+        assert r2g.find_open
+
+        // Save As from notes.md (.Full preview) -> notes_saved.txt also resets to .Off & allows editing!
+        let r2s = bloodpad.state.state_with_tab("notes.md", md_path, bloodpad.buffer.TextBuffer.from_str("# SaveAs\n"))
+        bloodpad.state.reduce(mut r2s, .SetPreviewLayout { layout: .Full })
+        assert r2s.tabs[0].preview.preview_layout is .Full
+        bloodpad.state.reduce(mut r2s, .FileSaved { path: std.path.join(root, "notes_saved.txt"), title: "notes_saved.txt" })
+        assert r2s.tabs[0].preview.preview_layout is .Off
+        assert bloodpad.state.is_source_visible(r2s)
+        let sb0 = r2s.tabs[0].buf.total_bytes
+        bloodpad.state.reduce(mut r2s, .InsertText { text: "hi" })
+        assert r2s.tabs[0].buf.total_bytes == sb0 + 2u64
+
+        // 8. R2 fix: editing a Markdown tab whose local image is already cached does NOT re-queue LoadMarkdownInlineImages!
+        let r2i = bloodpad.state.state_with_tab("README.md", md_path, bloodpad.buffer.TextBuffer.from_str(md_text))
+        bloodpad.state.reduce(mut r2i, .SetPreviewLayout { layout: .Split })
+        assert r2i.pending_io is .LoadMarkdownInlineImages { .. }
+        r2i.pending_io = .None
+        // Simulate the image having finished loading into `md_inline_images`
+        bloodpad.state.reduce(mut r2i, .MarkdownInlineImageLoaded {
+            tab_id: r2i.tabs[0].id
+            dest: "logo.png"
+            tex: .Some(bloodpad.preview.PendingTexture { w: 4u32, h: 4u32, rgba: Vec.filled<u8>(64u64, 255u8) })
+        })
+        // Typing in the Markdown editor updates buf.rev, but sync must NOT re-queue LoadMarkdownInlineImages for `logo.png`!
+        bloodpad.state.reduce(mut r2i, .InsertText { text: "typing " })
+        bloodpad.state.sync_active_markdown_preview(mut r2i)
+        assert r2i.pending_io is .None
+        assert r2i.tabs[0].preview.md_inline_loaded_rev == r2i.tabs[0].buf.rev
+        assert r2i.tabs[0].preview.md_inline_images.len() == 1u64
+        // Typing a brand-new image link queues ONLY the newly added destination (`extra.png`), not `logo.png`!
+        bloodpad.state.reduce(mut r2i, .InsertText { text: "\n![Extra](extra.png)\n" })
+        bloodpad.state.sync_active_markdown_preview(mut r2i)
+        assert r2i.pending_io is .LoadMarkdownInlineImages { .. }
+        if r2i.pending_io is .LoadMarkdownInlineImages { rel_paths, .. } {
+            assert rel_paths.len() == 1u64
+            assert rel_paths[0] == "extra.png"
+        }
+
+        // 9. R3 fix: ReloadLoaded on an unedited Markdown tab (buf.rev == 0 -> 0) invalidates stale md_doc and reloads new local_images!
+        let r3 = bloodpad.state.state_with_tab("README.md", md_path, bloodpad.buffer.TextBuffer.from_str("# V1\n\n![A](old.png)\n"))
+        assert r3.tabs[0].buf.rev == 0u64
+        bloodpad.state.reduce(mut r3, .SetPreviewLayout { layout: .Split })
+        r3.pending_io = .None
+        if r3.tabs[0].preview.md_doc is .Some(d0) {
+            assert d0.local_images.len() == 1u64 && d0.local_images[0] == "old.png"
+        } else {
+            assert false
+        }
+        // Dispatch ReloadLoaded with a fresh rev==0 TextBuffer referencing `new.png`
+        let fresh_buf = bloodpad.buffer.TextBuffer.from_str("# V2\n\n![B](new.png)\n")
+        assert fresh_buf.rev == 0u64
+        bloodpad.state.reduce(mut r3, .ReloadLoaded { buf: move fresh_buf })
+        if r3.tabs[0].preview.md_doc is .Some(d1) {
+            assert d1.local_images.len() == 1u64 && d1.local_images[0] == "new.png"
+        } else {
+            assert false
+        }
+        assert r3.pending_io is .LoadMarkdownInlineImages { .. }
+        if r3.pending_io is .LoadMarkdownInlineImages { rel_paths, .. } {
+            assert rel_paths.len() == 1u64 && rel_paths[0] == "new.png"
+        }
+        r3.pending_io = .None
+
+        // 10. R3 fix: Failed inline images are retried on Save / SelectTab / SetPreviewLayout (not sticky forever),
+        // while plain typing does NOT spam disk IO for failed entries!
+        bloodpad.state.reduce(mut r3, .MarkdownInlineImageLoaded {
+            tab_id: r3.tabs[0].id
+            dest: "new.png"
+            tex: .None
+        })
+        assert r3.tabs[0].preview.md_inline_images.len() == 1u64
+        assert r3.tabs[0].preview.md_inline_images[0].failed
+        // Plain typing does not re-queue failed image
+        bloodpad.state.reduce(mut r3, .InsertText { text: "more text" })
+        bloodpad.state.sync_active_markdown_preview(mut r3)
+        assert r3.pending_io is .None
+        // Saving retries failed image cleanly
+        bloodpad.state.reduce(mut r3, .FileSaved { path: md_path.clone(), title: "README.md" })
+        assert r3.pending_io is .LoadMarkdownInlineImages { .. }
+        if r3.pending_io is .LoadMarkdownInlineImages { rel_paths, .. } {
+            assert rel_paths.len() == 1u64 && rel_paths[0] == "new.png"
+        }
+        r3.pending_io = .None
+
+        // 11. R3 nit: Renaming a Markdown tab to .svg clears stale md_doc and md_inline_images!
+        r3.tabs[0].preview.md_inline_images.push(bloodpad.model.MdInlineTexture {
+            dest: "old.png"
+            gpu_image_id: ui.ImageId.external(ui.ExternalSlot { raw: 99u32 })
+        })
+        bloodpad.state.reduce(mut r3, .FileRenamed { idx: 0u64, path: std.path.join(root, "diagram.svg"), title: "diagram.svg" })
+        assert r3.tabs[0].preview.kind is .Svg
+        assert r3.tabs[0].preview.md_doc.is_none()
+        assert r3.tabs[0].preview.md_inline_images.is_empty()
+        assert !r3.stale_gpu_images.is_empty()
+    }
+}

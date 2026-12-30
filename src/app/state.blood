@@ -50,6 +50,303 @@ pub fn basename_of(path: str) -> str {
     path.clone()
 }
 
+/// Returns `true` when `tab` is a Markdown document (`.md`/`.markdown`/`.mdx` or `text.html.markdown` grammar).
+pub fn is_markdown_tab(tab: bloodpad.model.TabDoc, grammars: [bloodpad.textmate.TmGrammar]) -> bool {
+    if tab.preview.kind is .Image || tab.preview.kind is .Svg { return false }
+    let scope = if tab.grammar_idx < grammars.len() { grammars[tab.grammar_idx].scope_name.clone() } else { "" }
+    bloodpad.preview.is_markdown_tab_info(tab.title, tab.path, scope)
+}
+
+/// Returns `true` when `tab` supports rich preview toggling (Markdown or SVG).
+pub fn can_preview_tab(tab: bloodpad.model.TabDoc, grammars: [bloodpad.textmate.TmGrammar]) -> bool {
+    (tab.preview.kind is .Svg) || is_markdown_tab(tab, grammars)
+}
+
+/// Returns `true` when `tab` is currently rendering a raster image or SVG media canvas.
+pub fn is_media_preview_active(tab: bloodpad.model.TabDoc) -> bool {
+    (tab.preview.kind is .Image) || ((tab.preview.kind is .Svg) && !(tab.preview.preview_layout is .Off))
+}
+
+/// Returns `true` when `tab` is currently hiding its source editor behind a full-tab preview
+/// (either a binary `Image` tab or a previewable Markdown/SVG tab in `.Full` layout).
+pub fn is_full_preview_tab(tab: bloodpad.model.TabDoc, grammars: [bloodpad.textmate.TmGrammar]) -> bool {
+    (tab.preview.kind is .Image) || (can_preview_tab(tab, grammars) && (tab.preview.preview_layout is .Full))
+}
+
+/// Returns `true` when the active tab has a visible editable text editor surface
+/// (i.e. a non-image tab that is NOT currently in `.Full` preview mode hiding its source pane).
+pub fn is_source_visible(s: bloodpad.model.EditorState) -> bool {
+    if s.tabs.is_empty() || s.active_tab >= s.tabs.len() { return false }
+    !is_full_preview_tab(s.tabs[s.active_tab], s.grammars.view_of())
+}
+
+/// Reconciles `tab.preview` after a rename, Save As, or grammar change:
+/// updates `TabKind.Svg` <-> `TabKind.Text` when path/title changes, and resets `preview_layout`
+/// to `.Off` (releasing cached preview textures) whenever the tab is no longer previewable.
+pub fn reconcile_tab_preview_after_identity_change(
+    mut stale: Vec<ui.ImageId>,
+    mut tab: bloodpad.model.TabDoc,
+    grammars: [bloodpad.textmate.TmGrammar],
+) {
+    if tab.preview.kind is .Image { return }
+    let now_svg = bloodpad.preview.is_svg_path(tab.title) || bloodpad.preview.is_svg_path(tab.path)
+    if (tab.preview.kind is .Svg) && !now_svg {
+        tab.preview.kind = .Text
+        if !tab.preview.gpu_image_id.is_none() {
+            stale.push(tab.preview.gpu_image_id)
+            tab.preview.gpu_image_id = ui.ImageId.none()
+        }
+        tab.preview.pending_rgba = .None
+        tab.preview.media_meta = .None
+        tab.preview.svg_raster_zoom_pct = 0u64
+        tab.preview.svg_raster_rev = 18446744073709551615u64
+    } else if (tab.preview.kind is .Text) && now_svg {
+        tab.preview.kind = .Svg
+        tab.preview.md_doc = .None
+        tab.preview.md_inline_loaded_rev = 18446744073709551615u64
+        queue_tab_gpu_images_for_release(mut stale, mut tab)
+    }
+    if !can_preview_tab(tab, grammars) && !(tab.preview.preview_layout is .Off) {
+        tab.preview.preview_layout = .Off
+        tab.preview.md_doc = .None
+        tab.preview.md_inline_loaded_rev = 18446744073709551615u64
+        queue_tab_gpu_images_for_release(mut stale, mut tab)
+    }
+}
+
+/// Invalidates cached Markdown preview AST and inline images when a tab's buffer is swapped
+/// (reload, clean auto-reload, or tail reload) so `doc.rev == 0 == new_buf.rev` never stays stale.
+pub fn invalidate_tab_markdown_preview(
+    mut stale: Vec<ui.ImageId>,
+    mut tab: bloodpad.model.TabDoc,
+) {
+    tab.preview.md_doc = .None
+    tab.preview.md_inline_loaded_rev = 18446744073709551615u64
+    queue_tab_gpu_images_for_release(mut stale, mut tab)
+}
+
+/// Drops previously failed inline image cache entries on `tab` and resets `md_inline_loaded_rev`
+/// when any were dropped so saving, switching tabs, or toggling preview cleanly retries newly created files.
+pub fn clear_failed_md_inline_images(mut tab: bloodpad.model.TabDoc) -> bool {
+    let has_failed = for i in 0u64..tab.preview.md_inline_images.len() {
+        if tab.preview.md_inline_images[i].failed { break true }
+    } else {
+        false
+    }
+    if !has_failed { return false }
+    let old_imgs = std.mem.replace(mut tab.preview.md_inline_images, [])
+    let kept: Vec<bloodpad.model.MdInlineTexture> = []
+    let rev_old: Vec<bloodpad.model.MdInlineTexture> = []
+    while !old_imgs.is_empty() {
+        let item = old_imgs.pop() catch { NotFound => break }
+        rev_old.push(move item)
+    }
+    while !rev_old.is_empty() {
+        let item = rev_old.pop() catch { NotFound => break }
+        if !item.failed {
+            kept.push(move item)
+        }
+    }
+    tab.preview.md_inline_images = move kept
+    tab.preview.md_inline_loaded_rev = 18446744073709551615u64
+    true
+}
+
+/// Computes the drawable media preview pane dimensions `(pane_w, pane_h)` for the active tab.
+pub fn active_media_pane_size(s: bloodpad.model.EditorState) -> (f32, f32) {
+    if s.active_tab >= s.tabs.len() { return (280.0, 280.0) }
+    let tab = s.tabs[s.active_tab]
+    let ws_w: f32 = if s.workspace.open && !s.workspace.root_path.is_empty() { s.workspace_w + 5.0 } else { 0.0 }
+    let out_w: f32 = if s.outline_open && !(tab.preview.kind is .Image) { s.outline_w + 5.0 } else { 0.0 }
+    let body_w: f32 = if s.viewport_w > ws_w + out_w + 160.0 { s.viewport_w - ws_w - out_w } else { 280.0 }
+    let body_h: f32 = if s.viewport_h > 110.0 { s.viewport_h - 104.0 } else { 280.0 }
+    if tab.preview.preview_layout is .Split {
+        let avail = if body_w > 260.0 { body_w - 5.0 } else { 260.0 }
+        let right_w = avail * (1.0 - s.split_ratio)
+        (if right_w > 220.0 { right_w } else { 220.0 }, body_h)
+    } else {
+        (body_w, body_h)
+    }
+}
+
+/// Computes the exact maximum horizontal and vertical pan offsets `(max_pan_x, max_pan_y)`
+/// for a media preview pane of size `(pane_w, pane_h)`. Shared by both the view and the reducer
+/// so pan state stays clamped to the true drawable range with zero dead zone.
+pub fn media_preview_max_pan(
+    tab: bloodpad.model.TabDoc,
+    pane_w: f32,
+    pane_h: f32,
+) -> (f32, f32) {
+    if tab.preview.preview_fit { return (0.0, 0.0) }
+    let (src_w, src_h) = match tab.preview.media_meta {
+        .Some(m) => (m.src_w, m.src_h)
+        .None => (0u32, 0u32)
+    }
+    let nat_w: f32 = if src_w > 0u32 { src_w.to_f32() } else { 320.0 }
+    let nat_h: f32 = if src_h > 0u32 { src_h.to_f32() } else { 240.0 }
+    let avail_w = if pane_w > 64.0 { pane_w - 48.0 } else { 240.0 }
+    let avail_h = if pane_h > 96.0 { pane_h - 82.0 } else { 200.0 }
+    let scale: f32 = (tab.preview.preview_zoom_pct.to_f32()) / 100.0
+    let disp_w = if nat_w * scale < 16.0 { 16.0 } else { nat_w * scale }
+    let disp_h = if nat_h * scale < 16.0 { 16.0 } else { nat_h * scale }
+    let mx: f32 = if disp_w > avail_w { (disp_w - avail_w) * 0.5 + 32.0 } else { 0.0 }
+    let my: f32 = if disp_h > avail_h { (disp_h - avail_h) * 0.5 + 32.0 } else { 0.0 }
+    (mx, my)
+}
+
+/// Clamps the active tab's `preview_pan_x`/`preview_pan_y` to its exact drawable range.
+pub fn clamp_active_media_pan(mut s: bloodpad.model.EditorState) {
+    if s.active_tab >= s.tabs.len() { return }
+    let idx = s.active_tab
+    if !is_media_preview_active(s.tabs[idx]) { return }
+    let (pw, ph) = active_media_pane_size(s)
+    let (mx, my) = media_preview_max_pan(s.tabs[idx], pw, ph)
+    let px = s.tabs[idx].preview.preview_pan_x
+    let py = s.tabs[idx].preview.preview_pan_y
+    s.tabs[idx].preview.preview_pan_x = if px < (0.0 - mx) { 0.0 - mx } else if px > mx { mx } else { px }
+    s.tabs[idx].preview.preview_pan_y = if py < (0.0 - my) { 0.0 - my } else if py > my { my } else { py }
+}
+
+/// Returns `true` when at least one open tab is a text/SVG tab (not `TabKind.Image`).
+pub fn has_any_text_tab(s: bloodpad.model.EditorState) -> bool {
+    for ti in 0u64..s.tabs.len() {
+        if !(s.tabs[ti].preview.kind is .Image) {
+            return true
+        }
+    }
+    false
+}
+
+/// Releases any `md_inline_images` on `tab` whose `dest` is not present in `keep_rels`.
+priv fn prune_stale_md_inline_images(
+    mut stale: Vec<ui.ImageId>,
+    mut tab: bloodpad.model.TabDoc,
+    keep_rels: [str],
+) {
+    if tab.preview.md_inline_images.is_empty() { return }
+    let old_imgs = std.mem.replace(mut tab.preview.md_inline_images, [])
+    let kept: Vec<bloodpad.model.MdInlineTexture> = []
+    let rev_old: Vec<bloodpad.model.MdInlineTexture> = []
+    while !old_imgs.is_empty() {
+        let item = old_imgs.pop() catch { NotFound => break }
+        rev_old.push(move item)
+    }
+    while !rev_old.is_empty() {
+        let item = rev_old.pop() catch { NotFound => break }
+        let want = for ki in 0u64..keep_rels.len() {
+            if keep_rels[ki] == item.dest { break true }
+        } else {
+            false
+        }
+        if want {
+            kept.push(move item)
+        } else {
+            if !item.gpu_image_id.is_none() {
+                stale.push(item.gpu_image_id)
+            }
+        }
+    }
+    tab.preview.md_inline_images = move kept
+}
+
+/// Enqueues any live `ui.ImageId` handles held by `tab` into `s.stale_gpu_images` for safe post-present release.
+pub fn queue_tab_gpu_images_for_release(
+    mut stale: Vec<ui.ImageId>,
+    mut tab: bloodpad.model.TabDoc,
+) {
+    if !tab.preview.gpu_image_id.is_none() {
+        stale.push(tab.preview.gpu_image_id)
+        tab.preview.gpu_image_id = ui.ImageId.none()
+    }
+    tab.preview.pending_rgba = .None
+    for i in 0u64..tab.preview.md_inline_images.len() {
+        if !tab.preview.md_inline_images[i].gpu_image_id.is_none() {
+            stale.push(tab.preview.md_inline_images[i].gpu_image_id)
+            tab.preview.md_inline_images[i].gpu_image_id = ui.ImageId.none()
+        }
+        tab.preview.md_inline_images[i].pending_rgba = .None
+    }
+    tab.preview.md_inline_images.clear()
+}
+
+/// Refreshes the cached `MdDoc` for `tab` if its Markdown preview is visible and its buffer revision changed.
+pub fn refresh_markdown_preview_if_needed(
+    mut tab: bloodpad.model.TabDoc,
+    grammars: [bloodpad.textmate.TmGrammar],
+) -> bool {
+    if !is_markdown_tab(tab, grammars) || (tab.preview.preview_layout is .Off) {
+        return false
+    }
+    let up_to_date = match tab.preview.md_doc {
+        .Some(doc) => doc.rev == tab.buf.rev
+        .None => false
+    }
+    if up_to_date { return false }
+    let doc = bloodpad.preview.parse_markdown_doc(
+        tab.buf,
+        grammars,
+        bloodpad.preview.MAX_PREVIEW_MARKDOWN_BYTES,
+    )
+    tab.preview.md_doc = .Some(move doc)
+    true
+}
+
+/// Refreshes the active tab's Markdown preview when visible (and schedules local inline images if needed).
+pub fn sync_active_markdown_preview(mut s: bloodpad.model.EditorState) {
+    if s.active_tab >= s.tabs.len() { return }
+    let idx = s.active_tab
+    let _ = refresh_markdown_preview_if_needed(mut s.tabs[idx], s.grammars.view_of())
+    if !is_markdown_tab(s.tabs[idx], s.grammars.view_of()) || (s.tabs[idx].preview.preview_layout is .Off) {
+        return
+    }
+    let tab_rev = s.tabs[idx].buf.rev
+    if s.tabs[idx].preview.md_inline_loaded_rev == tab_rev { return }
+    let tab_path = s.tabs[idx].path.clone()
+    let rels: Vec<str> = match s.tabs[idx].preview.md_doc {
+        .Some(doc) => doc.local_images.clone()
+        .None => []
+    }
+    if tab_path.is_empty() || rels.is_empty() {
+        let empty_keep: Vec<str> = []
+        prune_stale_md_inline_images(mut s.stale_gpu_images, mut s.tabs[idx], empty_keep.view_of())
+        s.tabs[idx].preview.md_inline_loaded_rev = tab_rev
+        return
+    }
+    let base_opt: Option<str> = try { .Some(std.path.parent(tab_path)?) } catch { NotFound => .None }
+    let .Some(base_dir) = base_opt else {
+        s.tabs[idx].preview.md_inline_loaded_rev = tab_rev
+        return
+    }
+    // Prune any cached inline images no longer referenced in the document.
+    prune_stale_md_inline_images(mut s.stale_gpu_images, mut s.tabs[idx], rels.view_of())
+    // Only queue destinations not already cached in `md_inline_images` so keystrokes do not
+    // re-read and re-decode already-loaded local PNGs/SVGs on every edit.
+    let missing_rels: Vec<str> = []
+    for ri in 0u64..rels.len() {
+        let want_dest = rels[ri]
+        let already_cached = for ii in 0u64..s.tabs[idx].preview.md_inline_images.len() {
+            if s.tabs[idx].preview.md_inline_images[ii].dest == want_dest { break true }
+        } else {
+            false
+        }
+        if !already_cached {
+            missing_rels.push(want_dest.clone())
+        }
+    }
+    if missing_rels.is_empty() {
+        s.tabs[idx].preview.md_inline_loaded_rev = tab_rev
+        return
+    }
+    if s.pending_io is .None {
+        s.tabs[idx].preview.md_inline_loaded_rev = tab_rev
+        s.pending_io = .LoadMarkdownInlineImages {
+            tab_id: s.tabs[idx].id
+            base_dir
+            rel_paths: move missing_rels
+        }
+    }
+}
+
 /// Constructs a new `TabDoc` from a title, optional file path, buffer, and grammar index.
 pub fn make_tab(
     id: u64,
@@ -639,11 +936,30 @@ pub fn sync_diff_live_state(mut s: bloodpad.model.EditorState) {
 /// and refreshing an open `.Saved` Diff View when `idx == s.active_tab`).
 priv fn apply_tab_saved(mut s: bloodpad.model.EditorState, idx: u64, path: str, title: str) {
     if idx >= s.tabs.len() { return }
+    let title_changed = s.tabs[idx].title != title
+    let was_unsaved = s.tabs[idx].path.is_empty()
     push_recent_file(mut s, path)
     s.tabs[idx].path = path.clone()
     s.tabs[idx].title = title.clone()
     s.tabs[idx].buf.dirty = false
     s.tabs[idx].git.gutter_rev = 18446744073709551615u64
+    if title_changed && !(s.tabs[idx].preview.kind is .Image) {
+        if s.settings.auto_detect_grammar {
+            s.tabs[idx].grammar_idx = bloodpad.textmate.detect_grammar_index(s.grammars.view_of(), title)
+            s.tabs[idx].hl_valid = false
+        }
+        reconcile_tab_preview_after_identity_change(mut s.stale_gpu_images, mut s.tabs[idx], s.grammars.view_of())
+        if idx == s.active_tab {
+            refresh_active_highlights(mut s)
+        }
+    }
+    if idx == s.active_tab && is_markdown_tab(s.tabs[idx], s.grammars.view_of()) && !(s.tabs[idx].preview.preview_layout is .Off) {
+        let cleared_failed = clear_failed_md_inline_images(mut s.tabs[idx])
+        if was_unsaved || cleared_failed {
+            s.tabs[idx].preview.md_inline_loaded_rev = 18446744073709551615u64
+            sync_active_markdown_preview(mut s)
+        }
+    }
     if idx == s.active_tab && diff_is_active(s) && (s.diff_doc.target is .Saved) {
         if !s.tabs[idx].buf.is_paged() && s.tabs[idx].buf.total_bytes <= bloodpad.diff_git.DIFF_MAX_BYTES {
             s.diff_doc.base_bytes = s.tabs[idx].buf.read_range_cached(0u64, s.tabs[idx].buf.total_bytes)
@@ -696,6 +1012,13 @@ priv fn rebuild_active_diff_doc(mut s: bloodpad.model.EditorState) {
 pub fn refresh_active_highlights(mut s: bloodpad.model.EditorState) {
     if s.tabs.len() == 0u64 || s.active_tab >= s.tabs.len() { return }
     let idx = s.active_tab
+    if s.tabs[idx].preview.kind is .Image {
+        s.tabs[idx].hl_lines.clear()
+        s.tabs[idx].hl_valid = true
+        s.tabs[idx].cursor_scope = "image.preview"
+        if s.workspace.open { rebuild_workspace_rows(mut s) }
+        return
+    }
     sync_tab_folds(mut s.tabs[idx], s.grammars.view_of())
     sync_tab_gutter_diff(mut s.tabs[idx], s.settings.show_git_gutter)
     let want_count = s.viewport_rows + 8u64
@@ -913,6 +1236,13 @@ pub fn refresh_active_highlights(mut s: bloodpad.model.EditorState) {
     }
     if s.workspace.open {
         rebuild_workspace_rows(mut s)
+    }
+    if is_markdown_tab(s.tabs[idx], s.grammars.view_of()) && !(s.tabs[idx].preview.preview_layout is .Off) {
+        // Re-parse immediately for small docs (<64 KiB) or initial parse; large edited docs (>=64 KiB)
+        // are debounced (~80 ms) by the runtime tick loop so typing stays responsive at 60+ FPS.
+        if s.tabs[idx].buf.total_bytes < 65_536u64 || s.tabs[idx].preview.md_doc.is_none() {
+            let _ = refresh_markdown_preview_if_needed(mut s.tabs[idx], s.grammars.view_of())
+        }
     }
 }
 
@@ -1354,7 +1684,7 @@ priv fn push_recent_file(mut s: bloodpad.model.EditorState, path: str) {
 
 /// Saves a lightweight snapshot of a closing tab for `Reopen Closed Tab (Cmd+Shift+T)`.
 priv fn remember_closed_tab(mut s: bloodpad.model.EditorState, tab: bloodpad.model.TabDoc) {
-    let content = if !tab.buf.is_paged() && tab.buf.total_bytes <= 262_144u64 {
+    let content = if !(tab.preview.kind is .Image) && !tab.buf.is_paged() && tab.buf.total_bytes <= 262_144u64 {
         let raw = tab.buf.read_range_cached(0u64, tab.buf.total_bytes)
         raw.into_str_lossy()
     } else {
@@ -1397,7 +1727,7 @@ priv fn next_untitled_title(tabs: [bloodpad.model.TabDoc]) -> str {
 
 /// Returns `true` when `tab` is an already-empty, unmodified untitled scratchpad tab.
 priv fn is_empty_clean_untitled(tab: bloodpad.model.TabDoc) -> bool {
-    tab.path.is_empty() && !tab.buf.dirty && tab.buf.total_bytes == 0u64
+    !(tab.preview.kind is .Image) && tab.path.is_empty() && !tab.buf.dirty && tab.buf.total_bytes == 0u64
 }
 
 /// Polls one file-backed tab for external disk changes or incremental Live Tail (`tail -f`) appends.
@@ -1469,6 +1799,11 @@ pub fn poll_tab_external_and_tail(
                 if s.tabs[idx].buf.is_paged() {
                     s.tabs[idx].needs_prefetch = true
                 }
+                if s.tabs[idx].preview.kind is .Svg {
+                    s.tabs[idx].preview.svg_raster_rev = 18446744073709551615u64
+                } else if is_markdown_tab(s.tabs[idx], s.grammars.view_of()) {
+                    invalidate_tab_markdown_preview(mut s.stale_gpu_images, mut s.tabs[idx])
+                }
                 if idx == s.active_tab {
                     sync_host_buffers(mut s)
                     refresh_active_highlights(mut s)
@@ -1495,6 +1830,19 @@ pub fn poll_tab_external_and_tail(
         }
         s.tabs[idx].disk_stamp = cur
         if !s.tabs[idx].buf.dirty && s.settings.auto_reload_external {
+            if s.tabs[idx].preview.kind is .Image {
+                let dec = bloodpad.preview.decode_raster_file(path, bloodpad.preview.MAX_PREVIEW_TEX_EDGE)
+                if !s.tabs[idx].preview.gpu_image_id.is_none() {
+                    s.stale_gpu_images.push(s.tabs[idx].preview.gpu_image_id)
+                    s.tabs[idx].preview.gpu_image_id = ui.ImageId.none()
+                }
+                s.tabs[idx].preview.media_meta = .Some(move dec.meta)
+                s.tabs[idx].preview.pending_rgba = move dec.texture
+                s.tabs[idx].preview.gpu_image_rev += 1u64
+                s.tabs[idx].external_changed = false
+                s.status_toast = "Auto-reloaded ${s.tabs[idx].title} (changed on disk)"
+                return true
+            }
             let opened: Option<bloodpad.buffer.TextBuffer> = try {
                 .Some(bloodpad.buffer.TextBuffer.open_file_with_threshold(path, threshold)?)
             } catch {
@@ -1511,6 +1859,11 @@ pub fn poll_tab_external_and_tail(
                 s.tabs[idx].external_changed = false
                 s.tabs[idx].needs_prefetch = is_pg
                 s.tabs[idx].hl_valid = false
+                if s.tabs[idx].preview.kind is .Svg {
+                    s.tabs[idx].preview.svg_raster_rev = 18446744073709551615u64
+                } else if is_markdown_tab(s.tabs[idx], s.grammars.view_of()) {
+                    invalidate_tab_markdown_preview(mut s.stale_gpu_images, mut s.tabs[idx])
+                }
                 if idx == s.active_tab {
                     sync_host_buffers(mut s)
                     refresh_active_highlights(mut s)

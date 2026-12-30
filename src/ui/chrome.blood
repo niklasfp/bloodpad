@@ -264,16 +264,36 @@ priv fn draw_tab_bar(
                 })
                 let close_txt_st = v.style(ui.Style { font: font_medium(11.0), color: .Some(p.muted), text_trim: .Cap })
                 let eff_chars = if s.tabs[ti].buf.is_paged() && tab_max_chars > 9u64 { tab_max_chars - 4u64 } else { tab_max_chars }
+                let tab_badge_lbl = if s.tabs[ti].preview.kind is .Image {
+                    "IMG"
+                } else if s.tabs[ti].preview.kind is .Svg {
+                    "SVG"
+                } else if bloodpad.state.is_markdown_tab(s.tabs[ti], s.grammars.view_of()) && !(s.tabs[ti].preview.preview_layout is .Off) {
+                    "MD"
+                } else {
+                    ""
+                }
+                let badge_chars = if !tab_badge_lbl.is_empty() && eff_chars > 9u64 { eff_chars - 4u64 } else { eff_chars }
 
                 v.row("tab_$ti", ui.Box { w: .Fill, max_w: 196.0, min_w: 56.0, h: .Fixed { pt: 28.0 }, justify: .SpaceBetween, gap: 5.0, align: .Center, style: tab_st }) { mut v =>
                     v.on_click(.SelectTab { idx: ti })
                     v.row("tabl_$ti", ui.Box { w: .Fill, h: .Fill, gap: 5.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-                        if s.tabs[ti].buf.dirty {
+                        if s.tabs[ti].buf.dirty && !(s.tabs[ti].preview.kind is .Image) {
                             v.text("dirty_$ti", "●", dirty_st)
                         }
-                        v.text_box("title_$ti", ui.tokens.fit(s.tabs[ti].title, eff_chars, .Middle), .Hug, .Fixed { pt: 15.0 }, title_st)
+                        v.text_box("title_$ti", ui.tokens.fit(s.tabs[ti].title, badge_chars, .Middle), .Hug, .Fixed { pt: 15.0 }, title_st)
                         if s.tabs[ti].buf.is_paged() && tab_max_chars >= 10u64 {
                             v.text("pg_$ti", "64K", paged_st)
+                        } else if !tab_badge_lbl.is_empty() && tab_max_chars >= 10u64 {
+                            let b_col = if s.tabs[ti].preview.kind is .Image { p.accent } else if s.tabs[ti].preview.kind is .Svg { p.syn_type } else { p.syn_heading }
+                            let b_st = v.style(ui.Style {
+                                bg: .Some(b_col.with_alpha(0.16))
+                                radius: 3.0
+                                pad: ui.Insets.xy(4.0, 0.5)
+                            })
+                            v.row("tbadge_$ti", ui.Box { w: .Hug, h: .Hug, align: .Center, style: b_st }) { mut v =>
+                                v.text("tbt_$ti", tab_badge_lbl, v.style(ui.Style { font: font_mono(8.5), color: .Some(b_col), text_trim: .Cap }))
+                            }
                         }
                     }
                     v.row("close_$ti", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 18.0 }, justify: .Center, align: .Center, style: close_st }) { mut v =>
@@ -513,16 +533,24 @@ priv fn draw_menu_overlay(
     let smk = os_shift_mod()
     let ok = os_opt()
     let has_doc = !s.tabs.is_empty() && s.active_tab < s.tabs.len()
+    let is_image_doc = has_doc && (s.tabs[s.active_tab].preview.kind is .Image)
+    let is_text_doc = has_doc && !is_image_doc
+    let source_visible = bloodpad.state.is_source_visible(s)
+    let any_text_tab = bloodpad.state.has_any_text_tab(s)
+    let is_md_doc = is_text_doc && bloodpad.state.is_markdown_tab(s.tabs[s.active_tab], s.grammars.view_of())
+    let is_svg_doc = is_text_doc && (s.tabs[s.active_tab].preview.kind is .Svg)
+    let can_preview = is_md_doc || is_svg_doc
+    let is_media_preview = has_doc && bloodpad.state.is_media_preview_active(s.tabs[s.active_tab])
     let has_file = has_doc && !s.tabs[s.active_tab].path.is_empty()
-    let is_paged = has_doc && s.tabs[s.active_tab].buf.is_paged()
-    let has_text = has_doc && s.tabs[s.active_tab].buf.total_bytes > 0u64
-    let multi_line = has_doc && s.tabs[s.active_tab].buf.total_lines > 1u64
+    let is_paged = is_text_doc && s.tabs[s.active_tab].buf.is_paged()
+    let has_text = source_visible && s.tabs[s.active_tab].buf.total_bytes > 0u64
+    let multi_line = source_visible && s.tabs[s.active_tab].buf.total_lines > 1u64
     let is_diff = bloodpad.state.diff_is_active(s)
-    let can_save = has_doc && !s.tabs[s.active_tab].read_only
-    let can_edit = can_save && !is_diff
+    let can_save = is_text_doc && !s.tabs[s.active_tab].read_only
+    let can_edit = source_visible && !s.tabs[s.active_tab].read_only && !is_diff
     let can_edit_mem = can_edit && !is_paged
-    let has_sel = active_has_selection(s)
-    let (cur_ln, _) = if has_doc {
+    let has_sel = source_visible && active_has_selection(s)
+    let (cur_ln, _) = if source_visible {
         s.tabs[s.active_tab].buf.offset_to_line_col(s.tabs[s.active_tab].cursor)
     } else {
         (0u64, 0u64)
@@ -531,16 +559,16 @@ priv fn draw_menu_overlay(
     let can_move_dn = can_edit && (cur_ln + 1u64 < s.tabs[s.active_tab].buf.total_lines)
     let has_undo = can_edit && !s.tabs[s.active_tab].buf.undo_stack.is_empty()
     let has_redo = can_edit && !s.tabs[s.active_tab].buf.redo_stack.is_empty()
-    let has_bms = has_doc && !s.tabs[s.active_tab].bookmarks.is_empty()
-    let has_extra = has_doc && !s.tabs[s.active_tab].extra_carets.is_empty()
+    let has_bms = source_visible && !s.tabs[s.active_tab].bookmarks.is_empty()
+    let has_extra = source_visible && !s.tabs[s.active_tab].extra_carets.is_empty()
     let has_pen = for pi in 0u64..s.pens.len() {
         if !s.pens[pi].is_empty() { break true }
     } else {
         false
     }
-    let has_query = has_doc && !s.find_query.is_empty()
+    let has_query = source_visible && !s.find_query.is_empty()
     let has_macro = !s.macro_last_lua.is_empty() && !s.macro_recording
-    let can_fold = has_doc && s.settings.code_folding
+    let can_fold = source_visible && s.settings.code_folding
     let has_folds = can_fold && !s.tabs[s.active_tab].fold_ranges.is_empty()
     let has_folded = can_fold && !s.tabs[s.active_tab].folded_starts.is_empty()
     v.col("menu_overlay", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .Start, style: layer_st }) { mut v =>
@@ -568,13 +596,13 @@ priv fn draw_menu_overlay(
                     }
                     draw_menu_divider(mut v, p, "mf_d1")
                     draw_menu_item_when(mut v, p, "mf_save", "Save", "${mk}S", false, can_save, .RequestSave)
-                    draw_menu_item_when(mut v, p, "mf_saveas", "Save As…", "${smk}S", false, has_doc, .RequestSaveAs)
-                    draw_menu_item_when(mut v, p, "mf_saveall", "Save All", "", false, has_doc, .RequestSaveAll)
+                    draw_menu_item_when(mut v, p, "mf_saveas", "Save As…", "${smk}S", false, is_text_doc, .RequestSaveAs)
+                    draw_menu_item_when(mut v, p, "mf_saveall", "Save All", "", false, any_text_tab, .RequestSaveAll)
                     draw_menu_item_when(mut v, p, "mf_reload", "Reload from Disk", "", false, has_file, .RequestReload)
                     draw_menu_item_when(mut v, p, "mf_rename", "Rename File…", "", false, has_doc, .OpenRenameFile { idx: s.active_tab })
                     draw_menu_item(mut v, p, "mf_ws_open", "Open Folder as Workspace…", "", false, .RequestOpenWorkspaceFolder)
                     draw_menu_item_when(mut v, p, "mf_trash", "Move to Trash", "", false, has_file, .RequestTrashTab { idx: s.active_tab })
-                    draw_menu_item_when(mut v, p, "mf_summary", "Document Summary…", "", false, has_doc, .OpenDocumentSummary)
+                    draw_menu_item_when(mut v, p, "mf_summary", "Document Summary…", "", false, is_text_doc, .OpenDocumentSummary)
                     draw_menu_item_when(mut v, p, "mf_reveal", os_reveal_label(), "", false, has_file, .RequestRevealInFinder)
                     draw_menu_divider(mut v, p, "mf_d2")
                     draw_menu_item(mut v, p, "mf_discard_sess", "Discard Session & Start Fresh", "", false, .RequestDiscardSession)
@@ -594,7 +622,7 @@ priv fn draw_menu_overlay(
                     draw_menu_item_when(mut v, p, "me_redo", "Redo", "${smk}Z", false, has_redo, .Redo)
                     draw_menu_divider(mut v, p, "me_d1")
                     draw_menu_item_when(mut v, p, "me_cut", "Cut", "${mk}X", false, can_edit && has_sel, .RequestCut)
-                    draw_menu_item_when(mut v, p, "me_copy", "Copy", "${mk}C", false, has_doc && has_sel, .RequestCopy)
+                    draw_menu_item_when(mut v, p, "me_copy", "Copy", "${mk}C", false, source_visible && has_sel, .RequestCopy)
                     draw_menu_item_when(mut v, p, "me_paste", "Paste", "${mk}V", false, can_edit, .RequestPaste)
                     draw_menu_divider(mut v, p, "me_d2")
                     draw_menu_item_when(mut v, p, "me_dup", "Duplicate Line", "${mk}D", false, can_edit, .DuplicateLine)
@@ -622,12 +650,12 @@ priv fn draw_menu_overlay(
                     draw_menu_item_when(mut v, p, "me_title", "Title Case", "", false, can_edit_mem && has_sel, .TransformCase { op: .Title })
                     draw_menu_item_when(mut v, p, "me_inv", "Invert Case", "", false, can_edit_mem && has_sel, .TransformCase { op: .Invert })
                     draw_menu_divider(mut v, p, "me_d4")
-                    let cur_eol: bloodpad.buffer.EolMode = if has_doc { s.tabs[s.active_tab].buf.eol } else { .Lf }
-                    draw_menu_item_when(mut v, p, "me_lf", "Convert EOL to LF (Unix)", "", has_doc && (cur_eol is .Lf), can_edit_mem, .SetEol { eol: .Lf })
-                    draw_menu_item_when(mut v, p, "me_crlf", "Convert EOL to CRLF (Win)", "", has_doc && (cur_eol is .CrLf), can_edit_mem, .SetEol { eol: .CrLf })
-                    let ro_menu = has_doc && s.tabs[s.active_tab].read_only
-                    draw_menu_item_when(mut v, p, "me_ro", "Read-Only Lock", "", ro_menu, has_doc, .ToggleReadOnly)
-                    draw_menu_item_when(mut v, p, "me_enc", "Encoding…", "", false, has_doc, .OpenEncodingPicker)
+                    let cur_eol: bloodpad.buffer.EolMode = if is_text_doc { s.tabs[s.active_tab].buf.eol } else { .Lf }
+                    draw_menu_item_when(mut v, p, "me_lf", "Convert EOL to LF (Unix)", "", is_text_doc && (cur_eol is .Lf), can_edit_mem, .SetEol { eol: .Lf })
+                    draw_menu_item_when(mut v, p, "me_crlf", "Convert EOL to CRLF (Win)", "", is_text_doc && (cur_eol is .CrLf), can_edit_mem, .SetEol { eol: .CrLf })
+                    let ro_menu = is_text_doc && s.tabs[s.active_tab].read_only
+                    draw_menu_item_when(mut v, p, "me_ro", "Read-Only Lock", "", ro_menu, is_text_doc, .ToggleReadOnly)
+                    draw_menu_item_when(mut v, p, "me_enc", "Encoding…", "", false, is_text_doc, .OpenEncodingPicker)
                     draw_menu_divider(mut v, p, "me_dmacro")
                     draw_menu_item_when(mut v, p, "me_mrec", if s.macro_recording { "Stop Recording Macro (Lua)" } else { "Start Recording Macro (Lua)" }, "${smk}R", s.macro_recording, s.macro_recording || can_edit_mem, .ToggleMacroRecording)
                     draw_menu_item_when(mut v, p, "me_mplay", "Playback Last Macro", "${smk}P", false, can_edit_mem && has_macro, .PlayLastMacro)
@@ -638,19 +666,19 @@ priv fn draw_menu_overlay(
                 }
                 .Selection => {
                     draw_menu_item_when(mut v, p, "ms_all", "Select All", "${mk}A", false, has_text, .SelectAll)
-                    draw_menu_item_when(mut v, p, "ms_line", "Select Current Line", "${mk}L", false, has_doc, .SelectLine)
-                    draw_menu_item_when(mut v, p, "ms_word", "Expand Selection to Word", "", false, has_doc, .ExpandSelectionToWord)
-                    draw_menu_item_when(mut v, p, "ms_next_occ", "Select Next Occurrence", "${mk}D", false, has_doc, .SelectNextOccurrence)
+                    draw_menu_item_when(mut v, p, "ms_line", "Select Current Line", "${mk}L", false, source_visible, .SelectLine)
+                    draw_menu_item_when(mut v, p, "ms_word", "Expand Selection to Word", "", false, source_visible, .ExpandSelectionToWord)
+                    draw_menu_item_when(mut v, p, "ms_next_occ", "Select Next Occurrence", "${mk}D", false, source_visible, .SelectNextOccurrence)
                     draw_menu_item_when(mut v, p, "ms_clr_mc", "Clear Extra Carets", "Esc", false, has_extra, .ClearExtraCarets)
                     draw_menu_divider(mut v, p, "ms_d1")
-                    draw_menu_item_when(mut v, p, "ms_lhome", "Select to Line Start", "${smk}←", false, has_doc, .MoveLineHome { extend: true })
-                    draw_menu_item_when(mut v, p, "ms_lend", "Select to Line End", "${smk}→", false, has_doc, .MoveLineEnd { extend: true })
-                    draw_menu_item_when(mut v, p, "ms_dstart", "Select to Start of File", "${smk}↑", false, has_doc, .MoveDocStart { extend: true })
-                    draw_menu_item_when(mut v, p, "ms_dend", "Select to End of File", "${smk}↓", false, has_doc, .MoveDocEnd { extend: true })
+                    draw_menu_item_when(mut v, p, "ms_lhome", "Select to Line Start", "${smk}←", false, source_visible, .MoveLineHome { extend: true })
+                    draw_menu_item_when(mut v, p, "ms_lend", "Select to Line End", "${smk}→", false, source_visible, .MoveLineEnd { extend: true })
+                    draw_menu_item_when(mut v, p, "ms_dstart", "Select to Start of File", "${smk}↑", false, source_visible, .MoveDocStart { extend: true })
+                    draw_menu_item_when(mut v, p, "ms_dend", "Select to End of File", "${smk}↓", false, source_visible, .MoveDocEnd { extend: true })
                     draw_menu_divider(mut v, p, "ms_d2")
-                    draw_menu_item_when(mut v, p, "ms_br", "Jump to Matching Bracket", "${mk}M", false, has_doc, .JumpToMatchingBracket)
+                    draw_menu_item_when(mut v, p, "ms_br", "Jump to Matching Bracket", "${mk}M", false, source_visible, .JumpToMatchingBracket)
                     draw_menu_divider(mut v, p, "ms_d3")
-                    draw_menu_item_when(mut v, p, "ms_bm", "Toggle Bookmark", "${mk}F2", false, has_doc, .ToggleBookmarkAtCursor)
+                    draw_menu_item_when(mut v, p, "ms_bm", "Toggle Bookmark", "${mk}F2", false, source_visible, .ToggleBookmarkAtCursor)
                     draw_menu_item_when(mut v, p, "ms_bmn", "Next Bookmark", "F2", false, has_bms, .NextBookmark)
                     draw_menu_item_when(mut v, p, "ms_bmp", "Previous Bookmark", "Shift+F2", false, has_bms, .PrevBookmark)
                     draw_menu_item_when(mut v, p, "ms_bmc", "Clear All Bookmarks", "", false, has_bms, .ClearBookmarks)
@@ -658,37 +686,52 @@ priv fn draw_menu_overlay(
                     draw_menu_item_when(mut v, p, "ms_bmct", "Cut Bookmarked Lines", "", false, can_edit_mem && has_bms, .CutBookmarkedLines)
                     draw_menu_item_when(mut v, p, "ms_bmrm", "Remove Bookmarked Lines", "", false, can_edit_mem && has_bms, .RemoveBookmarkedLines)
                     draw_menu_item_when(mut v, p, "ms_bmru", "Remove Unmarked Lines", "", false, can_edit_mem && has_bms, .RemoveUnmarkedLines)
-                    draw_menu_item_when(mut v, p, "ms_bminv", "Invert Bookmarks", "", false, has_doc, .InvertBookmarks)
+                    draw_menu_item_when(mut v, p, "ms_bminv", "Invert Bookmarks", "", false, source_visible, .InvertBookmarks)
                     draw_menu_divider(mut v, p, "ms_d4")
-                    draw_menu_item_when(mut v, p, "ms_p1", "Mark Token — Pen 1 (Amber)", "${mk}1", s.pens.len() > 0u64 && !s.pens[0].is_empty(), has_doc, .MarkPenAtCursor { pen: 0u64 })
-                    draw_menu_item_when(mut v, p, "ms_p2", "Mark Token — Pen 2 (Coral)", "${mk}2", s.pens.len() > 1u64 && !s.pens[1].is_empty(), has_doc, .MarkPenAtCursor { pen: 1u64 })
-                    draw_menu_item_when(mut v, p, "ms_p3", "Mark Token — Pen 3 (Sky)", "${mk}3", s.pens.len() > 2u64 && !s.pens[2].is_empty(), has_doc, .MarkPenAtCursor { pen: 2u64 })
-                    draw_menu_item_when(mut v, p, "ms_p4", "Mark Token — Pen 4 (Mint)", "${mk}4", s.pens.len() > 3u64 && !s.pens[3].is_empty(), has_doc, .MarkPenAtCursor { pen: 3u64 })
-                    draw_menu_item_when(mut v, p, "ms_p5", "Mark Token — Pen 5 (Violet)", "${mk}5", s.pens.len() > 4u64 && !s.pens[4].is_empty(), has_doc, .MarkPenAtCursor { pen: 4u64 })
-                    draw_menu_item_when(mut v, p, "ms_pc", "Clear All Highlighter Pens", "", false, has_doc && has_pen, .ClearAllPens)
+                    draw_menu_item_when(mut v, p, "ms_p1", "Mark Token — Pen 1 (Amber)", "${mk}1", s.pens.len() > 0u64 && !s.pens[0].is_empty(), source_visible, .MarkPenAtCursor { pen: 0u64 })
+                    draw_menu_item_when(mut v, p, "ms_p2", "Mark Token — Pen 2 (Coral)", "${mk}2", s.pens.len() > 1u64 && !s.pens[1].is_empty(), source_visible, .MarkPenAtCursor { pen: 1u64 })
+                    draw_menu_item_when(mut v, p, "ms_p3", "Mark Token — Pen 3 (Sky)", "${mk}3", s.pens.len() > 2u64 && !s.pens[2].is_empty(), source_visible, .MarkPenAtCursor { pen: 2u64 })
+                    draw_menu_item_when(mut v, p, "ms_p4", "Mark Token — Pen 4 (Mint)", "${mk}4", s.pens.len() > 3u64 && !s.pens[3].is_empty(), source_visible, .MarkPenAtCursor { pen: 3u64 })
+                    draw_menu_item_when(mut v, p, "ms_p5", "Mark Token — Pen 5 (Violet)", "${mk}5", s.pens.len() > 4u64 && !s.pens[4].is_empty(), source_visible, .MarkPenAtCursor { pen: 4u64 })
+                    draw_menu_item_when(mut v, p, "ms_pc", "Clear All Highlighter Pens", "", false, source_visible && has_pen, .ClearAllPens)
                 }
                 .Search => {
-                    draw_menu_item_when(mut v, p, "mr_find", "Find…", "${mk}F", s.find_open && !s.replace_open && (s.find_scope is .ActiveTab), has_doc, .OpenFind { with_replace: false })
-                    draw_menu_item_when(mut v, p, "mr_repl", "Replace…", "${mk}H", s.find_open && s.replace_open, has_doc, .OpenFind { with_replace: true })
-                    draw_menu_item_when(mut v, p, "mr_tabs", "Find in All Open Tabs…", "${smk}F", s.find_open && (s.find_scope is .OpenTabs), has_doc, .OpenFindInTabs)
+                    draw_menu_item_when(mut v, p, "mr_find", "Find…", "${mk}F", s.find_open && !s.replace_open && (s.find_scope is .ActiveTab), source_visible, .OpenFind { with_replace: false })
+                    draw_menu_item_when(mut v, p, "mr_repl", "Replace…", "${mk}H", s.find_open && s.replace_open, source_visible, .OpenFind { with_replace: true })
+                    draw_menu_item_when(mut v, p, "mr_tabs", "Find in All Open Tabs…", "${smk}F", s.find_open && (s.find_scope is .OpenTabs), source_visible, .OpenFindInTabs)
                     draw_menu_item(mut v, p, "mr_files", "Find in Files…", "", s.find_open && (s.find_scope is .InFiles), .OpenFindInFiles)
-                    draw_menu_item_when(mut v, p, "mr_inc", "Incremental Search", if std.os.macos() { "⌃⌥I" } else { "Ctrl+Alt+I" }, s.inc_search_open, has_doc, .OpenIncrementalSearch)
+                    draw_menu_item_when(mut v, p, "mr_inc", "Incremental Search", if std.os.macos() { "⌃⌥I" } else { "Ctrl+Alt+I" }, s.inc_search_open, source_visible, .OpenIncrementalSearch)
                     draw_menu_item_when(mut v, p, "mr_next", "Find Next", "", false, has_query, .FindNext)
                     draw_menu_item_when(mut v, p, "mr_prev", "Find Previous", "", false, has_query, .FindPrev)
                     draw_menu_item_when(mut v, p, "mr_mark", "Bookmark All Matching Lines", "", false, has_query, .BookmarkAllMatches)
                     draw_menu_item(mut v, p, "mr_draw", "Search Results Drawer", "", s.search_drawer_open, .ToggleSearchDrawer)
                     draw_menu_divider(mut v, p, "mr_d1")
-                    draw_menu_item_when(mut v, p, "mr_goto", "Go to Line…", "${mk}G", false, has_doc, .OpenGoToLine)
+                    draw_menu_item_when(mut v, p, "mr_goto", "Go to Line…", "${mk}G", false, source_visible, .OpenGoToLine)
                     draw_menu_divider(mut v, p, "mr_d2")
-                    draw_menu_item_when(mut v, p, "mr_case", "Match Case (Aa)", "", s.find_opts.case_sensitive, has_doc, .ToggleFindCase)
-                    draw_menu_item_when(mut v, p, "mr_word", "Whole Word (\\b)", "", s.find_opts.whole_word, has_doc, .ToggleFindWholeWord)
-                    draw_menu_item_when(mut v, p, "mr_ext", "Extended (\\n \\r \\t \\xNN)", "", s.find_opts.use_extended, has_doc, .ToggleFindExtended)
-                    draw_menu_item_when(mut v, p, "mr_re", "Regular Expression (.*)", "", s.find_opts.use_regex, has_doc, .ToggleFindRegex)
+                    draw_menu_item_when(mut v, p, "mr_case", "Match Case (Aa)", "", s.find_opts.case_sensitive, source_visible, .ToggleFindCase)
+                    draw_menu_item_when(mut v, p, "mr_word", "Whole Word (\\b)", "", s.find_opts.whole_word, source_visible, .ToggleFindWholeWord)
+                    draw_menu_item_when(mut v, p, "mr_ext", "Extended (\\n \\r \\t \\xNN)", "", s.find_opts.use_extended, source_visible, .ToggleFindExtended)
+                    draw_menu_item_when(mut v, p, "mr_re", "Regular Expression (.*)", "", s.find_opts.use_regex, source_visible, .ToggleFindRegex)
                 }
                 .View => {
                     draw_menu_item(mut v, p, "mv_pal", "Command Palette…", "${mk}K", false, .OpenCommandPalette)
                     draw_menu_item(mut v, p, "mv_wsbar", "Workspace Sidebar", "${mk}B", s.workspace.open, .ToggleWorkspaceSidebar)
-                    draw_menu_item_when(mut v, p, "mv_outline", "Symbol Outline", "${smk}O", s.outline_open, has_doc, .ToggleOutlineSidebar)
+                    draw_menu_item_when(mut v, p, "mv_outline", "Symbol Outline", "${smk}O", s.outline_open, is_text_doc, .ToggleOutlineSidebar)
+                    if can_preview || is_media_preview {
+                        draw_menu_divider(mut v, p, "mv_dprev")
+                        if can_preview {
+                            let p_open = !(s.tabs[s.active_tab].preview.preview_layout is .Off)
+                            let p_full = s.tabs[s.active_tab].preview.preview_layout is .Full
+                            draw_menu_item(mut v, p, "mv_prev_tog", "Toggle Markdown / SVG Preview", "${smk}V", p_open, .ToggleMarkdownPreview)
+                            draw_menu_item(mut v, p, "mv_prev_full", "Preview: Full View", "", p_full, .SetPreviewLayout { layout: .Full })
+                        }
+                        if is_media_preview {
+                            let p_fit = s.tabs[s.active_tab].preview.preview_fit
+                            draw_menu_item(mut v, p, "mv_prev_fit", "Preview: Fit to Window", "", p_fit, .PreviewZoomFit)
+                            draw_menu_item(mut v, p, "mv_prev_100", "Preview: Actual Size (100%)", "", false, .PreviewZoomReset)
+                            draw_menu_item(mut v, p, "mv_prev_bg", "Preview: Cycle Background", "", false, .CyclePreviewBackdrop)
+                        }
+                    }
                     draw_menu_divider(mut v, p, "mv_d0")
                     draw_menu_item(mut v, p, "mv_wrap", "Word Wrap", "", s.word_wrap, .ToggleWordWrap)
                     draw_menu_item(mut v, p, "mv_ws", "Show Whitespace & EOL", "", s.show_whitespace, .ToggleWhitespace)
@@ -696,40 +739,49 @@ priv fn draw_menu_overlay(
                     draw_menu_item(mut v, p, "mv_ln", "Show Line Numbers", "", s.settings.show_line_numbers, .ToggleShowLineNumbers)
                     draw_menu_item(mut v, p, "mv_hl", "Highlight Current Line", "", s.settings.highlight_current_line, .ToggleHighlightCurrentLine)
                     draw_menu_item(mut v, p, "mv_sb", "Show Status Bar", "", s.settings.show_status_bar, .ToggleShowStatusBar)
-                    let tail_m_on = has_doc && s.tabs[s.active_tab].tail_mode
-                    draw_menu_item_when(mut v, p, "mv_tail", "Monitoring (Tail -f)", "", tail_m_on, has_file, .ToggleTailMode)
+                    if has_file && is_text_doc {
+                        draw_menu_item(mut v, p, "mv_tail", "Monitoring (Tail -f)", "", s.tabs[s.active_tab].tail_mode, .ToggleTailMode)
+                    }
                     draw_menu_divider(mut v, p, "mv_ddiff")
-                    let can_diff_saved = has_doc && has_file && !is_paged && s.tabs[s.active_tab].buf.total_bytes <= bloodpad.diff_git.DIFF_MAX_BYTES
+                    let can_diff_saved = is_text_doc && has_file && !is_paged && s.tabs[s.active_tab].buf.total_bytes <= bloodpad.diff_git.DIFF_MAX_BYTES
                     let can_diff_git = can_diff_saved && s.tabs[s.active_tab].git.in_repo && s.tabs[s.active_tab].git.has_head_blob
-                    let can_hunk_nav = (is_diff && !s.diff_doc.hunk_row_starts.is_empty()) || (!is_diff && has_doc && !s.tabs[s.active_tab].git.gutter_spans.is_empty())
+                    let can_hunk_nav = (is_diff && !s.diff_doc.hunk_row_starts.is_empty()) || (!is_diff && is_text_doc && !s.tabs[s.active_tab].git.gutter_spans.is_empty())
                     let can_copy_patch = is_diff && !s.diff_doc.is_binary && !s.diff_doc.too_large && s.diff_doc.has_exact_diff
                     draw_menu_item_when(mut v, p, "mv_diff_sav", "Compare with Saved", if std.os.macos() { "⌥⌘D" } else { "Ctrl+Alt+D" }, is_diff && (s.diff_doc.target is .Saved), can_diff_saved, .RequestCompareSaved)
                     draw_menu_item_when(mut v, p, "mv_diff_git", "Compare with Git HEAD", if std.os.macos() { "⌥⇧⌘D" } else { "Ctrl+Alt+Shift+D" }, is_diff && (s.diff_doc.target is .GitHead), can_diff_git, .RequestCompareGitHead)
-                    draw_menu_item_when(mut v, p, "mv_diff_nh", "Next Change Hunk", "F7", false, can_hunk_nav, .NextDiffHunk)
-                    draw_menu_item_when(mut v, p, "mv_diff_ph", "Previous Change Hunk", "Shift+F7", false, can_hunk_nav, .PrevDiffHunk)
-                    draw_menu_item_when(mut v, p, "mv_diff_lay", "Diff: Inline Unified Layout", "", s.diff_layout is .Inline, is_diff, .ToggleDiffLayout)
-                    draw_menu_item_when(mut v, p, "mv_diff_ws", "Diff: Ignore Whitespace", "", s.diff_ignore_ws, is_diff, .ToggleDiffIgnoreWs)
-                    draw_menu_item_when(mut v, p, "mv_diff_chg", "Diff: Changes Only", "", s.diff_changes_only, is_diff, .ToggleDiffChangesOnly)
-                    draw_menu_item_when(mut v, p, "mv_diff_cp", "Copy Unified Diff Patch", "", false, can_copy_patch, .CopyUnifiedDiffPatch)
-                    draw_menu_item_when(mut v, p, "mv_diff_cls", "Close Diff View", "Esc", false, is_diff, .CloseDiffView)
+                    if can_hunk_nav {
+                        draw_menu_item(mut v, p, "mv_diff_nh", "Next Change Hunk", "F7", false, .NextDiffHunk)
+                        draw_menu_item(mut v, p, "mv_diff_ph", "Previous Change Hunk", "Shift+F7", false, .PrevDiffHunk)
+                    }
+                    if is_diff {
+                        draw_menu_item(mut v, p, "mv_diff_lay", "Diff: Inline Unified Layout", "", s.diff_layout is .Inline, .ToggleDiffLayout)
+                        draw_menu_item(mut v, p, "mv_diff_ws", "Diff: Ignore Whitespace", "", s.diff_ignore_ws, .ToggleDiffIgnoreWs)
+                        draw_menu_item(mut v, p, "mv_diff_chg", "Diff: Changes Only", "", s.diff_changes_only, .ToggleDiffChangesOnly)
+                        draw_menu_item_when(mut v, p, "mv_diff_cp", "Copy Unified Diff Patch", "", false, can_copy_patch, .CopyUnifiedDiffPatch)
+                        draw_menu_item(mut v, p, "mv_diff_cls", "Close Diff View", "Esc", false, .CloseDiffView)
+                    }
                     draw_menu_item(mut v, p, "mv_git_gut", "Show Git & Change Gutter", "", s.settings.show_git_gutter, .ToggleGitGutter)
-                    draw_menu_divider(mut v, p, "mv_dsplit")
-                    draw_menu_item_when(mut v, p, "mv_split", "Toggle Side-by-Side Split View", "${mk}\\", s.split_open, has_doc, .ToggleSplitView)
-                    draw_menu_item_when(mut v, p, "mv_sclone", "Clone Tab to Right Split", "", false, has_doc, .CloneTabToSplit { idx: s.active_tab })
-                    draw_menu_item_when(mut v, p, "mv_ssv", "Split: Sync Vertical Scroll", "", s.split_sync_v, has_doc && s.split_open, .ToggleSplitSyncV)
-                    draw_menu_item_when(mut v, p, "mv_ssh", "Split: Sync Horizontal Scroll", "", s.split_sync_h, has_doc && s.split_open, .ToggleSplitSyncH)
-                    draw_menu_divider(mut v, p, "mv_dfold")
-                    draw_menu_item_when(mut v, p, "mv_ftog", "Toggle Fold at Line", "${smk}[", false, can_fold, .ToggleFoldAtCursor)
-                    draw_menu_item_when(mut v, p, "mv_fall", "Fold All", "", false, has_folds, .FoldAll)
-                    draw_menu_item_when(mut v, p, "mv_ufall", "Unfold All", "", false, has_folded, .UnfoldAll)
-                    draw_menu_item_when(mut v, p, "mv_fl1", "Fold Level 1", "", false, has_folds, .FoldLevel { level: 1u64 })
-                    draw_menu_item_when(mut v, p, "mv_fl2", "Fold Level 2", "", false, has_folds, .FoldLevel { level: 2u64 })
+                    if source_visible && !is_diff {
+                        draw_menu_divider(mut v, p, "mv_dsplit")
+                        draw_menu_item(mut v, p, "mv_split", "Toggle Side-by-Side Split View", "${mk}\\", s.split_open, .ToggleSplitView)
+                        draw_menu_item(mut v, p, "mv_sclone", "Clone Tab to Right Split", "", false, .CloneTabToSplit { idx: s.active_tab })
+                        if s.split_open {
+                            draw_menu_item(mut v, p, "mv_ssv", "Split: Sync Vertical Scroll", "", s.split_sync_v, .ToggleSplitSyncV)
+                            draw_menu_item(mut v, p, "mv_ssh", "Split: Sync Horizontal Scroll", "", s.split_sync_h, .ToggleSplitSyncH)
+                        }
+                        draw_menu_divider(mut v, p, "mv_dfold")
+                        draw_menu_item_when(mut v, p, "mv_ftog", "Toggle Fold at Line", "${smk}[", false, can_fold, .ToggleFoldAtCursor)
+                        draw_menu_item_when(mut v, p, "mv_fall", "Fold All", "", false, has_folds, .FoldAll)
+                        draw_menu_item_when(mut v, p, "mv_ufall", "Unfold All", "", false, has_folded, .UnfoldAll)
+                        draw_menu_item_when(mut v, p, "mv_fl1", "Fold Level 1", "", false, has_folds, .FoldLevel { level: 1u64 })
+                        draw_menu_item_when(mut v, p, "mv_fl2", "Fold Level 2", "", false, has_folds, .FoldLevel { level: 2u64 })
+                    }
                     draw_menu_divider(mut v, p, "mv_d1")
                     draw_menu_item(mut v, p, "mv_zin", "Zoom In", "${mk}=", false, .ZoomIn)
                     draw_menu_item(mut v, p, "mv_zout", "Zoom Out", "${mk}-", false, .ZoomOut)
                     draw_menu_item(mut v, p, "mv_zrst", "Reset Zoom (13.5 pt)", "${mk}0", false, .ZoomReset)
                     draw_menu_divider(mut v, p, "mv_d2")
-                    draw_menu_item_when(mut v, p, "mv_sc", "Inspect Syntax Scope…", "", false, has_doc, .OpenScopeInspector)
+                    draw_menu_item_when(mut v, p, "mv_sc", "Inspect Syntax Scope…", "", false, source_visible, .OpenScopeInspector)
                     draw_menu_item(mut v, p, "mv_dt", "Developer Tools", if std.os.macos() { "⌥⌘I" } else { "Ctrl+Shift+I" }, s.devtools_open, .ToggleDevTools)
                     draw_menu_item(mut v, p, "mv_th", "Cycle Theme (${s.theme.label()})", "", false, .CycleTheme)
                 }
@@ -742,8 +794,8 @@ priv fn draw_menu_overlay(
                             "ml_g_$gi",
                             s.grammars[gi].name,
                             s.grammars[gi].scope_name,
-                            has_doc && gi == active_g,
-                            has_doc,
+                            is_text_doc && gi == active_g,
+                            is_text_doc,
                             .SelectGrammar { idx: gi },
                         )
                     }
@@ -1390,6 +1442,71 @@ priv fn draw_status_bar(
         return
     }
     let tab = s.tabs[s.active_tab]
+    if tab.preview.kind is .Image {
+        let bar_st = v.style(ui.Style {
+            bg: .Some(p.statusbar_bg)
+            pad: ui.Insets.xy(10.0, 0.0)
+            clip_children: true
+        })
+        let item_st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(p.tab_hover_bg)
+            radius: 4.0
+            pad: ui.Insets.xy(6.0, 3.0)
+        })
+        let txt_st = v.style(ui.Style { font: font_mono(11.0), color: .Some(p.ink_soft) })
+        let accent_st = v.style(ui.Style { font: font_semibold(11.0), color: .Some(p.accent) })
+        let muted_st = v.style(ui.Style { font: font_mono(10.5), color: .Some(p.muted) })
+        let (fmt_s, dims_s, chan_s, size_s) = match tab.preview.media_meta {
+            .Some(m) => {
+                let fl = match m.kind {
+                    .Raster { format, bit_depth, .. } => {
+                        let base = bloodpad.preview.format_label(format)
+                        if bit_depth == 16u8 { "$base 16-bit" } else { base }
+                    }
+                    .Svg { .. } => "SVG"
+                }
+                let cs = match m.kind {
+                    .Raster { color_type, .. } => if m.has_alpha { "$color_type · Alpha" } else { color_type.clone() }
+                    .Svg { .. } => "Vector RGBA"
+                }
+                let ds = if m.src_w > 0u32 && m.src_h > 0u32 { "${m.src_w} × ${m.src_h} px" } else { "Error" }
+                (fl, ds, cs, bloodpad.state.format_byte_size(m.file_bytes))
+            }
+            .None => ("IMAGE", "—", "—", "0 B")
+        }
+        let zoom_s = if tab.preview.preview_fit { "Fit" } else { "${tab.preview.preview_zoom_pct}%" }
+        let zoom_click: bloodpad.model.Msg = if tab.preview.preview_fit { .PreviewZoomReset } else { .PreviewZoomFit }
+        v.rect("sb_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+        v.row("status_bar", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, justify: .SpaceBetween, align: .Center, gap: 8.0, style: bar_st }) { mut v =>
+            v.row("sb_left", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("sb_img_fmt", fmt_s, accent_st)
+                v.text("sb_img_dims", dims_s, txt_st)
+                v.text("sb_img_chan", chan_s, muted_st)
+                if !s.status_toast.is_empty() && s.viewport_w >= 1040.0 {
+                    v.text("sb_toast", ui.tokens.fit(s.status_toast, 42, .Right), muted_st)
+                }
+            }
+            v.row("sb_right", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("sb_img_sz", size_s, txt_st)
+                v.rect("sb_img_d1", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 12.0 }, style: v.style(ui.Style { bg: .Some(p.hairline) }) })
+                v.row("sb_img_bg", ui.Box { w: .Hug, h: .Hug, style: item_st }) { mut v =>
+                    v.on_click(.CyclePreviewBackdrop)
+                    let bg_s = match tab.preview.preview_backdrop {
+                        .Checkerboard => "Grid"
+                        .Dark => "Dark"
+                        .Light => "Light"
+                    }
+                    v.text("sb_img_bgt", bg_s, muted_st)
+                }
+                v.row("sb_img_zoom", ui.Box { w: .Hug, h: .Hug, style: item_st }) { mut v =>
+                    v.on_click(move zoom_click)
+                    v.text("sb_img_zt", zoom_s, accent_st)
+                }
+            }
+        }
+        return
+    }
     let (cur_ln, cur_col) = tab.buf.offset_to_line_col(tab.cursor)
     let (sel_lo, sel_hi) = bloodpad.state.selection_range(tab)
     let sel_bytes = if sel_hi > sel_lo { sel_hi - sel_lo } else { 0u64 }
@@ -1509,8 +1626,29 @@ priv fn draw_status_bar(
             }
         }
 
-        // Right: Interactive quick controls (Live Tail, Whitespace, Zoom, length/lines, Go to Line, EOL, UTF-8, INS/OVR)
+        // Right: Interactive quick controls (Preview pill for MD/SVG, Live Tail, Whitespace, Zoom, length/lines, Go to Line, EOL, UTF-8, INS/OVR)
         v.row("sb_right", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            if bloodpad.state.can_preview_tab(tab, s.grammars.view_of()) {
+                let pv_on = !(tab.preview.preview_layout is .Off)
+                let pv_st = v.style(ui.Style {
+                    bg: .Some(if pv_on { p.accent_soft } else { ui.Color.clear() })
+                    hover_bg: .Some(p.tab_hover_bg)
+                    border_w: if pv_on { 1.0 } else { 0.0 }
+                    border: .Some(if pv_on { p.accent.with_alpha(0.50) } else { ui.Color.clear() })
+                    radius: 4.0
+                    pad: ui.Insets.xy(6.0, 2.0)
+                })
+                let pv_lbl = if pv_on {
+                    if tab.preview.preview_layout is .Full { "Preview: Full" } else { "Preview: Split" }
+                } else {
+                    "Preview"
+                }
+                v.row("sb_preview", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: pv_st }) { mut v =>
+                    v.on_click(.ToggleMarkdownPreview)
+                    sf_icon(mut v, "sb_pv_ic", if tab.preview.kind is .Svg { "square.on.circle" } else { "doc.richtext" }, 11.0, if pv_on { p.accent } else { p.muted })
+                    v.text("sb_pv_t", pv_lbl, v.style(ui.Style { font: font_semibold(10.0), color: .Some(if pv_on { p.accent } else { p.muted }) }))
+                }
+            }
             if !tab.path.is_empty() {
                 let tail_bg = if tab.tail_mode {
                     if tab.tail_pinned { p.accent_soft } else { p.dirty_dot.with_alpha(0.18) }

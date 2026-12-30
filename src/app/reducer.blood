@@ -24,9 +24,14 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
         msg is .SortLinesAsc || msg is .TransformCase || msg is .TransformLines || msg is .CutBookmarkedLines ||
         msg is .RemoveBookmarkedLines || msg is .RemoveUnmarkedLines || msg is .RequestCut || msg is .PasteReceived ||
         msg is .ReplaceCurrent || msg is .ReplaceAll || msg is .Undo || msg is .Redo
-    if is_edit_msg && s.active_tab < s.tabs.len() && s.tabs[s.active_tab].read_only {
-        s.status_toast = "Tab is Read-Only — unlock to edit"
-        return
+    if is_edit_msg && s.active_tab < s.tabs.len() {
+        if is_full_preview_tab(s.tabs[s.active_tab], s.grammars.view_of()) {
+            return
+        }
+        if s.tabs[s.active_tab].read_only {
+            s.status_toast = "Tab is Read-Only — unlock to edit"
+            return
+        }
     }
     let is_diff_blocked_edit = is_edit_msg || msg is .PlayLastMacro || msg is .SubmitRunMacroMultiple ||
         msg is .RunCurrentBufferAsLua || msg is .RunLoadedLuaMacro
@@ -86,13 +91,23 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
             if idx < s.tabs.len() {
                 s.active_tab = idx
                 s.tabs[idx].hl_valid = false
-                if !s.tabs[idx].path.is_empty() && !s.tabs[idx].git.probed && (s.pending_io is .None) {
+                if is_full_preview_tab(s.tabs[idx], s.grammars.view_of()) {
+                    s.find_open = false
+                    s.replace_open = false
+                    s.inc_search_open = false
+                    s.split_open = false
+                } else if can_preview_tab(s.tabs[idx], s.grammars.view_of()) && (s.tabs[idx].preview.preview_layout is .Split) {
+                    s.split_open = false
+                }
+                if !(s.tabs[idx].preview.kind is .Image) && !s.tabs[idx].path.is_empty() && !s.tabs[idx].git.probed && (s.pending_io is .None) {
                     s.pending_io = .RefreshTabGit { tab_idx: idx }
                 }
-                if !s.find_query.is_empty() && s.find_open {
+                if !s.find_query.is_empty() && s.find_open && is_source_visible(s) {
                     recompute_search(mut s)
                 }
                 refresh_active_highlights(mut s)
+                let _ = clear_failed_md_inline_images(mut s.tabs[idx])
+                sync_active_markdown_preview(mut s)
             }
         }
         .CloseTab { idx } => {
@@ -101,6 +116,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
                 if !is_empty_clean_untitled(s.tabs[0]) {
                     remember_closed_tab(mut s, s.tabs[0])
                 }
+                queue_tab_gpu_images_for_release(mut s.stale_gpu_images, mut s.tabs[0])
                 s.tabs.clear()
                 s.active_tab = 0u64
                 s.find_open = false
@@ -123,6 +139,8 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
                 let t = old_tabs.pop() catch { NotFound => break }
                 if cur_i != idx {
                     rev_keep.push(move t)
+                } else {
+                    queue_tab_gpu_images_for_release(mut s.stale_gpu_images, mut t)
                 }
             }
             let next_tabs: Vec<bloodpad.model.TabDoc> = Vec.with_capacity(rev_keep.len())
@@ -149,6 +167,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
                     kept.push(move t)
                 } else {
                     remember_closed_tab(mut s, t)
+                    queue_tab_gpu_images_for_release(mut s.stale_gpu_images, mut t)
                 }
             }
             s.tabs = move kept
@@ -168,6 +187,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
                     kept.push(move t)
                 } else {
                     remember_closed_tab(mut s, t)
+                    queue_tab_gpu_images_for_release(mut s.stale_gpu_images, mut t)
                 }
             }
             s.tabs = move kept
@@ -186,6 +206,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
                 let t = old_tabs.pop() catch { NotFound => break }
                 if cur_i > idx {
                     remember_closed_tab(mut s, t)
+                    queue_tab_gpu_images_for_release(mut s.stale_gpu_images, mut t)
                     closed_n += 1u64
                 } else {
                     rev_keep.push(move t)
@@ -212,6 +233,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
                 if !is_empty_clean_untitled(t) {
                     remember_closed_tab(mut s, t)
                 }
+                queue_tab_gpu_images_for_release(mut s.stale_gpu_images, mut t)
             }
             s.active_tab = 0u64
             s.find_open = false
@@ -280,8 +302,14 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
             s.settings_dirty = true
             s.status_toast = "Cleared recent files"
         }
-        .RequestSave => { s.pending_io = .SaveActiveTab }
-        .RequestSaveAs => { s.pending_io = .SaveActiveTabAs }
+        .RequestSave => {
+            if s.active_tab < s.tabs.len() && (s.tabs[s.active_tab].preview.kind is .Image) { return }
+            s.pending_io = .SaveActiveTab
+        }
+        .RequestSaveAs => {
+            if s.active_tab < s.tabs.len() && (s.tabs[s.active_tab].preview.kind is .Image) { return }
+            s.pending_io = .SaveActiveTabAs
+        }
         .RequestSaveAll => { s.pending_io = .SaveAllTabs }
         .RequestReload => { s.pending_io = .ReloadActiveTab }
         .RequestReloadTab { idx } => {
@@ -323,6 +351,9 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
             s.open_menu = .None
             s.ctx_menu = .None
             s.modal = .None
+            for ti in 0u64..s.tabs.len() {
+                queue_tab_gpu_images_for_release(mut s.stale_gpu_images, mut s.tabs[ti])
+            }
             let id = s.next_tab_id
             s.next_tab_id += 1u64
             let plain_g = if s.grammars.len() > 0u64 { s.grammars.len() - 1u64 } else { 0u64 }
@@ -350,10 +381,32 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
             let mode_tag = if buf.is_paged() { "PAGED 64K" } else { "RAM" }
             let sz = format_byte_size(buf.total_bytes)
             let lines_s = format_u64_commas(buf.total_lines)
+            let is_svg = bloodpad.preview.is_svg_path(title) || bloodpad.preview.is_svg_path(path)
             let tab = make_tab(id, title, path, move buf, g_idx)
+            if is_svg {
+                tab.preview.kind = .Svg
+                tab.preview.preview_layout = .Full
+                tab.preview.preview_fit = true
+                tab.preview.preview_zoom_pct = 100u64
+                if tab.buf.total_bytes > bloodpad.preview.MAX_SVG_FILE_BYTES {
+                    tab.preview.media_meta = .Some(bloodpad.preview.svg_size_limit_meta(tab.buf.total_bytes))
+                } else {
+                    let raw_svg = tab.buf.read_range_cached(0u64, tab.buf.total_bytes)
+                    let dec = bloodpad.preview.rasterize_svg_bytes(raw_svg.view_of(), 100u64, 2.0, 2048u32)
+                    tab.preview.media_meta = .Some(move dec.meta)
+                    tab.preview.pending_rgba = move dec.texture
+                }
+                tab.preview.svg_raster_zoom_pct = 100u64
+                tab.preview.svg_raster_rev = tab.buf.rev
+                tab.preview.gpu_image_rev = 1u64
+            }
             s.tabs.push(move tab)
             s.active_tab = s.tabs.len() - 1u64
-            s.status_toast = "Opened $title ($sz · $lines_s lines · $mode_tag)"
+            s.status_toast = if is_svg {
+                "Opened SVG $title ($sz · Preview)"
+            } else {
+                "Opened $title ($sz · $lines_s lines · $mode_tag)"
+            }
             refresh_active_highlights(mut s)
         }
         .ReloadLoaded { buf } => {
@@ -379,8 +432,31 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
                     rebuild_active_diff_doc(mut s)
                 }
             }
+            if s.tabs[idx].preview.kind is .Svg {
+                s.tabs[idx].preview.svg_raster_rev = 18446744073709551615u64
+                if !(s.tabs[idx].preview.preview_layout is .Off) {
+                    let zp = s.tabs[idx].preview.preview_zoom_pct
+                    if s.tabs[idx].buf.total_bytes > bloodpad.preview.MAX_SVG_FILE_BYTES {
+                        s.tabs[idx].preview.media_meta = .Some(bloodpad.preview.svg_size_limit_meta(s.tabs[idx].buf.total_bytes))
+                        s.tabs[idx].preview.pending_rgba = .None
+                    } else {
+                        let raw_svg = s.tabs[idx].buf.read_range_cached(0u64, s.tabs[idx].buf.total_bytes)
+                        let dec = bloodpad.preview.rasterize_svg_bytes(raw_svg.view_of(), zp, 2.0, 2048u32)
+                        s.tabs[idx].preview.media_meta = .Some(move dec.meta)
+                        s.tabs[idx].preview.pending_rgba = move dec.texture
+                    }
+                    s.tabs[idx].preview.svg_raster_zoom_pct = zp
+                    s.tabs[idx].preview.svg_raster_rev = s.tabs[idx].buf.rev
+                    s.tabs[idx].preview.gpu_image_rev += 1u64
+                }
+            } else if is_markdown_tab(s.tabs[idx], s.grammars.view_of()) {
+                // Explicit reload from disk invalidates cached Markdown AST (even when old/new rev == 0)
+                // and refreshes cached local Markdown images.
+                invalidate_tab_markdown_preview(mut s.stale_gpu_images, mut s.tabs[idx])
+            }
             s.status_toast = "Reloaded ${s.tabs[idx].title} from disk"
             refresh_active_highlights(mut s)
+            sync_active_markdown_preview(mut s)
         }
         .GrammarLoaded { grammar } => {
             let gname = grammar.name.clone()
@@ -404,8 +480,10 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
                 }
             }
             if s.active_tab < s.tabs.len() {
-                s.tabs[s.active_tab].grammar_idx = target_idx
-                s.tabs[s.active_tab].hl_valid = false
+                let ti = s.active_tab
+                s.tabs[ti].grammar_idx = target_idx
+                s.tabs[ti].hl_valid = false
+                reconcile_tab_preview_after_identity_change(mut s.stale_gpu_images, mut s.tabs[ti], s.grammars.view_of())
             }
             s.status_toast = "Loaded syntax grammar: $gname ($gscope · $compiled rules)"
             refresh_active_highlights(mut s)
@@ -1252,14 +1330,14 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
             refresh_active_highlights(mut s)
         }
         .SelectAll => {
-            if s.active_tab >= s.tabs.len() { return }
+            if !is_source_visible(s) { return }
             let idx = s.active_tab
             s.tabs[idx].anchor = 0u64
             s.tabs[idx].cursor = s.tabs[idx].buf.total_bytes
             refresh_active_highlights(mut s)
         }
         .SelectLine => {
-            if s.active_tab >= s.tabs.len() { return }
+            if !is_source_visible(s) { return }
             let idx = s.active_tab
             let (ln, _) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
             let start = s.tabs[idx].buf.line_start_offset(ln)
@@ -1273,13 +1351,13 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
             refresh_active_highlights(mut s)
         }
         .ExpandSelectionToWord => {
-            if s.active_tab >= s.tabs.len() { return }
+            if !is_source_visible(s) { return }
             let idx = s.active_tab
             let (ln, col) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
             reduce(mut s, .DoubleClickWord { line: ln, col })
         }
         .JumpToMatchingBracket => {
-            if s.active_tab >= s.tabs.len() { return }
+            if !is_source_visible(s) { return }
             let idx = s.active_tab
             match find_matching_bracket(s.tabs[idx]) {
                 .Some(pair) => {
@@ -1553,7 +1631,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
             s.status_toast = if removed { "Bookmark removed (Ln ${line + 1u64})" } else { "Bookmarked Ln ${line + 1u64}" }
         }
         .ToggleBookmarkAtCursor => {
-            if s.active_tab >= s.tabs.len() { return }
+            if !is_source_visible(s) { return }
             let (ln, _) = s.tabs[s.active_tab].buf.offset_to_line_col(s.tabs[s.active_tab].cursor)
             reduce(mut s, .ToggleBookmark { line: ln })
         }
@@ -1655,7 +1733,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
             s.status_toast = bloodpad.ops.invert_bookmarks(mut s.tabs[idx])
         }
         .MarkPenAtCursor { pen } => {
-            if pen >= 5u64 || s.active_tab >= s.tabs.len() { return }
+            if pen >= 5u64 || !is_source_visible(s) { return }
             let tab = s.tabs[s.active_tab]
             let token = if has_selection(tab) {
                 selected_text(tab)
@@ -1706,7 +1784,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
 
         // ---- Find & Replace ----
         .OpenFind { with_replace } => {
-            if s.tabs.is_empty() { return }
+            if !is_source_visible(s) { return }
             s.inc_search_open = false
             s.find_open = true
             s.replace_open = with_replace
@@ -1722,6 +1800,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
             }
         }
         .OpenFindInTabs => {
+            if !is_source_visible(s) { return }
             s.find_open = true
             s.replace_open = false
             s.find_scope = .OpenTabs
@@ -2183,6 +2262,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
 
         // ---- Modals & Go To Line ----
         .OpenGoToLine => {
+            if s.active_tab < s.tabs.len() && is_full_preview_tab(s.tabs[s.active_tab], s.grammars.view_of()) { return }
             s.modal = .GoToLine
             if s.active_tab < s.tabs.len() {
                 let (ln, _) = s.tabs[s.active_tab].buf.offset_to_line_col(s.tabs[s.active_tab].cursor)
@@ -2254,18 +2334,22 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
             refresh_active_highlights(mut s)
         }
         .OpenLanguagePicker => {
+            if s.active_tab < s.tabs.len() && (s.tabs[s.active_tab].preview.kind is .Image) { return }
             s.modal = .LanguagePicker
         }
         .SelectGrammar { idx } => {
-            if idx < s.grammars.len() && s.active_tab < s.tabs.len() {
-                s.tabs[s.active_tab].grammar_idx = idx
-                s.tabs[s.active_tab].hl_valid = false
+            if idx < s.grammars.len() && s.active_tab < s.tabs.len() && !(s.tabs[s.active_tab].preview.kind is .Image) {
+                let ti = s.active_tab
+                s.tabs[ti].grammar_idx = idx
+                s.tabs[ti].hl_valid = false
+                reconcile_tab_preview_after_identity_change(mut s.stale_gpu_images, mut s.tabs[ti], s.grammars.view_of())
                 s.status_toast = "Syntax: ${s.grammars[idx].name} (${s.grammars[idx].scope_name})"
                 s.modal = .None
                 refresh_active_highlights(mut s)
             }
         }
         .OpenScopeInspector => {
+            if s.active_tab < s.tabs.len() && is_full_preview_tab(s.tabs[s.active_tab], s.grammars.view_of()) { return }
             s.modal = .ScopeInspector
         }
         .OpenSettings => {
@@ -2517,18 +2601,39 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
             s.status_toast = "Theme: ${s.theme.label()}"
         }
         .ZoomIn => {
+            if s.active_tab < s.tabs.len() {
+                let t = s.tabs[s.active_tab]
+                if (t.preview.kind is .Image) || ((t.preview.kind is .Svg) && (t.preview.preview_layout is .Full)) {
+                    reduce(mut s, .PreviewZoomIn)
+                    return
+                }
+            }
             if s.font_pt < 22.0 {
                 s.font_pt += 1.0
                 s.settings_dirty = true
             }
         }
         .ZoomOut => {
+            if s.active_tab < s.tabs.len() {
+                let t = s.tabs[s.active_tab]
+                if (t.preview.kind is .Image) || ((t.preview.kind is .Svg) && (t.preview.preview_layout is .Full)) {
+                    reduce(mut s, .PreviewZoomOut)
+                    return
+                }
+            }
             if s.font_pt > 10.0 {
                 s.font_pt -= 1.0
                 s.settings_dirty = true
             }
         }
         .ZoomReset => {
+            if s.active_tab < s.tabs.len() {
+                let t = s.tabs[s.active_tab]
+                if (t.preview.kind is .Image) || ((t.preview.kind is .Svg) && (t.preview.preview_layout is .Full)) {
+                    reduce(mut s, .PreviewZoomReset)
+                    return
+                }
+            }
             s.font_pt = 13.5
             s.settings_dirty = true
         }
@@ -2586,7 +2691,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
             }
         }
         .ToggleFoldAtCursor => {
-            if s.active_tab >= s.tabs.len() { return }
+            if !is_source_visible(s) { return }
             let idx = s.active_tab
             let (cur_ln, _) = s.tabs[idx].buf.offset_to_line_col(s.tabs[idx].cursor)
             reduce(mut s, .ToggleFoldAtLine { line: cur_ln })
@@ -2596,7 +2701,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
                 s.status_toast = "Code folding is disabled in Settings"
                 return
             }
-            if s.active_tab >= s.tabs.len() { return }
+            if !is_source_visible(s) { return }
             let idx = s.active_tab
             sync_tab_folds(mut s.tabs[idx], s.grammars.view_of())
             s.tabs[idx].folded_starts = bloodpad.folding.fold_all(s.tabs[idx].fold_ranges.view_of())
@@ -2613,7 +2718,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
             s.status_toast = "Folded all (${s.tabs[idx].folded_starts.len()} block(s))"
         }
         .UnfoldAll => {
-            if s.active_tab >= s.tabs.len() { return }
+            if !is_source_visible(s) { return }
             let idx = s.active_tab
             s.tabs[idx].folded_starts.clear()
             rebuild_fold_hidden(mut s.tabs[idx])
@@ -2625,7 +2730,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
                 s.status_toast = "Code folding is disabled in Settings"
                 return
             }
-            if s.active_tab >= s.tabs.len() { return }
+            if !is_source_visible(s) { return }
             let idx = s.active_tab
             sync_tab_folds(mut s.tabs[idx], s.grammars.view_of())
             s.tabs[idx].folded_starts = bloodpad.folding.fold_level(s.tabs[idx].fold_ranges.view_of(), level)
@@ -2648,7 +2753,10 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
                 s.split_focused = false
                 s.split_hl_lines.clear()
                 s.status_toast = "Closed Split View"
-            } else if !s.tabs.is_empty() {
+            } else if is_source_visible(s) {
+                if s.tabs[s.active_tab].preview.preview_layout is .Split {
+                    s.tabs[s.active_tab].preview.preview_layout = .Off
+                }
                 s.split_open = true
                 s.split_tab = if s.tabs.len() > 1u64 {
                     (s.active_tab + 1u64) % s.tabs.len()
@@ -2777,7 +2885,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
             if !extend { s.split_anchor = off }
         }
         .SelectNextOccurrence => {
-            if s.active_tab >= s.tabs.len() { return }
+            if !is_source_visible(s) { return }
             let idx = s.active_tab
             let prim = bloodpad.multicursor.CaretSpan {
                 cursor: s.tabs[idx].cursor
@@ -2847,11 +2955,16 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
         }
         // ---- Tier 2: Encoding, Document Summary, Read-Only & Tab Power Actions ----
         .OpenEncodingPicker => {
+            if s.active_tab < s.tabs.len() && (s.tabs[s.active_tab].preview.kind is .Image) { return }
             s.modal = .EncodingPicker
         }
         .ConvertEncoding { enc } => {
             if s.active_tab >= s.tabs.len() { return }
             let idx = s.active_tab
+            if s.tabs[idx].preview.kind is .Image {
+                s.modal = .None
+                return
+            }
             if s.tabs[idx].buf.is_paged() {
                 s.status_toast = "Encoding conversion unavailable on paged (>4 MiB) files"
                 s.modal = .None
@@ -2873,6 +2986,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
             s.pending_io = .ReloadWithEncoding { enc }
         }
         .OpenDocumentSummary => {
+            if s.active_tab < s.tabs.len() && (s.tabs[s.active_tab].preview.kind is .Image) { return }
             s.modal = .DocumentSummary
         }
         .ToggleReadOnly => {
@@ -2880,7 +2994,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
             reduce(mut s, .ToggleReadOnlyTab { idx: s.active_tab })
         }
         .ToggleReadOnlyTab { idx } => {
-            if idx >= s.tabs.len() { return }
+            if idx >= s.tabs.len() || (s.tabs[idx].preview.kind is .Image) { return }
             s.tabs[idx].read_only = !s.tabs[idx].read_only
             s.status_toast = if s.tabs[idx].read_only {
                 "Locked ${s.tabs[idx].title} (Read-Only)"
@@ -2910,8 +3024,9 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
                 if s.settings.auto_detect_grammar {
                     s.tabs[ti].grammar_idx = bloodpad.textmate.detect_grammar_index(s.grammars.view_of(), new_name)
                     s.tabs[ti].hl_valid = false
-                    refresh_active_highlights(mut s)
                 }
+                reconcile_tab_preview_after_identity_change(mut s.stale_gpu_images, mut s.tabs[ti], s.grammars.view_of())
+                refresh_active_highlights(mut s)
                 s.status_toast = "Renamed tab to $new_name"
             } else {
                 s.pending_io = .RenameTabFile { idx: ti, new_name: move new_name }
@@ -2926,8 +3041,9 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
             if s.settings.auto_detect_grammar {
                 s.tabs[idx].grammar_idx = bloodpad.textmate.detect_grammar_index(s.grammars.view_of(), title)
                 s.tabs[idx].hl_valid = false
-                refresh_active_highlights(mut s)
             }
+            reconcile_tab_preview_after_identity_change(mut s.stale_gpu_images, mut s.tabs[idx], s.grammars.view_of())
+            refresh_active_highlights(mut s)
             push_recent_file(mut s, path)
             s.status_toast = "Renamed to $title"
         }
@@ -3196,6 +3312,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
         .SetViewportSize { w, h } => {
             if w > 100.0 { s.viewport_w = w }
             if h > 100.0 { s.viewport_h = h }
+            clamp_active_media_pan(mut s)
         }
 
         // ---- Tier 3.1: Scriptable Lua Macros (`pkg/lua`) ----
@@ -3331,6 +3448,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
 
         // ---- Tier 3.2: Function List / Symbol Outline Sidebar ----
         .ToggleOutlineSidebar => {
+            if s.active_tab < s.tabs.len() && (s.tabs[s.active_tab].preview.kind is .Image) { return }
             s.outline_open = !s.outline_open
             if s.outline_open {
                 refresh_outline_if_open(mut s)
@@ -3484,6 +3602,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
 
         // ---- Tier 3.4: Incremental Search Bar ----
         .OpenIncrementalSearch => {
+            if !is_source_visible(s) { return }
             s.find_open = false
             s.replace_open = false
             s.inc_search_open = true
@@ -3833,6 +3952,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
         .RequestCompareSaved => {
             if s.active_tab >= s.tabs.len() { return }
             let tab = s.tabs[s.active_tab]
+            if tab.preview.kind is .Image { return }
             if tab.path.is_empty() {
                 s.status_toast = "Save the file first to compare with Saved on Disk"
                 return
@@ -3846,6 +3966,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
         .RequestCompareGitHead => {
             if s.active_tab >= s.tabs.len() { return }
             let tab = s.tabs[s.active_tab]
+            if tab.preview.kind is .Image { return }
             if tab.path.is_empty() {
                 s.status_toast = "Save or open a file inside a Git repository to compare with HEAD"
                 return
@@ -3869,7 +3990,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
             s.pending_io = .LoadDiffBase { tab_idx: s.active_tab, target: .GitHead }
         }
         .CompareTab { idx, target } => {
-            if idx >= s.tabs.len() { return }
+            if idx >= s.tabs.len() || (s.tabs[idx].preview.kind is .Image) { return }
             s.active_tab = idx
             s.tabs[idx].hl_valid = false
             refresh_active_highlights(mut s)
@@ -4195,6 +4316,507 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
                     s.diff_buf_rev = 18446744073709551615u64
                     s.status_toast = "Closed Diff View (Git HEAD baseline no longer available)"
                 }
+            }
+        }
+
+        // ---- Rich Preview Tabs (`pkg/md`, `pkg/svg`, `pkg/image`) ----
+        .ToggleMarkdownPreview => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            if !can_preview_tab(s.tabs[idx], s.grammars.view_of()) {
+                s.status_toast = "Preview is available for Markdown and SVG tabs"
+                return
+            }
+            let next_layout: bloodpad.model.PreviewLayout = if s.tabs[idx].preview.preview_layout is .Off {
+                .Split
+            } else {
+                .Off
+            }
+            reduce_inner(mut s, .SetPreviewLayout { layout: next_layout })
+        }
+        .ToggleMarkdownPreviewForTab { idx } => {
+            if idx >= s.tabs.len() { return }
+            if idx == s.active_tab {
+                reduce_inner(mut s, .ToggleMarkdownPreview)
+                return
+            }
+            if !can_preview_tab(s.tabs[idx], s.grammars.view_of()) {
+                s.status_toast = "Preview is available for Markdown and SVG tabs"
+                return
+            }
+            let next_layout: bloodpad.model.PreviewLayout = if s.tabs[idx].preview.preview_layout is .Off {
+                .Split
+            } else {
+                .Off
+            }
+            s.tabs[idx].preview.preview_layout = next_layout
+            if s.tabs[idx].preview.kind is .Svg {
+                if !(next_layout is .Off) {
+                    let need_rast = s.tabs[idx].preview.svg_raster_rev != s.tabs[idx].buf.rev || s.tabs[idx].preview.media_meta.is_none()
+                    if need_rast {
+                        let zp = s.tabs[idx].preview.preview_zoom_pct
+                        if s.tabs[idx].buf.total_bytes > bloodpad.preview.MAX_SVG_FILE_BYTES {
+                            s.tabs[idx].preview.media_meta = .Some(bloodpad.preview.svg_size_limit_meta(s.tabs[idx].buf.total_bytes))
+                            s.tabs[idx].preview.pending_rgba = .None
+                        } else {
+                            let raw_svg = s.tabs[idx].buf.read_range_cached(0u64, s.tabs[idx].buf.total_bytes)
+                            let dec = bloodpad.preview.rasterize_svg_bytes(raw_svg.view_of(), zp, 2.0, 2048u32)
+                            s.tabs[idx].preview.media_meta = .Some(move dec.meta)
+                            s.tabs[idx].preview.pending_rgba = move dec.texture
+                        }
+                        s.tabs[idx].preview.svg_raster_zoom_pct = zp
+                        s.tabs[idx].preview.svg_raster_rev = s.tabs[idx].buf.rev
+                        s.tabs[idx].preview.gpu_image_rev += 1u64
+                    }
+                }
+                s.status_toast = if next_layout is .Off {
+                    "SVG Preview Off (${s.tabs[idx].title})"
+                } else {
+                    "SVG Split Preview (${s.tabs[idx].title})"
+                }
+            } else {
+                if !(next_layout is .Off) {
+                    let _ = refresh_markdown_preview_if_needed(mut s.tabs[idx], s.grammars.view_of())
+                }
+                s.status_toast = if next_layout is .Off {
+                    "Markdown Preview Off (${s.tabs[idx].title})"
+                } else {
+                    "Markdown Split Preview (${s.tabs[idx].title})"
+                }
+            }
+            s.session_dirty = true
+        }
+        .SetPreviewLayout { layout } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            if s.tabs[idx].preview.kind is .Image { return }
+            if !can_preview_tab(s.tabs[idx], s.grammars.view_of()) { return }
+            s.tabs[idx].preview.preview_layout = layout
+            if !(layout is .Off) && s.diff_open {
+                s.diff_open = false
+                s.diff_tab_id = 0u64
+                s.diff_buf_rev = 18446744073709551615u64
+            }
+            if layout is .Split {
+                s.split_open = false
+                s.split_focused = false
+                s.split_hl_lines.clear()
+            }
+            if layout is .Full {
+                s.find_open = false
+                s.replace_open = false
+                s.inc_search_open = false
+                s.split_open = false
+                s.split_focused = false
+                s.split_hl_lines.clear()
+            }
+            if s.tabs[idx].preview.kind is .Svg {
+                if !(layout is .Off) {
+                    let need_rast = s.tabs[idx].preview.svg_raster_rev != s.tabs[idx].buf.rev || s.tabs[idx].preview.media_meta.is_none()
+                    if need_rast {
+                        let zp = s.tabs[idx].preview.preview_zoom_pct
+                        if s.tabs[idx].buf.total_bytes > bloodpad.preview.MAX_SVG_FILE_BYTES {
+                            s.tabs[idx].preview.media_meta = .Some(bloodpad.preview.svg_size_limit_meta(s.tabs[idx].buf.total_bytes))
+                            s.tabs[idx].preview.pending_rgba = .None
+                        } else {
+                            let raw_svg = s.tabs[idx].buf.read_range_cached(0u64, s.tabs[idx].buf.total_bytes)
+                            let dec = bloodpad.preview.rasterize_svg_bytes(raw_svg.view_of(), zp, 2.0, 2048u32)
+                            s.tabs[idx].preview.media_meta = .Some(move dec.meta)
+                            s.tabs[idx].preview.pending_rgba = move dec.texture
+                        }
+                        s.tabs[idx].preview.svg_raster_zoom_pct = zp
+                        s.tabs[idx].preview.svg_raster_rev = s.tabs[idx].buf.rev
+                        s.tabs[idx].preview.gpu_image_rev += 1u64
+                    }
+                }
+                let lbl = match layout {
+                    .Off => "SVG: Source View"
+                    .Split => "SVG: Split Preview"
+                    .Full => "SVG: Preview"
+                }
+                s.status_toast = lbl
+            } else {
+                if !(layout is .Off) {
+                    let _ = clear_failed_md_inline_images(mut s.tabs[idx])
+                    sync_active_markdown_preview(mut s)
+                }
+                let lbl = match layout {
+                    .Off => "Markdown Preview: Off"
+                    .Split => "Markdown Preview: Split"
+                    .Full => "Markdown Preview: Full"
+                }
+                s.status_toast = lbl
+            }
+            s.session_dirty = true
+        }
+        .OpenMediaLoaded { title, path, meta, rgba, replace_active } => {
+            let dim_str = if meta.src_w > 0u32 && meta.src_h > 0u32 {
+                "${meta.src_w}×${meta.src_h}"
+            } else {
+                "decode error"
+            }
+            let fmt_str = match meta.kind {
+                .Raster { format, bit_depth, .. } => {
+                    let fl = bloodpad.preview.format_label(format)
+                    if bit_depth == 16u8 { "$fl 16-bit" } else { fl }
+                }
+                .Svg { .. } => "SVG"
+            }
+            let sz_str = format_byte_size(meta.file_bytes)
+            if replace_active && s.active_tab < s.tabs.len() {
+                let idx = s.active_tab
+                if !s.tabs[idx].preview.gpu_image_id.is_none() {
+                    s.stale_gpu_images.push(s.tabs[idx].preview.gpu_image_id)
+                    s.tabs[idx].preview.gpu_image_id = ui.ImageId.none()
+                }
+                s.tabs[idx].preview.media_meta = .Some(move meta)
+                s.tabs[idx].preview.pending_rgba = move rgba
+                s.tabs[idx].preview.gpu_image_rev += 1u64
+                s.tabs[idx].external_changed = false
+                s.status_toast = "Reloaded $title ($dim_str · $fmt_str · $sz_str)"
+            } else {
+                push_recent_file(mut s, path)
+                let id = s.next_tab_id
+                s.next_tab_id += 1u64
+                let plain_g = if s.grammars.len() > 0u64 { s.grammars.len() - 1u64 } else { 0u64 }
+                let tab = make_tab(id, title, path, bloodpad.buffer.TextBuffer.empty(), plain_g)
+                tab.read_only = true
+                tab.preview.kind = .Image
+                tab.preview.preview_layout = .Full
+                tab.preview.preview_fit = true
+                tab.preview.preview_zoom_pct = 100u64
+                tab.preview.media_meta = .Some(move meta)
+                tab.preview.pending_rgba = move rgba
+                tab.preview.gpu_image_rev = 1u64
+                s.tabs.push(move tab)
+                s.active_tab = s.tabs.len() - 1u64
+                s.find_open = false
+                s.replace_open = false
+                s.inc_search_open = false
+                s.split_open = false
+                s.diff_open = false
+                s.diff_tab_id = 0u64
+                s.diff_buf_rev = 18446744073709551615u64
+                s.status_toast = "Opened $title ($dim_str · $fmt_str · $sz_str)"
+            }
+            s.session_dirty = true
+            refresh_active_highlights(mut s)
+        }
+        .SvgRasterReady { tab_id, rev, zoom_pct, meta, rgba } => {
+            for ti in 0u64..s.tabs.len() {
+                if s.tabs[ti].id == tab_id {
+                    s.tabs[ti].preview.media_meta = .Some(move meta)
+                    s.tabs[ti].preview.pending_rgba = move rgba
+                    s.tabs[ti].preview.svg_raster_zoom_pct = zoom_pct
+                    s.tabs[ti].preview.svg_raster_rev = rev
+                    s.tabs[ti].preview.gpu_image_rev += 1u64
+                    break
+                }
+            }
+        }
+        .MarkdownInlineImageLoaded { tab_id, dest, tex } => {
+            for ti in 0u64..s.tabs.len() {
+                if s.tabs[ti].id != tab_id { continue }
+                let found: Option<u64> = for ii in 0u64..s.tabs[ti].preview.md_inline_images.len() {
+                    if s.tabs[ti].preview.md_inline_images[ii].dest == dest { break .Some(ii) }
+                } else {
+                    .None
+                }
+                match move tex {
+                    .Some(pt) => {
+                        let tw = pt.w
+                        let th = pt.h
+                        match found {
+                            .Some(ii) => {
+                                s.tabs[ti].preview.md_inline_images[ii].w = tw
+                                s.tabs[ti].preview.md_inline_images[ii].h = th
+                                s.tabs[ti].preview.md_inline_images[ii].pending_rgba = .Some(move pt)
+                                s.tabs[ti].preview.md_inline_images[ii].failed = false
+                            }
+                            .None => {
+                                if s.tabs[ti].preview.md_inline_images.len() < 16u64 {
+                                    s.tabs[ti].preview.md_inline_images.push(bloodpad.model.MdInlineTexture {
+                                        dest: move dest
+                                        w: tw
+                                        h: th
+                                        pending_rgba: .Some(move pt)
+                                        failed: false
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    .None => {
+                        match found {
+                            .Some(ii) => {
+                                s.tabs[ti].preview.md_inline_images[ii].failed = true
+                                s.tabs[ti].preview.md_inline_images[ii].pending_rgba = .None
+                            }
+                            .None => {
+                                if s.tabs[ti].preview.md_inline_images.len() < 16u64 {
+                                    s.tabs[ti].preview.md_inline_images.push(bloodpad.model.MdInlineTexture {
+                                        dest: move dest
+                                        failed: true
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+                break
+            }
+        }
+        .PreviewZoomIn => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            if !is_media_preview_active(s.tabs[idx]) { return }
+            let steps: [u64; 13] = [25u64, 33u64, 50u64, 67u64, 75u64, 100u64, 125u64, 150u64, 200u64, 300u64, 400u64, 600u64, 800u64]
+            let cur = s.tabs[idx].preview.preview_zoom_pct
+            let next_z = 800u64
+            for si in 0u64..13u64 {
+                if steps[si] > cur {
+                    next_z = steps[si]
+                    break
+                }
+            }
+            s.tabs[idx].preview.preview_fit = false
+            s.tabs[idx].preview.preview_zoom_pct = next_z
+            clamp_active_media_pan(mut s)
+            if s.tabs[idx].preview.kind is .Svg {
+                let rz = s.tabs[idx].preview.svg_raster_zoom_pct
+                if rz == 0u64 || next_z * 2u64 >= rz * 3u64 {
+                    s.pending_io = .RasterizeSvgTab { tab_id: s.tabs[idx].id, zoom_pct: next_z }
+                }
+            }
+            s.status_toast = "Zoom: ${next_z}%"
+        }
+        .PreviewZoomOut => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            if !is_media_preview_active(s.tabs[idx]) { return }
+            let steps: [u64; 13] = [25u64, 33u64, 50u64, 67u64, 75u64, 100u64, 125u64, 150u64, 200u64, 300u64, 400u64, 600u64, 800u64]
+            let cur = s.tabs[idx].preview.preview_zoom_pct
+            let next_z = 25u64
+            let si: u64 = 13u64
+            while si > 0u64 {
+                si -= 1u64
+                if steps[si] < cur {
+                    next_z = steps[si]
+                    break
+                }
+            }
+            s.tabs[idx].preview.preview_fit = false
+            s.tabs[idx].preview.preview_zoom_pct = next_z
+            clamp_active_media_pan(mut s)
+            s.status_toast = "Zoom: ${next_z}%"
+        }
+        .PreviewZoomFit => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            if !is_media_preview_active(s.tabs[idx]) { return }
+            s.tabs[idx].preview.preview_fit = true
+            s.tabs[idx].preview.preview_zoom_pct = 100u64
+            s.tabs[idx].preview.preview_pan_x = 0.0
+            s.tabs[idx].preview.preview_pan_y = 0.0
+            if s.tabs[idx].preview.kind is .Svg && s.tabs[idx].preview.svg_raster_zoom_pct != 100u64 {
+                s.pending_io = .RasterizeSvgTab { tab_id: s.tabs[idx].id, zoom_pct: 100u64 }
+            }
+            s.status_toast = "Zoom: Fit to Window"
+        }
+        .PreviewZoomReset => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            if !is_media_preview_active(s.tabs[idx]) { return }
+            s.tabs[idx].preview.preview_fit = false
+            s.tabs[idx].preview.preview_zoom_pct = 100u64
+            s.tabs[idx].preview.preview_pan_x = 0.0
+            s.tabs[idx].preview.preview_pan_y = 0.0
+            if s.tabs[idx].preview.kind is .Svg && s.tabs[idx].preview.svg_raster_zoom_pct != 100u64 {
+                s.pending_io = .RasterizeSvgTab { tab_id: s.tabs[idx].id, zoom_pct: 100u64 }
+            }
+            s.status_toast = "Zoom: 100% (Actual Size)"
+        }
+        .PreviewPan { dx, dy } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            if !is_media_preview_active(s.tabs[idx]) { return }
+            s.tabs[idx].preview.preview_pan_x += dx
+            s.tabs[idx].preview.preview_pan_y += dy
+            clamp_active_media_pan(mut s)
+        }
+        .PreviewPanStart => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            if !is_media_preview_active(s.tabs[idx]) { return }
+            clamp_active_media_pan(mut s)
+            s.tabs[idx].preview.preview_pan_origin_x = s.tabs[idx].preview.preview_pan_x
+            s.tabs[idx].preview.preview_pan_origin_y = s.tabs[idx].preview.preview_pan_y
+        }
+        .PreviewPanDrag { dx, dy } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            if !is_media_preview_active(s.tabs[idx]) { return }
+            s.tabs[idx].preview.preview_pan_x = s.tabs[idx].preview.preview_pan_origin_x + dx
+            s.tabs[idx].preview.preview_pan_y = s.tabs[idx].preview.preview_pan_origin_y + dy
+            clamp_active_media_pan(mut s)
+        }
+        .PreviewPanReset => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            if !is_media_preview_active(s.tabs[idx]) { return }
+            s.tabs[idx].preview.preview_pan_x = 0.0
+            s.tabs[idx].preview.preview_pan_y = 0.0
+            s.status_toast = "Centered preview"
+        }
+        .CyclePreviewBackdrop => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            if !is_media_preview_active(s.tabs[idx]) { return }
+            let next_bg: bloodpad.model.PreviewBackdrop = match s.tabs[idx].preview.preview_backdrop {
+                .Checkerboard => .Dark
+                .Dark => .Light
+                .Light => .Checkerboard
+            }
+            s.tabs[idx].preview.preview_backdrop = next_bg
+            let lbl = match next_bg {
+                .Checkerboard => "Checkerboard"
+                .Dark => "Dark Matte"
+                .Light => "Light Matte"
+            }
+            s.status_toast = "Preview background: $lbl"
+        }
+        .TogglePreviewSyncScroll => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            s.tabs[idx].preview.preview_sync_scroll = !s.tabs[idx].preview.preview_sync_scroll
+            s.status_toast = if s.tabs[idx].preview.preview_sync_scroll {
+                "Preview Scroll Sync: ON"
+            } else {
+                "Preview Scroll Sync: OFF"
+            }
+        }
+        .PreviewJumpToSourceLine { line } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            if s.tabs[idx].preview.kind is .Image { return }
+            let total = s.tabs[idx].buf.total_lines
+            let max_ln = if total > 0u64 { total - 1u64 } else { 0u64 }
+            let clamped = if line <= max_ln { line } else { max_ln }
+            let off = s.tabs[idx].buf.line_start_offset(clamped)
+            s.tabs[idx].cursor = off
+            s.tabs[idx].anchor = off
+            s.tabs[idx].preferred_col = 0u64
+            let half = s.viewport_rows / 3u64
+            s.tabs[idx].scroll_line = if clamped > half { clamped - half } else { 0u64 }
+            s.tabs[idx].hl_valid = false
+            refresh_active_highlights(mut s)
+            s.status_toast = "Jumped to Ln ${clamped + 1u64}"
+        }
+        .GifTogglePlay => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let old_m = std.mem.replace(mut s.tabs[idx].preview.media_meta, .None)
+            if move old_m is .Some(m) {
+                let anim = match m.kind {
+                    .Raster { is_animated, .. } => is_animated
+                    _ => false
+                }
+                if anim {
+                    m.gif_playing = !m.gif_playing
+                    s.status_toast = if m.gif_playing { "GIF: Playing" } else { "GIF: Paused" }
+                }
+                s.tabs[idx].preview.media_meta = .Some(move m)
+            }
+        }
+        .GifStepFrame { delta } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            let next_opt: Option<u64> = match s.tabs[idx].preview.media_meta {
+                .Some(m) => match m.kind {
+                    .Raster { is_animated, frame_count, .. } => {
+                        if is_animated && frame_count > 1u64 {
+                            let cur = m.gif_frame_idx
+                            let next = if delta >= 0 {
+                                (cur + delta.to_u64()) % frame_count
+                            } else {
+                                let step = (0 - delta).to_u64() % frame_count
+                                (cur + frame_count - step) % frame_count
+                            }
+                            .Some(next)
+                        } else {
+                            .None
+                        }
+                    }
+                    _ => .None
+                }
+                .None => .None
+            }
+            if next_opt is .Some(frame_idx) {
+                s.pending_io = .StepGifFrame { tab_id: s.tabs[idx].id, frame_idx }
+            }
+        }
+        .GifFrameReady { tab_id, frame_idx, delay_ms, tex } => {
+            for ti in 0u64..s.tabs.len() {
+                if s.tabs[ti].id == tab_id {
+                    let old_m = std.mem.replace(mut s.tabs[ti].preview.media_meta, .None)
+                    if move old_m is .Some(m) {
+                        m.gif_frame_idx = frame_idx
+                        m.gif_frame_delay_ms = delay_ms
+                        s.tabs[ti].preview.media_meta = .Some(move m)
+                    }
+                    s.tabs[ti].preview.pending_rgba = .Some(move tex)
+                    s.tabs[ti].preview.gpu_image_rev += 1u64
+                    break
+                }
+            }
+        }
+        .OpenMarkdownLink { href } => {
+            let trimmed = href.trim()
+            if trimmed.is_empty() { return }
+            if bloodpad.preview.is_safe_external_url(trimmed) {
+                s.pending_io = .OpenReleaseUrl { url: trimmed }
+                return
+            }
+            if trimmed.starts_with("#") {
+                if s.active_tab < s.tabs.len() {
+                    let target_ln: Option<u64> = match s.tabs[s.active_tab].preview.md_doc {
+                        .Some(doc) => bloodpad.preview.find_heading_line_for_anchor(doc, trimmed)
+                        .None => .None
+                    }
+                    match target_ln {
+                        .Some(line) => reduce_inner(mut s, .PreviewJumpToSourceLine { line })
+                        .None => { s.status_toast = "Heading anchor not found: $trimmed" }
+                    }
+                }
+                return
+            }
+            // Strip optional `#fragment` suffix from relative local links (e.g. `docs/guide.md#install`).
+            let hash_pos: Option<u64> = for i in 0u64..trimmed.len() {
+                if trimmed.byte(i) == '#' { break .Some(i) }
+            } else {
+                .None
+            }
+            let base_href = match hash_pos {
+                .Some(hp) => {
+                    let v: view str = trimmed[0u64..hp]
+                    v.to_owned()
+                }
+                .None => trimmed.clone()
+            }
+            if bloodpad.preview.is_safe_relative_local_image(base_href) && s.active_tab < s.tabs.len() {
+                let tp = s.tabs[s.active_tab].path.clone()
+                if !tp.is_empty() {
+                    let parent_opt: Option<str> = try { .Some(std.path.parent(tp)?) } catch { NotFound => .None }
+                    if parent_opt is .Some(dir) {
+                        s.pending_io = .OpenSpecificPath { path: std.path.join(dir, base_href) }
+                        return
+                    }
+                }
+                s.status_toast = "Save document to open relative link: $trimmed"
+            } else if !base_href.contains(":") && (base_href.contains("..") || base_href.starts_with("/") || base_href.starts_with("\\")) {
+                s.status_toast = "Blocked relative link outside document folder"
+            } else {
+                s.status_toast = "Blocked unsafe link scheme"
             }
         }
     }
