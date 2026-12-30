@@ -263,6 +263,8 @@ pub struct TabDoc {
     pub fold_grammar: u64 = 18446744073709551615u64
     // External file watch & live tail (`tail -f`) state
     pub disk_stamp: bloodpad.watch.FileStatStamp = bloodpad.watch.FileStatStamp {}
+    pub canonical_watch_key: str = ""
+    pub canonical_watch_src: str = ""
     pub external_changed: bool = false
     pub tail_mode: bool = false
     pub tail_pinned: bool = true
