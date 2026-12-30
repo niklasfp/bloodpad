@@ -645,3 +645,63 @@ test "glyph width estimator conservatively sizes digits, ligatures, accented Lat
     let w_acc_caps = bloodpad.preview.est_layout_text_w("ÖÜØÅÑŃŹŽ", 13.0, .Sans)
     assert w_acc_caps > 82.0
 }
+
+test "emoji and VS16 width estimator conservatively sizes SMP, BMP emoji, skin tones, tags, and rare wide glyphs" {
+    // 10x SMP emoji, Dingbat emoji, Star BMP emoji, and Heart+VS16 each estimate >= 190.0pt at 13.0pt (>= 1.46em effective)
+    let w_grin = bloodpad.preview.est_layout_text_w("😀😀😀😀😀😀😀😀😀😀", 13.0, .Sans)
+    let w_check = bloodpad.preview.est_layout_text_w("✅✅✅✅✅✅✅✅✅✅", 13.0, .Sans)
+    let w_star = bloodpad.preview.est_layout_text_w("⭐⭐⭐⭐⭐⭐⭐⭐⭐⭐", 13.0, .Sans)
+    let w_heart_vs16 = bloodpad.preview.est_layout_text_w("❤\u{FE0F}❤\u{FE0F}❤\u{FE0F}❤\u{FE0F}❤\u{FE0F}❤\u{FE0F}❤\u{FE0F}❤\u{FE0F}❤\u{FE0F}❤\u{FE0F}", 13.0, .Sans)
+    assert w_grin >= 190.0
+    assert w_check >= 190.0
+    assert w_star >= 190.0
+    assert w_heart_vs16 >= 190.0
+
+    // VS16 upgrades non-emoji base scalars (`©` + U+FE0F, keycap `1` + U+FE0F + U+20E3, `⚠` + U+FE0F) to full emoji advance
+    let w_copy_text = bloodpad.preview.est_layout_text_w("©©©©©©©©©©", 13.0, .Sans)
+    let w_copy_vs16 = bloodpad.preview.est_layout_text_w("©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}", 13.0, .Sans)
+    let w_keycap = bloodpad.preview.est_layout_text_w("1\u{FE0F}\u{20E3}1\u{FE0F}\u{20E3}1\u{FE0F}\u{20E3}1\u{FE0F}\u{20E3}1\u{FE0F}\u{20E3}1\u{FE0F}\u{20E3}1\u{FE0F}\u{20E3}1\u{FE0F}\u{20E3}1\u{FE0F}\u{20E3}1\u{FE0F}\u{20E3}", 13.0, .Sans)
+    let w_warn_vs16 = bloodpad.preview.est_layout_text_w("⚠\u{FE0F}⚠\u{FE0F}⚠\u{FE0F}⚠\u{FE0F}⚠\u{FE0F}⚠\u{FE0F}⚠\u{FE0F}⚠\u{FE0F}⚠\u{FE0F}⚠\u{FE0F}", 13.0, .Sans)
+    assert w_copy_vs16 >= 190.0 && w_copy_vs16 > w_copy_text * 1.5
+    assert w_keycap >= 190.0
+    assert w_warn_vs16 >= 190.0
+
+    // Additional BMP emoji-presentation scalars (⬛ ⌚ ⏰ ⏳ ⭕ 〰 〽 ㊗ ㊙ ◽) match full emoji width
+    let w_bmp_mix = bloodpad.preview.est_layout_text_w("⬛⌚⏰⏳⭕〰〽㊗㊙◽", 13.0, .Sans)
+    assert w_bmp_mix >= 190.0
+
+    // Skin tone modifiers (U+1F3FB..=U+1F3FF) and flag tag chars (U+E0020..=U+E007F) contribute 0.0 width
+    let w_thumb = bloodpad.preview.est_layout_text_w("👍", 13.0, .Sans)
+    let w_thumb_tone = bloodpad.preview.est_layout_text_w("👍\u{1F3FD}", 13.0, .Sans)
+    assert w_thumb_tone == w_thumb
+    let w_flag = bloodpad.preview.est_layout_text_w("🏴", 13.0, .Sans)
+    let w_flag_tags = bloodpad.preview.est_layout_text_w("🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}", 13.0, .Sans)
+    assert w_flag_tags == w_flag
+
+    // Rare wide glyphs: Arabic Presentation Forms-A (`﷽` -> 1.95em) and digraphs/symbols (`ǄǱ‰℃№Ⅷ` -> 1.15em)
+    let w_bismillah = bloodpad.preview.est_layout_text_w("\u{FDFD}", 13.0, .Sans)
+    assert w_bismillah >= 26.0
+    let w_rare_wide = bloodpad.preview.est_layout_text_w("ǄǱ‰℃№Ⅷ", 13.0, .Sans)
+    assert w_rare_wide >= 92.0
+
+    // Unbroken base+VS16 long token wraps cleanly via `push_long_token_chunks` without splitting `©` from U+FE0F
+    let vs16_tok = "©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}"
+    let vs16_runs: Vec<bloodpad.preview.MdRun> = [
+        bloodpad.preview.MdRun { text: vs16_tok.clone(), kind: .Plain, href: "", safe: true }
+    ]
+    let wrapped = bloodpad.preview.wrap_md_runs_bounded(vs16_runs.view_of(), 120.0, 13.0, false)
+    assert wrapped.len() >= 2u64
+    let rebuilt = std.bytes.Bytes.with_capacity(128u64)
+    for li in 0u64..wrapped.len() {
+        let lw: f32 = 0.0
+        for ri in 0u64..wrapped[li].len() {
+            let frag = wrapped[li][ri].text
+            // Must never start a chunk with an orphaned U+FE0F selector
+            assert !frag.starts_with("\u{FE0F}")
+            lw += bloodpad.preview.est_layout_text_w(frag, 13.0, .Sans)
+            rebuilt.push_str(frag)
+        }
+        assert lw <= 120.5
+    }
+    assert rebuilt.to_str()? == vs16_tok
+}

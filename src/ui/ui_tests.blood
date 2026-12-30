@@ -1673,3 +1673,89 @@ test "Full Markdown preview respects keyboard modifiers and sets initial focus o
     bloodpad.state.reduce(mut st, .SetPreviewLayout { layout: .Split })
     assert bloodpad.gui.initial_focus_widget_id(st) != scroll_id
 }
+
+test "Markdown preview renders emoji-dense README prose, lists, and blockquotes cleanly at 900pt and 1040pt Split widths" {
+    let md_src = "# 🚀 BloodPad Release Status\n\n🟢 **Production Ready** — ✅ Zero crashes, ❌ Zero hangs, ✨ Crisp HiDPI text, ⚡ 120 FPS GPU rendering, ⌚ instant startup, ⏰ real-time watch, ⏳ fast indexing, ⬛ dark & light themes.\n\n⭐⭐⭐⭐⭐ \"Best editor I have used this decade — fast, native, and joyful!\" — ⭐⭐⭐⭐⭐ \"Unmatched speed\" — ❤\u{FE0F} Loved by systems engineers 1\u{FE0F}\u{20E3} ©\u{FE0F} ⚠\u{FE0F} 😀😀😀😀\n\n- 🚀 **Blazing Fast** — ✅ Syntax highlighting, 🔍 Instant search, 😀 Full Unicode & emoji support across narrow Split panes ⭐⭐⭐⭐⭐ ❤\u{FE0F}\n- 🟢 **Verified Builds** — ⌚ macOS arm64, ⏰ Linux x86_64, ⏳ Linux arm64, ⬛ Portable packages ✅ ✨\n\n> 🟢 **Community Review:** ⭐⭐⭐⭐⭐ \"Best editor\" — All checks passing ✅, zero regressions ❌, shipped on time ⌚ ⏰ ⏳ ❤\u{FE0F} ©\u{FE0F}\n"
+
+    let widths: [f32; 2] = [900.0, 1040.0]
+    for wi in 0u64..2u64 {
+        let win_w = widths[wi]
+        let st = bloodpad.state.state_with_tab("README.md", "/tmp/README.md", bloodpad.buffer.TextBuffer.from_str(md_src))
+        bloodpad.state.reduce(mut st, .SetViewportSize { w: win_w, h: 900.0 })
+        bloodpad.state.reduce(mut st, .SetPreviewLayout { layout: .Split })
+        assert st.tabs[0].preview.md_layout.valid
+
+        let sh = ui.FakeShell {}
+        let scene = ui.Scene.open<bloodpad.model.Msg>(16384u64, win_w, 900.0)
+        let _ = scene.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+        let scroll_id = bloodpad.gui.md_preview_scroll_widget_id()
+
+        let checked_rows: u64 = 0u64
+        let saw_status_row = false
+        let saw_stars_row = false
+        let saw_list_emoji = false
+        let saw_quote_emoji = false
+        let prev_row_bottom: f32 = -1.0
+        let rows_n = st.tabs[0].preview.md_layout.rows.len()
+        for ri in 0u64..rows_n {
+            let row = st.tabs[0].preview.md_layout.rows[ri]
+            let row_id = scroll_id.index(ri)
+            let .Some(row_r) = scene.rect_of(row_id) else { continue }
+            // Consecutive rendered rows must never overlap vertically
+            if prev_row_bottom >= 0.0 {
+                assert row_r.y >= prev_row_bottom - 0.5
+            }
+            prev_row_bottom = row_r.y + row_r.h
+
+            if row.kind is .ParagraphLine {
+                for k in 0u64..row.runs.len() {
+                    if row.runs[k].text.contains("🟢") && row.quote_depth == 0u8 { saw_status_row = true }
+                    if row.runs[k].text.contains("⭐⭐⭐⭐⭐") && row.quote_depth == 0u8 { saw_stars_row = true }
+                    if row.runs[k].text.contains("⭐⭐⭐⭐⭐") && row.quote_depth > 0u8 { saw_quote_emoji = true }
+                }
+                let pg_id = if row.quote_depth > 0u8 {
+                    row_id.child("bq_w").child("bq_in").child("bq_c").child("pg")
+                } else {
+                    row_id.child("prose").child("pg")
+                }
+                let .Some(pg_r) = scene.rect_of(pg_id) else {
+                    assert false
+                    continue
+                }
+                let .Some(runs_r) = scene.rect_of(pg_id.child("runs")) else {
+                    assert false
+                    continue
+                }
+                assert runs_r.h <= 22.0
+                assert runs_r.x + runs_r.w <= pg_r.x + pg_r.w + 0.5
+                assert runs_r.y + runs_r.h <= row_r.y + row_r.h + 0.5
+                checked_rows += 1u64
+            } else if row.kind is .ListItemLine {
+                for k in 0u64..row.runs.len() {
+                    if row.runs[k].text.contains("🚀") || row.runs[k].text.contains("⭐⭐⭐⭐⭐") {
+                        saw_list_emoji = true
+                    }
+                }
+                let tx_id = if row.quote_depth > 0u8 {
+                    row_id.child("bq_w").child("bq_in").child("bq_c").child("li").child("tx")
+                } else {
+                    row_id.child("prose").child("li").child("tx")
+                }
+                let .Some(tx_r) = scene.rect_of(tx_id) else {
+                    assert false
+                    continue
+                }
+                let .Some(runs_r) = scene.rect_of(tx_id.child("runs")) else {
+                    assert false
+                    continue
+                }
+                assert runs_r.h <= 22.0
+                assert runs_r.x + runs_r.w <= tx_r.x + tx_r.w + 0.5
+                assert runs_r.y + runs_r.h <= row_r.y + row_r.h + 0.5
+                checked_rows += 1u64
+            }
+        }
+        assert checked_rows >= 8u64
+        assert saw_status_row && saw_stars_row && saw_list_emoji && saw_quote_emoji
+    }
+}

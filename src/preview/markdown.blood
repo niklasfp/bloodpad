@@ -1239,6 +1239,33 @@ priv fn is_zero_width_scalar(cp: u32) -> bool {
         || (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
         || (cp >= 0x200Bu32 && cp <= 0x200Du32)
         || cp == 0xFEFFu32
+        || (cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32)
+        || (cp >= 0xE0020u32 && cp <= 0xE007Fu32)
+}
+
+/// Returns `true` for SMP and BMP emoji-presentation Unicode scalars (rendered ~1.46em on GPU).
+priv fn is_emoji_scalar(cp: u32) -> bool {
+    if cp >= 0x1F000u32 {
+        return !(cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32)
+            && !(cp >= 0xE0020u32 && cp <= 0xE007Fu32)
+    }
+    (cp >= 0x231Au32 && cp <= 0x231Bu32)
+        || (cp >= 0x23E9u32 && cp <= 0x23F3u32)
+        || (cp >= 0x23F8u32 && cp <= 0x23FAu32)
+        || (cp >= 0x25FDu32 && cp <= 0x25FEu32)
+        || (cp >= 0x2600u32 && cp <= 0x27BFu32)
+        || (cp >= 0x2B1Bu32 && cp <= 0x2B1Cu32)
+        || cp == 0x2B50u32
+        || cp == 0x2B55u32
+        || cp == 0x3030u32
+        || cp == 0x303Du32
+        || cp == 0x3297u32
+        || cp == 0x3299u32
+}
+
+/// Target base advance (in ems) for emoji-presentation scalars under `style`.
+priv fn emoji_advance_em(style: MdTextStyle) -> f32 {
+    if style is .SansBold { 1.44 * 1.07 } else { 1.44 }
 }
 
 /// Returns `true` for uppercase letters in Latin Extended-A (`0x0100..=0x017F`) and Latin Extended Additional (`0x1E00..=0x1EFF`).
@@ -1280,10 +1307,23 @@ priv fn scalar_advance_em(cp: u32, style: MdTextStyle) -> f32 {
     if is_zero_width_scalar(cp) { return 0.0 }
     if style is .Mono {
         if cp == 0x09u32 { return 0.64 * 4.0 }
+        if cp >= 0xFB50u32 && cp <= 0xFDFFu32 { return 1.95 }
+        if is_emoji_scalar(cp) { return 1.44 }
         if is_wide_scalar(cp) { return 1.15 }
         return 0.64
     }
-    let base: f32 = if is_wide_scalar(cp) {
+    let base: f32 = if is_emoji_scalar(cp) {
+        1.44
+    } else if cp >= 0xFB50u32 && cp <= 0xFDFFu32 {
+        // Arabic Presentation Forms-A ligatures (e.g. U+FDFD `﷽`)
+        1.95
+    } else if (cp >= 0x01C4u32 && cp <= 0x01CCu32)
+        || (cp >= 0x01F1u32 && cp <= 0x01F3u32)
+        || cp == 0x2030u32 || cp == 0x2103u32
+        || cp == 0x2116u32 || cp == 0x2167u32 {
+        // Wide Latin digraphs (Ǆ–ǌ, Ǳ–ǳ) and wide symbols (‰, ℃, №, Ⅷ)
+        1.15
+    } else if is_wide_scalar(cp) {
         1.06
     } else if cp == 0x20u32 {
         0.30
@@ -1324,8 +1364,8 @@ priv fn scalar_advance_em(cp: u32, style: MdTextStyle) -> f32 {
         0.42
     } else if cp == 0x2014u32 || cp == 0x2015u32
         || (cp >= 0x2190u32 && cp <= 0x21FFu32)
-        || (cp >= 0x2500u32 && cp <= 0x27BFu32) {
-        // Em-dash, horizontal bar, arrows, box drawing, geometric shapes, dingbats
+        || (cp >= 0x2500u32 && cp <= 0x25FFu32) {
+        // Em-dash, horizontal bar, arrows, box drawing, geometric shapes
         0.98
     } else if cp == 0x00A9u32 || cp == 0x00AEu32
         || (cp >= 0x00BCu32 && cp <= 0x00BEu32)
@@ -1378,11 +1418,27 @@ pub fn est_layout_text_w(text: str, font_pt: f32, style: MdTextStyle) -> f32 {
     let n = text.len()
     let pos: u64 = 0u64
     let ems: f32 = 0.0
+    let emoji_em = emoji_advance_em(style)
+    let last_em: f32 = 0.0
+    let has_prev = false
     while pos < n {
         let dec = std.text.decode_char(text, pos)
         let step = if dec.len > 0u64 { dec.len } else { 1u64 }
         let cp: u32 = dec.c
-        ems += scalar_advance_em(cp, style)
+        if cp == 0xFE0Fu32 {
+            // VS16 emoji presentation selector upgrades the preceding base scalar to full emoji advance.
+            if has_prev && last_em < emoji_em {
+                ems += emoji_em - last_em
+                last_em = emoji_em
+            }
+        } else {
+            let adv = scalar_advance_em(cp, style)
+            ems += adv
+            if !is_zero_width_scalar(cp) {
+                last_em = adv
+                has_prev = true
+            }
+        }
         pos += step
     }
     let safety: f32 = if style is .Mono { 1.04 } else { 1.05 }
@@ -1436,6 +1492,8 @@ priv fn push_long_token_chunks(
 ) {
     let usable_w = if cap_w > pill_extra + 10.0 { cap_w - pill_extra } else { 10.0 }
     let safety: f32 = if style is .Mono { 1.04 } else { 1.05 }
+    let scale = font_pt * safety
+    let emoji_em = emoji_advance_em(style)
     let n = text.len()
     let pos: u64 = 0u64
     while pos < n {
@@ -1445,15 +1503,42 @@ priv fn push_long_token_chunks(
         }
         let e = pos
         let acc_w: f32 = 0.0
+        let prev_e = pos
+        let prev_w: f32 = 0.0
+        let last_em: f32 = 0.0
+        let has_prev = false
         let last_sep_e: u64 = 0u64
         let last_sep_w: f32 = 0.0
         while e < n {
             let dec = std.text.decode_char(text, e)
             let step = if dec.len > 0u64 { dec.len } else { 1u64 }
             let cp: u32 = dec.c
-            let sw = scalar_advance_em(cp, style) * font_pt * safety
+            let adv_em: f32 = if cp == 0xFE0Fu32 {
+                if has_prev && last_em < emoji_em { emoji_em - last_em } else { 0.0 }
+            } else {
+                scalar_advance_em(cp, style)
+            }
+            let sw = adv_em * scale
             if e > pos && acc_w + sw > usable_w {
-                break
+                if cp == 0xFE0Fu32 {
+                    if prev_e > pos {
+                        // Roll back before the base scalar so `base + U+FE0F` stays atomic on the next chunk.
+                        e = prev_e
+                        acc_w = prev_w
+                        break
+                    }
+                    // Keep a leading `base + U+FE0F` cluster intact even if narrower than one emoji.
+                } else {
+                    break
+                }
+            }
+            if cp == 0xFE0Fu32 {
+                if has_prev && last_em < emoji_em { last_em = emoji_em }
+            } else if !is_zero_width_scalar(cp) {
+                prev_e = e
+                prev_w = acc_w
+                last_em = adv_em
+                has_prev = true
             }
             e += step
             acc_w += sw
@@ -1464,7 +1549,7 @@ priv fn push_long_token_chunks(
                 }
             }
         }
-        if e < n && last_sep_e > pos {
+        if e < n && last_sep_e > pos && last_sep_e <= e {
             e = last_sep_e
             acc_w = last_sep_w
         }
