@@ -40,7 +40,7 @@ Get-FileHash .\bloodpad-v0.1.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
   curl -fsSL https://raw.githubusercontent.com/niklasfp/bloodpad/main/packaging/macos/install.sh | sh
 
   # Specific prerelease tag (prereleases are not GitHub's latest release):
-  curl -fsSL https://raw.githubusercontent.com/niklasfp/bloodpad/main/packaging/macos/install.sh | BLOODPAD_VERSION=v0.1.0-alpha.1 sh
+  curl -fsSL https://raw.githubusercontent.com/niklasfp/bloodpad/main/packaging/macos/install.sh | BLOODPAD_VERSION=v0.1.0-alpha.2 sh
   ```
   If you download the `.zip` in a browser instead, macOS 15+ quarantines the ad-hoc signed bundle (`Right-click → Open` no longer bypasses Gatekeeper on macOS 15+). After moving `BloodPad.app` to `/Applications`, allow it once either via **System Settings → Privacy & Security → Open Anyway** (after dismissing the first warning) or by clearing the download flag in a terminal:
   ```sh
@@ -48,13 +48,13 @@ Get-FileHash .\bloodpad-v0.1.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
   ```
 - **Linux:** Either use the built-in user installer (enables atomic in-app self-updates; see [Signed Updates & Linux Self-Update](updates.md)):
   ```sh
-  ./bloodpad-v0.1.0-alpha.1-x86_64-unknown-linux-gnu/bloodpad --install-linux
+  ./bloodpad-v0.1.0-alpha.2-x86_64-unknown-linux-gnu/bloodpad --install-linux
   ```
   Or extract the `.tar.gz`, copy `bloodpad` onto your `PATH` (for example `~/.local/bin/bloodpad`), and optionally install the desktop entry and icons manually:
   ```sh
   mkdir -p ~/.local/bin ~/.local/share
-  cp bloodpad-v0.1.0-alpha.1-x86_64-unknown-linux-gnu/bloodpad ~/.local/bin/
-  cp -R bloodpad-v0.1.0-alpha.1-x86_64-unknown-linux-gnu/share/. ~/.local/share/
+  cp bloodpad-v0.1.0-alpha.2-x86_64-unknown-linux-gnu/bloodpad ~/.local/bin/
+  cp -R bloodpad-v0.1.0-alpha.2-x86_64-unknown-linux-gnu/share/. ~/.local/share/
   ```
 - **Windows:** Prebuilt `x86_64` release archives are temporarily paused pending upstream [anomalyco/blood#214](https://github.com/anomalyco/blood/issues/214). Once re-enabled, extract the `.zip` into any folder and run `bloodpad.exe` (or add the folder to your user `PATH`).
 

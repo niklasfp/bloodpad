@@ -123,7 +123,7 @@
 curl -fsSL https://raw.githubusercontent.com/niklasfp/bloodpad/main/packaging/macos/install.sh | sh
 
 # Select a prerelease tag (current alpha):
-curl -fsSL https://raw.githubusercontent.com/niklasfp/bloodpad/main/packaging/macos/install.sh | BLOODPAD_VERSION=v0.1.0-alpha.1 sh</code></pre>
+curl -fsSL https://raw.githubusercontent.com/niklasfp/bloodpad/main/packaging/macos/install.sh | BLOODPAD_VERSION=v0.1.0-alpha.2 sh</code></pre>
           <p>
             If you download <code>bloodpad-&lt;tag&gt;-aarch64-apple-darwin.zip</code> in a browser instead, macOS 15+ quarantines the ad-hoc signed bundle (<code>Right-click → Open</code> no longer bypasses Gatekeeper on macOS 15+). After moving <code>BloodPad.app</code> to <code>/Applications</code>, either open it, dismiss the warning, and choose <strong>Open Anyway</strong> in <strong>System Settings → Privacy &amp; Security</strong>, or clear the flag once in a terminal:
           </p>
@@ -137,8 +137,8 @@ open -n -a BloodPad --args /path/to/file.blood</code></pre>
             This installs into <code>~/.local/lib/bloodpad</code>, symlinks <code>~/.local/bin/bloodpad</code>, registers the XDG desktop entry &amp; icons, and enables atomic <code>.tar.zst</code> in-app self-updates:
           </p>
           <pre><code>sha256sum -c --ignore-missing SHA256SUMS.txt
-tar -xzf bloodpad-v0.1.0-alpha.1-x86_64-unknown-linux-gnu.tar.gz
-./bloodpad-v0.1.0-alpha.1-x86_64-unknown-linux-gnu/bloodpad --install-linux
+tar -xzf bloodpad-v0.1.0-alpha.2-x86_64-unknown-linux-gnu.tar.gz
+./bloodpad-v0.1.0-alpha.2-x86_64-unknown-linux-gnu/bloodpad --install-linux
 
 # Remove cleanly anytime:
 bloodpad --uninstall-linux</code></pre>

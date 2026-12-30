@@ -5,7 +5,7 @@
 #
 # A prerelease is not GitHub's latest release; select one explicitly with BLOODPAD_VERSION:
 #
-#   curl -fsSL https://raw.githubusercontent.com/niklasfp/bloodpad/main/packaging/macos/install.sh | BLOODPAD_VERSION=v0.1.0-alpha.1 sh
+#   curl -fsSL https://raw.githubusercontent.com/niklasfp/bloodpad/main/packaging/macos/install.sh | BLOODPAD_VERSION=v0.1.0-alpha.2 sh
 #
 # All steps run inside main so a truncated download never changes the machine.
 
@@ -32,10 +32,10 @@ main() {
     esac
   else
     latest="$(curl -fsSL -o /dev/null -w '%{url_effective}' "${releases}/latest")" ||
-      fail "there is no stable release yet. Pass BLOODPAD_VERSION=v0.1.0-alpha.1 for a prerelease, or build from source."
+      fail "there is no stable release yet. Pass BLOODPAD_VERSION=v0.1.0-alpha.2 for a prerelease, or build from source."
     case "$latest" in
       */releases/tag/v*) tag="${latest##*/}" ;;
-      *) fail "there is no stable release yet. Pass BLOODPAD_VERSION=v0.1.0-alpha.1 for a prerelease, or build from source." ;;
+      *) fail "there is no stable release yet. Pass BLOODPAD_VERSION=v0.1.0-alpha.2 for a prerelease, or build from source." ;;
     esac
   fi
   case "$tag" in
