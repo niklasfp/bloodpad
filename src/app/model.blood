@@ -64,6 +64,11 @@ pub struct PreviewState {
     pub preview_pan_origin_y: f32 = 0.0
     pub preview_sync_scroll: bool = true
     pub md_doc: Option<bloodpad.preview.MdDoc> = .None
+    pub md_doc_rev: u64 = 18446744073709551615u64
+    pub md_doc_truncated: bool = false
+    pub md_layout: bloodpad.preview.MdLayoutCache = bloodpad.preview.MdLayoutCache.empty()
+    pub md_inline_sig: u64 = 0u64
+    pub md_last_sync_line: u64 = 18446744073709551615u64
     pub md_inline_images: Vec<MdInlineTexture> = []
     pub media_meta: Option<bloodpad.preview.MediaMeta> = .None
     pub pending_rgba: Option<bloodpad.preview.PendingTexture> = .None
@@ -968,6 +973,9 @@ pub enum Msg {
     PreviewPanReset
     CyclePreviewBackdrop
     TogglePreviewSyncScroll
+    PreviewScrollWheel { dy: f32, viewport_h: f32 }
+    PreviewScrollToY { y: f32, viewport_h: f32 }
+    PreviewScrollLines { delta: i64, viewport_h: f32 }
     PreviewJumpToSourceLine { line: u64 }
     GifTogglePlay
     GifStepFrame { delta: i64 }

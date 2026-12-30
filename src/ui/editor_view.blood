@@ -582,16 +582,46 @@ priv fn draw_minimap_and_scrollbar(
                     } else {
                         0u64
                     }
+                    // Single linear pass over the visible minimap window (avoids O(count * file_bytes) repeated `line_start_offset` scans!)
+                    let first_ln = if has_folds { bloodpad.folding.visible_to_logical(map_start, raw_total, tab.fold_hidden.view_of()) } else { map_start }
+                    let win_start_off = tab.buf.line_start_offset(first_ln)
+                    let win_rem = if tab.buf.total_bytes > win_start_off { tab.buf.total_bytes - win_start_off } else { 0u64 }
+                    let win_cap: u64 = 262_144u64
+                    let win_bytes = tab.buf.read_range_cached(win_start_off, if win_rem > win_cap { win_cap } else { win_rem })
+                    let wn = win_bytes.len()
+                    let scan_off: u64 = 0u64
+                    let scan_ln: u64 = first_ln
                     for mi in 0u64..count {
                         let vis_i = map_start + mi
                         let ln = if has_folds { bloodpad.folding.visible_to_logical(vis_i, raw_total, tab.fold_hidden.view_of()) } else { vis_i }
-                        let txt = tab.buf.line_text(ln)
-                        if txt.is_empty() { continue }
-                        let indent: u64 = 0u64
-                        while indent < txt.len() && (txt.byte(indent) == ' ' || txt.byte(indent) == '\t') {
-                            indent += if txt.byte(indent) == '\t' { s.settings.tab_size } else { 1u64 }
+                        while scan_ln < ln && scan_off < wn {
+                            if win_bytes[scan_off] == '\n' {
+                                scan_ln += 1u64
+                            }
+                            scan_off += 1u64
                         }
-                        let trimmed_len = if txt.len() > indent { txt.len() - indent } else { 0u64 }
+                        if scan_off >= wn { break }
+                        let l_pos = scan_off
+                        let indent: u64 = 0u64
+                        let pos = l_pos
+                        let scan_lim = if l_pos + 128u64 < wn { l_pos + 128u64 } else { wn }
+                        while pos < scan_lim && (win_bytes[pos] == ' ' || win_bytes[pos] == '\t') {
+                            indent += if win_bytes[pos] == '\t' { s.settings.tab_size } else { 1u64 }
+                            pos += 1u64
+                        }
+                        let content_start = pos
+                        while pos < scan_lim && win_bytes[pos] != '\n' && win_bytes[pos] != '\r' {
+                            pos += 1u64
+                        }
+                        let trimmed_len = if pos > content_start { pos - content_start } else { 0u64 }
+                        // Advance `scan_off` to the start of the next line for O(1) amortized progression
+                        while scan_off < wn && win_bytes[scan_off] != '\n' {
+                            scan_off += 1u64
+                        }
+                        if scan_off < wn {
+                            scan_off += 1u64
+                            scan_ln += 1u64
+                        }
                         if trimmed_len == 0u64 { continue }
                         let x0_raw = (indent.to_f32()) * 0.55
                         let x0 = if x0_raw > 26.0 { 26.0 } else { x0_raw }
@@ -599,7 +629,7 @@ priv fn draw_minimap_and_scrollbar(
                         let x1_raw = x0 + (if w_raw < 4.0 { 4.0 } else { w_raw })
                         let x1 = if x1_raw > inner_w - 2.0 { inner_w - 2.0 } else { x1_raw }
                         let y = (mi.to_f32()) * pitch + 1.5
-                        let is_comment = txt.trim().starts_with("//") || txt.trim().starts_with("#")
+                        let is_comment = (win_bytes[content_start] == '#') || (content_start + 1u64 < pos && win_bytes[content_start] == '/' && win_bytes[content_start + 1u64] == '/')
                         let bar_col = if ln == cur_ln {
                             p.accent.with_alpha(0.92)
                         } else if bloodpad.state.is_bookmarked(tab, ln) {
@@ -747,7 +777,16 @@ priv fn draw_editor_pane(
         draw_home_view(mut v, p, s)
         return
     }
-    let tab = s.tabs[s.active_tab]
+    // Pass `s.tabs[s.active_tab]` directly to a borrowed parameter so Blood never deep-clones `TabDoc` per frame!
+    draw_editor_pane_for_tab(mut v, p, s, s.tabs[s.active_tab])
+}
+
+priv fn draw_editor_pane_for_tab(
+    mut v: ui.View<bloodpad.model.Msg>,
+    p: bloodpad.theme.Palette,
+    s: bloodpad.model.EditorState,
+    tab: bloodpad.model.TabDoc,
+) {
     let ws_w_est: f32 = if s.workspace.open && !s.workspace.root_path.is_empty() { s.workspace_w + 5.0 } else { 0.0 }
     let out_w_est: f32 = if s.outline_open && !(tab.preview.kind is .Image) { s.outline_w + 5.0 } else { 0.0 }
     let avail_body_w: f32 = if s.viewport_w > ws_w_est + out_w_est + 160.0 { s.viewport_w - ws_w_est - out_w_est } else { 280.0 }
@@ -784,7 +823,7 @@ priv fn draw_editor_pane(
             if is_image_tab || is_svg_tab {
                 draw_media_preview_pane(mut v, p, s, tab, avail_body_w, avail_body_h)
             } else {
-                draw_markdown_preview_pane(mut v, p, s, tab, avail_body_w)
+                draw_markdown_preview_pane(mut v, p, s, tab, avail_body_w, avail_body_h)
             }
             if s.outline_open && !is_image_tab {
                 draw_v_splitter(mut v, p, "out_splitter", 3u8, s.drag_splitter == 3u8, false)
@@ -871,17 +910,16 @@ priv fn draw_editor_pane(
     let pre_slot: u64 = 0u64
     for ri in 0u64..tab.hl_lines.len() {
         if pre_slot >= s.viewport_rows { break }
-        let hl = tab.hl_lines[ri]
         if s.word_wrap {
-            let segs = compute_wrap_segments(hl.text, vis_cols)
+            let segs = compute_wrap_segments(tab.hl_lines[ri].text, vis_cols)
             for si in 0u64..segs.len() {
                 if pre_slot >= s.viewport_rows { break }
-                vis_line_map.push(hl.line_idx)
+                vis_line_map.push(tab.hl_lines[ri].line_idx)
                 vis_col_map.push(segs[si].0)
                 pre_slot += 1u64
             }
         } else {
-            vis_line_map.push(hl.line_idx)
+            vis_line_map.push(tab.hl_lines[ri].line_idx)
             vis_col_map.push(scroll_col)
             pre_slot += 1u64
         }
@@ -914,13 +952,14 @@ priv fn draw_editor_pane(
         v.col("code_col", ui.Box { w: if has_split { .Fixed { pt: code_col_fixed } } else { .Fill }, h: .Fill, gap: 0.0 }) { mut v =>
             v.col("code_surface", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: surface_st }) { mut v =>
                 let visual_slot: u64 = 0u64
+                let unwrap_cap_cols = vis_cols + 48u64
                 for ri in 0u64..tab.hl_lines.len() {
                     if visual_slot >= s.viewport_rows { break }
-                    let hl = tab.hl_lines[ri]
-                    let ln = hl.line_idx
+                    let ln = tab.hl_lines[ri].line_idx
+                    let tlen = tab.hl_lines[ri].text.len()
                     let is_cur = ln == cur_line
                     let is_bm = bloodpad.state.is_bookmarked(tab, ln)
-                    let lb_start = hl.byte_start
+                    let lb_start = tab.hl_lines[ri].byte_start
 
                     let row_matches: Vec<LineMatchSpan> = []
                     for hi in 0u64..tab.find_hits.len() {
@@ -942,11 +981,11 @@ priv fn draw_editor_pane(
                     // Scan active Five-Pen tokens on this visible line (instant substring scan over visible lines only)
                     for pi in 0u64..s.pens.len() {
                         let needle = s.pens[pi]
-                        if needle.is_empty() || needle.len() > hl.text.len() { continue }
+                        if needle.is_empty() || needle.len() > tlen { continue }
                         let scan_at: u64 = 0u64
-                        while scan_at < hl.text.len() && row_matches.len() < 24u64 {
+                        while scan_at < tlen && row_matches.len() < 24u64 {
                             let found_at: Option<u64> = try {
-                                .Some(hl.text.find_from(needle, scan_at)?)
+                                .Some(tab.hl_lines[ri].text.find_from(needle, scan_at)?)
                             } catch {
                                 NotFound => .None
                             }
@@ -962,11 +1001,11 @@ priv fn draw_editor_pane(
                     }
 
                     // Smart Word Highlighting: soft viewport occurrence marks (pen == 98)
-                    if !smart_word.is_empty() && smart_word.len() <= hl.text.len() {
+                    if !smart_word.is_empty() && smart_word.len() <= tlen {
                         let sw_at: u64 = 0u64
-                        while sw_at < hl.text.len() && row_matches.len() < 32u64 {
+                        while sw_at < tlen && row_matches.len() < 32u64 {
                             let found_sw: Option<u64> = try {
-                                .Some(hl.text.find_from(smart_word, sw_at)?)
+                                .Some(tab.hl_lines[ri].text.find_from(smart_word, sw_at)?)
                             } catch {
                                 NotFound => .None
                             }
@@ -1003,7 +1042,7 @@ priv fn draw_editor_pane(
                     }
 
                     if s.word_wrap {
-                        let segs = compute_wrap_segments(hl.text, vis_cols)
+                        let segs = compute_wrap_segments(tab.hl_lines[ri].text, vis_cols)
                         for si in 0u64..segs.len() {
                             if visual_slot >= s.viewport_rows { break }
                             let seg = segs[si]
@@ -1012,7 +1051,7 @@ priv fn draw_editor_pane(
                                 p,
                                 s,
                                 visual_slot,
-                                hl,
+                                tab.hl_lines[ri],
                                 seg.0,
                                 seg.1,
                                 si > 0u64,
@@ -1035,14 +1074,15 @@ priv fn draw_editor_pane(
                             visual_slot += 1u64
                         }
                     } else {
+                        let seg_end = if scroll_col + unwrap_cap_cols < tlen { scroll_col + unwrap_cap_cols } else { tlen }
                         draw_code_line(
                             mut v,
                             p,
                             s,
                             visual_slot,
-                            hl,
+                            tab.hl_lines[ri],
                             scroll_col,
-                            hl.text.len(),
+                            seg_end,
                             false,
                             gutter_w,
                             line_digits,
@@ -1345,7 +1385,7 @@ priv fn draw_editor_pane(
             if is_svg_tab {
                 draw_media_preview_pane(mut v, p, s, tab, preview_pane_w, avail_body_h)
             } else {
-                draw_markdown_preview_pane(mut v, p, s, tab, preview_pane_w)
+                draw_markdown_preview_pane(mut v, p, s, tab, preview_pane_w, avail_body_h)
             }
         }
 

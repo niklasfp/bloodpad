@@ -1114,3 +1114,221 @@ test "rich preview strict context-awareness across Text, Markdown, SVG, and Imag
         }
     }
 }
+
+/// Helper: asserts every listed child pill inside `hdr_id` has single-line height (`<= 28pt`)
+/// and stays strictly inside `hdr_id`'s bounds without horizontal overflow or vertical wrapping.
+priv fn assert_pills_single_line_in_header(
+    scene: ui.Scene<bloodpad.model.Msg>,
+    hdr_id: ui.Id,
+    right_id: ui.Id,
+    pill_names: [str],
+) {
+    let .Some(hr) = scene.rect_of(hdr_id) else {
+        assert false
+        return
+    }
+    let prev_right: f32 = -1.0
+    for i in 0u64..pill_names.len() {
+        let pid = right_id.child(pill_names[i])
+        let .Some(pr) = scene.rect_of(pid) else {
+            assert false
+            return
+        }
+        assert pr.w >= 14.0
+        assert pr.h >= 14.0 && pr.h <= 28.0
+        assert pr.x >= hr.x - 0.5
+        assert pr.x + pr.w <= hr.x + hr.w + 1.0
+        assert pr.y >= hr.y - 0.5
+        assert pr.y + pr.h <= hr.y + hr.h + 1.0
+        if prev_right > 0.0 {
+            assert pr.x >= prev_right - 0.5
+        }
+        prev_right = pr.x + pr.w
+    }
+}
+
+test "virtualized Markdown Preview caches layout across scroll frames, bounds mounted nodes, and keeps sync/jump/links/invalidation" {
+    // Construct a self-contained 210 KB+ Markdown document with multi-run 27 KB lines, tables,
+    // blockquotes, code blocks, links, and a local inline image (mirroring glintdiff/AGENTS.md).
+    let b = std.bytes.Bytes.with_capacity(230_000u64)
+    b.push_str("# Large Markdown Virtualization Benchmark\n\n")
+    b.push_str("Read [BloodPad Docs](https://example.com/bloodpad) or jump to [Final Section](#final-section).\n\n")
+    b.push_str("![Diagram](diagram.png)\n\n")
+    for sec in 0u64..10u64 {
+        b.push_str("## Section $sec — Detailed Architecture\n\n")
+        b.push_str("- **Module `core_${sec}`**: ")
+        // Each section includes a ~20 KB single line with mixed bold, inline code, and prose!
+        for rep in 0u64..260u64 {
+            b.push_str("Handles **subsystem_${sec}_${rep}** via `fn_route_${rep}(ctx)` and preserves deterministic zero-copy slices. ")
+        }
+        b.push_str("\n\n> Quoted architecture note for section $sec with `invariants`.\n\n")
+        b.push_str("| Metric | Value |\n| :--- | ---: |\n| Section | `$sec` |\n| Status | Active |\n\n")
+        b.push_str("```blood\npub fn section_${sec}() -> u64 { ${sec}u64 }\n```\n\n")
+    }
+    b.push_str("## Final Section\n\nReached the end of the 200 KB Markdown document.\n")
+    let big_md = b.to_str()?
+    assert big_md.len() > 200_000u64
+
+    let st = bloodpad.state.state_with_tab("AGENTS.md", "/tmp/AGENTS.md", bloodpad.buffer.TextBuffer.from_str(big_md))
+    bloodpad.state.reduce(mut st, .SetViewportSize { w: 1380.0, h: 860.0 })
+    bloodpad.state.reduce(mut st, .SetPreviewLayout { layout: .Split })
+    assert st.tabs[0].preview.md_layout.valid
+    let total_rows = st.tabs[0].preview.md_layout.rows.len()
+    assert total_rows > 1500u64
+    let builds_after_open = st.tabs[0].preview.md_layout.build_count
+    assert builds_after_open == 1u64
+
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<bloodpad.model.Msg>(16384u64, 1380.0, 860.0)
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    let split_nodes_top = scene.slab.v.decl.len()
+    // Virtualization invariant: even on a 210 KB+ doc (>1500 visual rows), mounted UI nodes stay strictly bounded!
+    assert split_nodes_top < 2800u64
+
+    let scroll_id = bloodpad.gui.md_preview_scroll_widget_id()
+    let .Some(sr) = scene.rect_of(scroll_id) else {
+        assert false
+        return
+    }
+    // Row 0 is mounted at top; bottom row is NOT mounted!
+    assert scene.rect_of(scroll_id.index(0u64)).is_some()
+    assert scene.rect_of(scroll_id.index(total_rows - 1u64)).is_none()
+
+    // Drive real `.Wheel` events over the Markdown preview pane in Split mode -> ZERO layout rebuilds!
+    for _step in 0u64..12u64 {
+        scene.input_with(
+            mut st,
+            .Wheel { x: sr.x + 100.0, y: sr.y + 120.0, dy: 420.0, dx: 0.0, phase: .Changed, momentum_phase: .None, precise: true },
+            bloodpad.gui.draw,
+            bloodpad.gui.on_msg,
+        )
+        scene.invalidate()
+        let _ = scene.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    }
+    assert st.tabs[0].preview.preview_scroll_y > 3000.0
+    assert st.tabs[0].preview.md_layout.build_count == builds_after_open // ZERO re-wrapping on scroll!
+    assert scene.slab.v.decl.len() < 2800u64
+    // Top row 0 has cleanly unmounted after scrolling past 3000pt!
+    assert scene.rect_of(scroll_id.index(0u64)).is_none()
+
+    // Scroll directly to the bottom -> last row mounts, total nodes stay bounded, still ZERO layout rebuilds!
+    bloodpad.state.reduce(mut st, .PreviewScrollToY { y: st.tabs[0].preview.md_layout.total_h, viewport_h: 720.0 })
+    scene.invalidate()
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    assert scene.rect_of(scroll_id.index(total_rows - 1u64)).is_some()
+    assert scene.slab.v.decl.len() < 2800u64
+    assert st.tabs[0].preview.md_layout.build_count == builds_after_open
+
+    // Verify Split Sync Scroll tracks source `ScrollToLine` accurately!
+    bloodpad.state.reduce(mut st, .ScrollToLine { line: 0u64 })
+    assert st.tabs[0].preview.preview_scroll_y < 10.0
+    let mid_src = st.tabs[0].buf.total_lines / 2u64
+    bloodpad.state.reduce(mut st, .ScrollToLine { line: mid_src })
+    assert st.tabs[0].preview.preview_scroll_y > 1000.0
+
+    // Verify click-to-jump (`PreviewJumpToSourceLine`) and safe external/anchor links (`OpenMarkdownLink`)
+    bloodpad.state.reduce(mut st, .PreviewJumpToSourceLine { line: 10u64 })
+    let (cln, _) = st.tabs[0].buf.offset_to_line_col(st.tabs[0].cursor)
+    assert cln == 10u64
+    bloodpad.state.reduce(mut st, .OpenMarkdownLink { href: "https://example.com/bloodpad" })
+    assert st.pending_io is .OpenReleaseUrl { .. }
+    st.pending_io = .None
+    bloodpad.state.reduce(mut st, .OpenMarkdownLink { href: "#final-section" })
+    assert st.tabs[0].preview.preview_scroll_y > 5000.0
+
+    // Switch to Full Preview mode -> layout rebuilds ONCE for wider column, then stays cached across scroll frames!
+    bloodpad.state.reduce(mut st, .SetPreviewLayout { layout: .Full })
+    let builds_full = st.tabs[0].preview.md_layout.build_count
+    assert builds_full == builds_after_open + 1u64
+    scene.invalidate()
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    assert scene.slab.v.decl.len() < 2800u64
+    // Scroll via `.PreviewScrollLines` (PageDown / Home / End) with ZERO layout rebuilds!
+    bloodpad.state.reduce(mut st, .PreviewScrollLines { delta: -1_000_000, viewport_h: 720.0 })
+    assert st.tabs[0].preview.preview_scroll_y == 0.0
+    bloodpad.state.reduce(mut st, .PreviewScrollLines { delta: 1_000_000, viewport_h: 720.0 })
+    assert st.tabs[0].preview.preview_scroll_y > 1000.0
+    assert st.tabs[0].preview.md_layout.build_count == builds_full
+
+    // Verify local inline image loading bumps layout & updates image dimensions cleanly
+    let px = Vec.filled<u8>(8u64 * 8u64 * 4u64, 200u8)
+    let tid = st.tabs[0].id
+    bloodpad.state.reduce(mut st, .MarkdownInlineImageLoaded {
+        tab_id: tid
+        dest: "diagram.png"
+        tex: .Some(bloodpad.preview.PendingTexture { w: 200u32, h: 120u32, rgba: move px })
+    })
+    assert st.tabs[0].preview.md_layout.build_count == builds_full + 1u64
+
+    // Verify ReloadLoaded invalidates stale md_doc + md_layout cleanly
+    let builds_before_reload = st.tabs[0].preview.md_layout.build_count
+    bloodpad.state.reduce(mut st, .ReloadLoaded { buf: bloodpad.buffer.TextBuffer.from_str("# Fresh\n\nReloaded body.\n") })
+    assert st.tabs[0].preview.md_layout.valid
+    assert st.tabs[0].preview.md_layout.build_count == builds_before_reload + 1u64
+    assert st.tabs[0].preview.md_layout.rows.len() < 20u64
+}
+
+test "responsive preview toolbars stay single-line without vertical wrap or overflow at narrow split widths" {
+    let sh = ui.FakeShell {}
+    let svg_src = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1024\" height=\"1024\" viewBox=\"0 0 1024 1024\"><rect width=\"1024\" height=\"1024\" fill=\"#38bdf8\"/></svg>"
+    let md_src = "# Narrow Split Title\n\nSome **Markdown** prose with `code`.\n"
+    let svg_pills: [str; 8] = ["svg_m_prev", "svg_m_split", "svg_m_src", "media_bg_btn", "media_zout", "media_zval", "media_zin", "media_zfit"]
+    let img_pills: [str; 5] = ["media_bg_btn", "media_zout", "media_zval", "media_zin", "media_zfit"]
+    let md_pills: [str; 4] = ["md_lay_split", "md_lay_full", "md_sync", "md_close"]
+
+    // Test narrow split panes across window widths producing right-hand pane_w ~ 340pt, 460pt, 520pt, and 1024x720!
+    let test_widths: [f32; 4] = [690.0, 928.0, 1024.0, 1048.0]
+    for wi in 0u64..4u64 {
+        let win_w = test_widths[wi]
+        let win_h: f32 = 720.0
+
+        // 1. SVG Split Preview (`1024x1024 viewBox` + Preview|Split|Source|Dark|-|40%|+|Fit)
+        let st_svg = bloodpad.state.initial_state()
+        bloodpad.state.reduce(mut st_svg, .OpenFileLoaded {
+            title: "icon.svg"
+            path: "/tmp/icon.svg"
+            buf: bloodpad.buffer.TextBuffer.from_str(svg_src)
+        })
+        bloodpad.state.reduce(mut st_svg, .SetViewportSize { w: win_w, h: win_h })
+        bloodpad.state.reduce(mut st_svg, .SetPreviewLayout { layout: .Split })
+        let sc_svg = ui.Scene.open<bloodpad.model.Msg>(8192u64, win_w, win_h)
+        let _ = sc_svg.step_with(st_svg, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+        let svg_hdr = ui.key("root").child("shell").child("editor_body").child("media_preview_pane").child("media_hdr")
+        assert_pills_single_line_in_header(sc_svg, svg_hdr, svg_hdr.child("media_hdr_r"), svg_pills)
+
+        // 2. Markdown Split Preview (including Truncated badge!)
+        let st_md = bloodpad.state.state_with_tab("README.md", "/tmp/README.md", bloodpad.buffer.TextBuffer.from_str(md_src))
+        bloodpad.state.reduce(mut st_md, .SetViewportSize { w: win_w, h: win_h })
+        bloodpad.state.reduce(mut st_md, .SetPreviewLayout { layout: .Split })
+        st_md.tabs[0].preview.md_doc_truncated = true
+        let sc_md = ui.Scene.open<bloodpad.model.Msg>(8192u64, win_w, win_h)
+        let _ = sc_md.step_with(st_md, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+        let md_hdr = ui.key("root").child("shell").child("editor_body").child("md_preview_pane").child("md_preview_hdr")
+        assert_pills_single_line_in_header(sc_md, md_hdr, md_hdr.child("md_hdr_r"), md_pills)
+    }
+
+    // 3. Narrow Raster Image Preview (16-bit / zoomed / panned) at 360pt and 480pt window widths!
+    let px = Vec.filled<u8>(600u64 * 400u64 * 4u64, 180u8)
+    let png_b = image.png_encode(image.Image { w: 600u32, h: 400u32, pixels: move px })?
+    let img_widths: [f32; 2] = [360.0, 480.0]
+    for ii in 0u64..2u64 {
+        let iw = img_widths[ii]
+        let dec = bloodpad.preview.decode_raster_bytes(png_b.view_of(), "wide.png", 4096u32)
+        let st_img = bloodpad.state.initial_state()
+        bloodpad.state.reduce(mut st_img, .SetViewportSize { w: iw, h: 640.0 })
+        bloodpad.state.reduce(mut st_img, .OpenMediaLoaded {
+            title: "wide.png"
+            path: "/tmp/wide.png"
+            meta: move dec.meta
+            rgba: move dec.texture
+            replace_active: false
+        })
+        bloodpad.state.reduce(mut st_img, .PreviewZoomReset)
+        bloodpad.state.reduce(mut st_img, .PreviewZoomIn)
+        bloodpad.state.reduce(mut st_img, .PreviewPan { dx: -50.0, dy: 0.0 })
+        let sc_img = ui.Scene.open<bloodpad.model.Msg>(8192u64, iw, 640.0)
+        let _ = sc_img.step_with(st_img, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+        let img_hdr = ui.key("root").child("shell").child("editor_body").child("media_preview_pane").child("media_hdr")
+        assert_pills_single_line_in_header(sc_img, img_hdr, img_hdr.child("media_hdr_r"), img_pills)
+    }
+}

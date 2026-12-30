@@ -6,7 +6,7 @@ namespace bloodpad.gui
 // =============================================================================
 
 pub fn list_scenes() -> str {
-    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\nfind-in-files\ncode-folding\nsplit-view\nsummary-modal\ntier3-sidebars\nmacro-modal\nhome-page\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\ncommand-palette\nquick-open-modal\nquick-open-empty\ncontext-menu-editor\ncontext-menu-tab\nhover-tooltip\nsettings-modal\nsettings-typography\nsettings-updates\nsettings-updates-available\nsettings-updates-staged\nabout-modal\nabout-update-available\nupdate-restart-modal\nfile-menu\nnarrow-1024\ndiff-side-by-side\ndiff-inline\ngit-gutter-status\nmarkdown-preview-split\nmarkdown-preview-light\nsvg-preview-tab\nimage-preview-tab\nimage-preview-16bit\nmarkdown-preview-narrow\n"
+    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\nfind-in-files\ncode-folding\nsplit-view\nsummary-modal\ntier3-sidebars\nmacro-modal\nhome-page\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\ncommand-palette\nquick-open-modal\nquick-open-empty\ncontext-menu-editor\ncontext-menu-tab\nhover-tooltip\nsettings-modal\nsettings-typography\nsettings-updates\nsettings-updates-available\nsettings-updates-staged\nabout-modal\nabout-update-available\nupdate-restart-modal\nfile-menu\nnarrow-1024\ndiff-side-by-side\ndiff-inline\ngit-gutter-status\nmarkdown-preview-split\nmarkdown-preview-full\nmarkdown-preview-light\nsvg-preview-tab\nsvg-preview-split\nimage-preview-tab\nimage-preview-16bit\nmarkdown-preview-narrow\n"
 }
 
 /// Deterministic fixture base text for `diff-side-by-side`, `diff-inline`, and `git-gutter-status` scenes.
@@ -216,7 +216,7 @@ pub fn render_single_scene(
             let _ = open_path_into_state(mut state, open_paths[fi].clone(), threshold, false)
         }
         bloodpad.state.sync_host_buffers(mut state)
-    } else if scene_name == "markdown-preview-split" || scene_name == "markdown-preview-light" || scene_name == "markdown-preview-narrow" {
+    } else if scene_name == "markdown-preview-split" || scene_name == "markdown-preview-full" || scene_name == "markdown-preview-light" || scene_name == "markdown-preview-narrow" {
         if scene_name == "markdown-preview-light" {
             bloodpad.state.reduce(mut state, .SetTheme { id: .ClassicLight })
         } else {
@@ -227,7 +227,8 @@ pub fn render_single_scene(
             path: ""
             buf: bloodpad.buffer.TextBuffer.from_str(sample_audit_markdown())
         })
-        bloodpad.state.reduce(mut state, .SetPreviewLayout { layout: .Split })
+        let md_lay: bloodpad.model.PreviewLayout = if scene_name == "markdown-preview-full" { .Full } else { .Split }
+        bloodpad.state.reduce(mut state, .SetPreviewLayout { layout: md_lay })
         // Stage a synthetic inline local image texture for `emblem.png` so inline image rendering is verified too!
         let emb_png = make_synthetic_audit_png(220u32, 140u32)
         let emb_dec = bloodpad.preview.decode_raster_bytes(emb_png.view_of(), "emblem.png", 1024u32)
@@ -239,7 +240,7 @@ pub fn render_single_scene(
                 tex: move emb_dec.texture
             })
         }
-    } else if scene_name == "svg-preview-tab" {
+    } else if scene_name == "svg-preview-tab" || scene_name == "svg-preview-split" {
         bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
         bloodpad.state.reduce(mut state, .OpenFileLoaded {
             title: "bloodpad_emblem.svg"

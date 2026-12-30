@@ -385,3 +385,84 @@ test "large edited Markdown piece table parses in linear time with exact post-ed
     }
     assert saw_code && saw_tbl
 }
+
+test "MdLayoutCache wraps 27 KB lines into bounded visual rows with O(log N) visible_range and source-line mapping" {
+    let grammars = bloodpad.textmate.builtin_grammars()
+    let b = std.bytes.Bytes.with_capacity(64_000u64)
+    b.push_str("# Giant Markdown Layout Stress\n\n")
+    // Single-run 27 KB plain paragraph (must NOT stay unwrapped in a single huge MdRun!)
+    for i in 0u64..420u64 {
+        b.push_str("alpha_segment_${i} beta_token gamma_prose delta_layout epsilon_wrap ")
+    }
+    b.push_str("\n\n")
+    // Unbroken 600-byte single token without spaces + giant inline code pill
+    let unbroken = std.bytes.Bytes.with_capacity(700u64)
+    for _k in 0u64..20u64 {
+        unbroken.push_str("superlong/segment_without_any_spaces/")
+    }
+    let unbroken_s = unbroken.to_str()?
+    b.push_str("Link & token: $unbroken_s and `$unbroken_s` end.\n\n")
+    // Nested blockquote, task list, table, code block, image, and HR
+    b.push_str("> **Quoted** line with `inline_code` and *emphasis*.\n>\n> Second quoted paragraph.\n\n")
+    b.push_str("- [x] First task item with **bold** and [docs](https://example.com/docs)\n")
+    b.push_str("- [ ] Second task item\n\n")
+    b.push_str("| Col A | Col B |\n| :--- | ---: |\n| **Row 1** | `42` |\n| Row 2 | 99 |\n\n")
+    b.push_str("```blood\npub fn demo() -> u64 { 42u64 }\n```\n\n---\n\n![Logo](logo.png)\n")
+
+    let src = b.to_str()?
+    let buf = bloodpad.buffer.TextBuffer.from_str(src)
+    let doc = bloodpad.preview.parse_markdown_doc(buf, grammars.view_of(), bloodpad.preview.MAX_PREVIEW_MARKDOWN_BYTES)
+    let dims: Vec<bloodpad.preview.MdInlineDim> = [
+        bloodpad.preview.MdInlineDim { dest: "logo.png", w: 320u32, h: 180u32 }
+    ]
+    let layout = bloodpad.preview.build_md_layout(doc, 480.0, 120u64, 100u64, 1u64, dims.view_of(), 0u64)
+
+    assert layout.valid
+    assert layout.build_count == 1u64
+    assert layout.rows.len() > 200u64
+    assert layout.total_h > 4000.0
+
+    // Verify monotonic cumulative y offsets, positive heights, and strictly bounded run lengths (no 27 KB single run!)
+    let prev_y: f32 = 0.0
+    let max_run_len: u64 = 0u64
+    let saw_quote = false
+    let saw_code = false
+    let saw_table = false
+    let saw_img = false
+    for ri in 0u64..layout.rows.len() {
+        assert layout.rows[ri].h > 0.0
+        assert layout.rows[ri].y >= prev_y - 0.01
+        prev_y = layout.rows[ri].y + layout.rows[ri].h
+        if layout.rows[ri].quote_depth > 0u8 { saw_quote = true }
+        if layout.rows[ri].kind is .CodeLine { saw_code = true }
+        if layout.rows[ri].kind is .TableRow { saw_table = true }
+        if layout.rows[ri].kind is .ImageCard {
+            saw_img = true
+            assert layout.rows[ri].img_w > 0.0 && layout.rows[ri].img_h > 0.0
+        }
+        for k in 0u64..layout.rows[ri].runs.len() {
+            let rl = layout.rows[ri].runs[k].text.len()
+            if rl > max_run_len { max_run_len = rl }
+        }
+    }
+    assert saw_quote && saw_code && saw_table && saw_img
+    assert max_run_len < 160u64 // Bounded single-line text — never a 27 KB or 600 B run!
+
+    // Verify O(log N) visible_range returns small bounded windows at top, middle, and bottom
+    let (f0, e0) = layout.visible_range(0.0, 760.0)
+    assert f0 == 0u64 && e0 > f0 && (e0 - f0) < 60u64
+    let mid_y = layout.total_h * 0.5
+    let (fm, em) = layout.visible_range(mid_y, mid_y + 760.0)
+    assert fm > 0u64 && em > fm && (em - fm) < 60u64
+    let bot_y = layout.total_h - 760.0
+    let (fb, eb) = layout.visible_range(bot_y, layout.total_h + 100.0)
+    assert fb > fm && eb == layout.rows.len()
+
+    // Verify source-line mapping progresses monotonically
+    let y_top = layout.y_for_source_line(0u64)
+    let y_mid = layout.y_for_source_line(4u64)
+    let y_end = layout.y_for_source_line(20u64)
+    assert y_top == 0.0
+    assert y_mid > y_top
+    assert y_end >= y_mid
+}

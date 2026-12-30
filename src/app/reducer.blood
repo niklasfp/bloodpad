@@ -5,6 +5,7 @@ namespace bloodpad.state
 pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
     reduce_inner(mut s, move msg)
     sync_diff_live_state(mut s)
+    sync_md_preview_live_state(mut s)
 }
 
 priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
@@ -1572,6 +1573,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
                 let clamped_v = if line > max_v { max_v } else { line }
                 bloodpad.folding.visible_to_logical(clamped_v, total, s.tabs[idx].fold_hidden.view_of())
             }
+            s.tabs[idx].preview.md_last_sync_line = 18446744073709551615u64
             if clamped != s.tabs[idx].scroll_line {
                 s.tabs[idx].scroll_line = clamped
                 if s.split_open && s.split_sync_v {
@@ -4438,6 +4440,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
             } else {
                 if !(layout is .Off) {
                     let _ = clear_failed_md_inline_images(mut s.tabs[idx])
+                    s.tabs[idx].preview.md_last_sync_line = 18446744073709551615u64
                     sync_active_markdown_preview(mut s)
                 }
                 let lbl = match layout {
@@ -4563,6 +4566,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
                         }
                     }
                 }
+                s.tabs[ti].preview.md_inline_sig += 1u64
                 break
             }
         }
@@ -4689,11 +4693,63 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
             if s.active_tab >= s.tabs.len() { return }
             let idx = s.active_tab
             s.tabs[idx].preview.preview_sync_scroll = !s.tabs[idx].preview.preview_sync_scroll
+            if s.tabs[idx].preview.preview_sync_scroll {
+                s.tabs[idx].preview.md_last_sync_line = 18446744073709551615u64
+            }
             s.status_toast = if s.tabs[idx].preview.preview_sync_scroll {
                 "Preview Scroll Sync: ON"
             } else {
                 "Preview Scroll Sync: OFF"
             }
+        }
+        .PreviewScrollWheel { dy, viewport_h } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            if !is_markdown_tab(s.tabs[idx], s.grammars.view_of()) || (s.tabs[idx].preview.preview_layout is .Off) {
+                return
+            }
+            let _ = ensure_active_md_layout(mut s)
+            let vh = if viewport_h > 64.0 { viewport_h } else { 200.0 }
+            let total_h = s.tabs[idx].preview.md_layout.total_h
+            let max_y = if total_h > vh { total_h - vh } else { 0.0 }
+            let speed = (s.settings.scroll_speed_pct.to_f32()) / 100.0
+            let next_y = s.tabs[idx].preview.preview_scroll_y + (dy * speed)
+            s.tabs[idx].preview.preview_scroll_y = if next_y < 0.0 { 0.0 } else if next_y > max_y { max_y } else { next_y }
+            // Keep sync baseline pinned to current source line so manual preview scrolling isn't snapped back.
+            s.tabs[idx].preview.md_last_sync_line = s.tabs[idx].scroll_line
+        }
+        .PreviewScrollToY { y, viewport_h } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            if !is_markdown_tab(s.tabs[idx], s.grammars.view_of()) || (s.tabs[idx].preview.preview_layout is .Off) {
+                return
+            }
+            let _ = ensure_active_md_layout(mut s)
+            let vh = if viewport_h > 64.0 { viewport_h } else { 200.0 }
+            let total_h = s.tabs[idx].preview.md_layout.total_h
+            let max_y = if total_h > vh { total_h - vh } else { 0.0 }
+            s.tabs[idx].preview.preview_scroll_y = if y < 0.0 { 0.0 } else if y > max_y { max_y } else { y }
+            s.tabs[idx].preview.md_last_sync_line = s.tabs[idx].scroll_line
+        }
+        .PreviewScrollLines { delta, viewport_h } => {
+            if s.active_tab >= s.tabs.len() { return }
+            let idx = s.active_tab
+            if !is_markdown_tab(s.tabs[idx], s.grammars.view_of()) || (s.tabs[idx].preview.preview_layout is .Off) {
+                return
+            }
+            let _ = ensure_active_md_layout(mut s)
+            let vh = if viewport_h > 64.0 { viewport_h } else { 200.0 }
+            let total_h = s.tabs[idx].preview.md_layout.total_h
+            let max_y = if total_h > vh { total_h - vh } else { 0.0 }
+            let next_y: f32 = if delta <= -1_000_000 {
+                0.0
+            } else if delta >= 1_000_000 {
+                max_y
+            } else {
+                s.tabs[idx].preview.preview_scroll_y + (delta.to_f32() * 28.0)
+            }
+            s.tabs[idx].preview.preview_scroll_y = if next_y < 0.0 { 0.0 } else if next_y > max_y { max_y } else { next_y }
+            s.tabs[idx].preview.md_last_sync_line = s.tabs[idx].scroll_line
         }
         .PreviewJumpToSourceLine { line } => {
             if s.active_tab >= s.tabs.len() { return }
@@ -4708,6 +4764,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
             s.tabs[idx].preferred_col = 0u64
             let half = s.viewport_rows / 3u64
             s.tabs[idx].scroll_line = if clamped > half { clamped - half } else { 0u64 }
+            s.tabs[idx].preview.md_last_sync_line = s.tabs[idx].scroll_line
             s.tabs[idx].hl_valid = false
             refresh_active_highlights(mut s)
             s.status_toast = "Jumped to Ln ${clamped + 1u64}"
@@ -4779,12 +4836,26 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
             }
             if trimmed.starts_with("#") {
                 if s.active_tab < s.tabs.len() {
-                    let target_ln: Option<u64> = match s.tabs[s.active_tab].preview.md_doc {
-                        .Some(doc) => bloodpad.preview.find_heading_line_for_anchor(doc, trimmed)
-                        .None => .None
+                    let idx = s.active_tab
+                    let target_ln: Option<u64> = .None
+                    let taken = std.mem.replace(mut s.tabs[idx].preview.md_doc, .None)
+                    if move taken is .Some(doc) {
+                        target_ln = bloodpad.preview.find_heading_line_for_anchor(doc, trimmed)
+                        s.tabs[idx].preview.md_doc = .Some(move doc)
                     }
                     match target_ln {
-                        .Some(line) => reduce_inner(mut s, .PreviewJumpToSourceLine { line })
+                        .Some(line) => {
+                            reduce_inner(mut s, .PreviewJumpToSourceLine { line })
+                            let _ = ensure_active_md_layout(mut s)
+                            let (_, vh, _, _) = md_preview_pane_metrics(s)
+                            let ty = s.tabs[idx].preview.md_layout.y_for_source_line(line)
+                            let max_y = if s.tabs[idx].preview.md_layout.total_h > vh {
+                                s.tabs[idx].preview.md_layout.total_h - vh
+                            } else {
+                                0.0
+                            }
+                            s.tabs[idx].preview.preview_scroll_y = if ty < 0.0 { 0.0 } else if ty > max_y { max_y } else { ty }
+                        }
                         .None => { s.status_toast = "Heading anchor not found: $trimmed" }
                     }
                 }

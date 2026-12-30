@@ -1192,6 +1192,9 @@ priv fn apply_live_msg(
     let prev_inc_open = state.inc_search_open
     let prev_out_open = state.outline_open
     let prev_diff_open = bloodpad.state.diff_is_active(state)
+    let prev_md_full = state.active_tab < state.tabs.len()
+        && bloodpad.state.is_markdown_tab(state.tabs[state.active_tab], state.grammars.view_of())
+        && (state.tabs[state.active_tab].preview.preview_layout is .Full)
     let prev_cat = state.settings_cat
     let prev_font = state.font_family.clone()
     let prev_fw = state.settings.font_weight
@@ -1325,8 +1328,18 @@ priv fn apply_live_msg(
         let _ = sh.set_theme(if now_p.is_light { .Light } else { .Dark })
     }
     let diff_view_id = diff_view_widget_id()
+    let md_scroll_id = md_preview_scroll_widget_id()
     let now_diff_open = bloodpad.state.diff_is_active(state)
-    let editor_or_diff_id = if now_diff_open { diff_view_id } else { code_id }
+    let now_md_full = state.active_tab < state.tabs.len()
+        && bloodpad.state.is_markdown_tab(state.tabs[state.active_tab], state.grammars.view_of())
+        && (state.tabs[state.active_tab].preview.preview_layout is .Full)
+    let editor_or_diff_id = if now_diff_open {
+        diff_view_id
+    } else if now_md_full {
+        md_scroll_id
+    } else {
+        code_id
+    }
     if !(state.modal == prev_modal) {
         if state.modal is .Settings && state.system_fonts.is_empty() {
             load_system_fonts(mut state)
@@ -1382,7 +1395,7 @@ priv fn apply_live_msg(
         let out_id = ui.key("root").child("shell").child("editor_body").child("outline_sidebar").child("out_filt_wrap").child("outline_filter")
         sink.focus(out_id)
         pending_focus = .Some(out_id)
-    } else if state.modal is .None && !state.find_open && !state.inc_search_open && ((now_diff_open != prev_diff_open) || (now_diff_open && is_diff_loaded)) {
+    } else if state.modal is .None && !state.find_open && !state.inc_search_open && ((now_diff_open != prev_diff_open) || (now_diff_open && is_diff_loaded) || (now_md_full != prev_md_full)) {
         sink.focus(editor_or_diff_id)
         pending_focus = .Some(editor_or_diff_id)
     }
@@ -1394,6 +1407,11 @@ priv fn apply_live_msg(
 /// Canonical `pkg/ui` widget ID for the in-editor Diff View focusable root.
 pub fn diff_view_widget_id() -> ui.Id {
     ui.key("root").child("shell").child("editor_body").child("diff_view")
+}
+
+/// Canonical `pkg/ui` widget ID for the virtualized Markdown Preview viewport.
+pub fn md_preview_scroll_widget_id() -> ui.Id {
+    ui.key("root").child("shell").child("editor_body").child("md_preview_pane").child("md_body_row").child("md_preview_scroll")
 }
 
 /// Resolves the OS mouse pointer cursor for the editor window:
@@ -1627,8 +1645,6 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
     let last_svg_rast_ns: u64 = 0u64
     let last_md_parse_ns: u64 = 0u64
     let last_gif_tick_ns = anim_start_ns
-    let last_md_sync_line: u64 = 18446744073709551615u64
-    let last_md_sync_tab_id: u64 = 0u64
     let sess_sync = bloodpad.config.SessionSyncState.capture(state, anim_start_ns)
 
     let upd_cancel = std.sync.Atomic.new(false)
@@ -1754,52 +1770,24 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
                 }
             }
             if bloodpad.state.is_markdown_tab(state.tabs[act_i], state.grammars.view_of()) && !(state.tabs[act_i].preview.preview_layout is .Off) {
-                let md_stale = match state.tabs[act_i].preview.md_doc {
-                    .Some(doc) => doc.rev != state.tabs[act_i].buf.rev
-                    .None => true
-                }
+                let md_stale = state.tabs[act_i].preview.md_doc_rev != state.tabs[act_i].buf.rev || state.tabs[act_i].preview.md_doc.is_none()
                 if md_stale {
                     let now_md_ns = std.perf.now_ns()
                     let is_small_md = state.tabs[act_i].buf.total_bytes < 65_536u64 || state.tabs[act_i].preview.md_doc.is_none()
                     if is_small_md || last_md_parse_ns == 0u64 || (now_md_ns > last_md_parse_ns && now_md_ns - last_md_parse_ns >= 80_000_000u64) {
                         last_md_parse_ns = now_md_ns
                         if bloodpad.state.refresh_markdown_preview_if_needed(mut state.tabs[act_i], state.grammars.view_of()) {
+                            let _ = bloodpad.state.ensure_active_md_layout(mut state)
                             scene.invalidate()
                         }
                     }
                 }
-                let md_ready = match state.tabs[act_i].preview.md_doc {
-                    .Some(doc) => doc.rev == state.tabs[act_i].buf.rev
-                    .None => false
-                }
+                let md_ready = state.tabs[act_i].preview.md_doc_rev == state.tabs[act_i].buf.rev && state.tabs[act_i].preview.md_doc.is_some()
                 if md_ready && state.tabs[act_i].preview.md_inline_loaded_rev != state.tabs[act_i].buf.rev && (state.pending_io is .None) {
                     bloodpad.state.sync_active_markdown_preview(mut state)
                     if !(state.pending_io is .None) {
                         process_pending_io(mut state, mut sh, mut scene, job_ch, mut svg_ctx)
                         scene.invalidate()
-                    }
-                }
-            }
-            if bloodpad.state.is_markdown_tab(state.tabs[act_i], state.grammars.view_of()) && (state.tabs[act_i].preview.preview_layout is .Split) && state.tabs[act_i].preview.preview_sync_scroll {
-                let tid = state.tabs[act_i].id
-                let sln = state.tabs[act_i].scroll_line
-                if tid != last_md_sync_tab_id || sln != last_md_sync_line {
-                    last_md_sync_tab_id = tid
-                    last_md_sync_line = sln
-                    let md_scroll_id = ui.key("root").child("shell").child("editor_body").child("md_preview_pane").child("md_preview_scroll")
-                    let md_inner_id = md_scroll_id.child("md_scroll_center")
-                    if scene.rect_of(md_scroll_id) is .Some(vr) {
-                        if scene.rect_of(md_inner_id) is .Some(cr) {
-                            let most = if cr.h > vr.h { cr.h - vr.h } else { 0.0 }
-                            let total_l = if state.tabs[act_i].buf.total_lines > 1u64 { state.tabs[act_i].buf.total_lines - 1u64 } else { 1u64 }
-                            let ratio = (sln.to_f64() / total_l.to_f64()).to_f32()
-                            let target_y = most * (if ratio > 1.0 { 1.0 } else { ratio })
-                            let cur_y = scene.scroll_of(md_scroll_id)
-                            if most > 0.0 && (target_y - cur_y > 4.0 || cur_y - target_y > 4.0) {
-                                let _ = scene.eph.scroll_by(md_scroll_id, target_y - cur_y, most, scene.now_ns)
-                                scene.invalidate()
-                            }
-                        }
                     }
                 }
             }
