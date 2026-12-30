@@ -1,6 +1,141 @@
 /// Live desktop event loop (`run_desktop`), `on_msg`, and deferred `PendingIo` execution.
 namespace bloodpad.gui
 
+/// Synthetic `HostEvent.kind` posted by the background OS watch worker via `WindowWakeSys.post_event`
+/// to wake `poll_window` / `poll_live` immediately (distinct from `0xFFFF` macOS menu & `0xFFFE` drop).
+pub const WATCH_WAKE_EVENT_KIND: u32 = 0xFFFDu32
+
+/// Coalesces a wakeup signal through `wake_pending`: returns `true` iff this caller transitioned
+/// `wake_pending` from `false -> true` and should post one synthetic event to the UI inbox.
+pub fn try_arm_watch_wake(wake_pending: std.sync.Atomic<bool>) -> bool {
+    !wake_pending.swap(true, .AcqRel)
+}
+
+/// `WatchWaker` layer that posts at most one coalesced `WATCH_WAKE_EVENT_KIND` event to the live
+/// desktop window handle until the UI thread drains `watch_evt_ch` and clears `wake_pending`.
+priv layer WatchWakerHost(
+    host_handle: u64,
+    wake_pending: std.sync.Atomic<bool>,
+): bloodpad.watch.WatchWaker needs { WindowWakeSys } {
+    fn wake() {
+        if host_handle != 0u64 && try_arm_watch_wake(wake_pending) {
+            let _ = WindowWakeSys.post_event(
+                host_handle,
+                WATCH_WAKE_EVENT_KIND.to_u64(),
+                0u64,
+                0i64,
+                0i64,
+            )
+        }
+    }
+}
+
+/// Entrypoint run inside `fork { ... }` so `wake_pending` is passed as a `view` parameter into `WatchWakerHost`.
+priv fn run_desktop_watch_worker(
+    cmd_ch: std.sync.Channel<bloodpad.watch.WatchBgCmd>,
+    evt_ch: std.sync.Channel<bloodpad.watch.WatchBgEvent>,
+    cancel: std.sync.Atomic<bool>,
+    host_handle: u64,
+    wake_pending: std.sync.Atomic<bool>,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, WindowWakeSys } {
+    provide { WatchWakerHost(host_handle, wake_pending) } {
+        bloodpad.watch.run_watch_worker_loop(cmd_ch, evt_ch, cancel)
+    }
+}
+
+/// Platform and watch-fallback context passed to `compute_idle_poll_wait_ms`.
+@derive(Copy, Eq)
+pub struct IdlePollContext {
+    pub is_linux: bool = false
+    pub watch_fallback_all: bool = false
+    pub has_failed_watch_dirs: bool = false
+}
+
+/// Computes the main event-loop `poll_window` wait duration (ms):
+/// - `16 ms` for animated GPU themes (60 FPS shaders).
+/// - `40 ms` while a hover tooltip timer or background update check/staging is active.
+/// - `125 ms` while any file-backed `tail_mode` tab requires the targeted `250 ms` open-fd `lstat`
+///   heartbeat (non-Linux or fallback mode), ensuring wakeups hit the `250 ms` threshold on cadence.
+/// - `200 ms` while DevTools is open or session persistence is dirty.
+/// - `250 ms` while OS watch fallback is active for open non-tail file-backed tabs.
+/// - `500 ms` when truly idle on standard themes (<= 2 Hz), waking instantaneously on OS watch events.
+pub fn compute_idle_poll_wait_ms(
+    state: bloodpad.model.EditorState,
+    ctx: IdlePollContext,
+) -> u64 {
+    if state.theme.is_gpu_fancy() {
+        return 16u64
+    }
+    let update_active = state.update_status is .Checking { .. } | .Staging { .. }
+    if !state.tooltip_key.is_empty() || state.tooltip_visible || update_active {
+        return 40u64
+    }
+    let has_file_tab = false
+    let needs_tail_heartbeat = false
+    for ti in 0u64..state.tabs.len() {
+        if !state.tabs[ti].path.is_empty() {
+            has_file_tab = true
+            if state.tabs[ti].tail_mode && (!ctx.is_linux || ctx.watch_fallback_all || ctx.has_failed_watch_dirs) {
+                needs_tail_heartbeat = true
+            }
+        }
+    }
+    if needs_tail_heartbeat {
+        return 125u64
+    }
+    if state.devtools_open || state.session_dirty {
+        return 200u64
+    }
+    if (ctx.watch_fallback_all || ctx.has_failed_watch_dirs) && has_file_tab {
+        return 250u64
+    }
+    500u64
+}
+
+/// Syncs watched parent directories to the background watch worker, refreshes cached canonical tab
+/// watch keys, and seeds `disk_stamp` for newly opened file-backed tabs whenever the open tab path
+/// list changes. Zero syscalls on steady-state frames.
+priv fn sync_watched_tab_dirs(
+    mut state: bloodpad.model.EditorState,
+    mut last_tab_paths: Vec<str>,
+    mut last_watched_dirs: Vec<str>,
+    watch_cmd_ch: std.sync.Channel<bloodpad.watch.WatchBgCmd>,
+    mut watch_fallback_all: bool,
+) needs { std.sys.Fs } {
+    let changed = if state.tabs.len() != last_tab_paths.len() {
+        true
+    } else {
+        for ti in 0u64..state.tabs.len() {
+            if state.tabs[ti].path != last_tab_paths[ti] {
+                break true
+            }
+        } else {
+            false
+        }
+    }
+    if !changed { return }
+
+    bloodpad.state.seed_unseeded_tab_stamps(mut state)
+    bloodpad.state.refresh_tab_watch_keys(mut state)
+
+    let cur_paths: Vec<str> = Vec.with_capacity(state.tabs.len())
+    let cur_keys: Vec<str> = Vec.with_capacity(state.tabs.len())
+    for ti in 0u64..state.tabs.len() {
+        cur_paths.push(state.tabs[ti].path.clone())
+        cur_keys.push(state.tabs[ti].canonical_watch_key.clone())
+    }
+    let next_dirs = bloodpad.watch.collect_watched_dirs(cur_keys.view_of())
+    last_tab_paths = move cur_paths
+    if !bloodpad.watch.dirs_equal(next_dirs.view_of(), last_watched_dirs.view_of()) {
+        last_watched_dirs = next_dirs.clone()
+        if !watch_fallback_all {
+            if !bloodpad.watch.enqueue_coalesced_watch_dirs(watch_cmd_ch, move next_dirs) {
+                watch_fallback_all = true
+            }
+        }
+    }
+}
+
 /// Background update worker job executed off the UI thread by the single-owner update actor.
 priv enum UpdateBgJob {
     Check {
@@ -1072,7 +1207,7 @@ priv fn resolve_window_cursor(
 
 /// Runs the native interactive desktop GPU application.
 pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) -> u8
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys, ui.WindowHost, ui.desktop.Host, MacMenuSys, bloodpad.perf_report.SysTelemetry }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys, ui.WindowHost, ui.desktop.Host, MacMenuSys, WindowWakeSys, bloodpad.perf_report.SysTelemetry }
 {
     let boot_ns = std.perf.now_ns()
     let state = if open_paths.len() > 0u64 {
@@ -1173,8 +1308,12 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
     let dev_ev_buf = Vec.filled<ui.engine.HostEvent>(16u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
     let job_ch = std.sync.Channel.new<UpdateBgJob>(8u64)
     let evt_ch = std.sync.Channel.new<UpdateBgEvent>(8u64)
+    let watch_cmd_ch = std.sync.Channel.new<bloodpad.watch.WatchBgCmd>(8u64)
+    let watch_evt_ch = std.sync.Channel.new<bloodpad.watch.WatchBgEvent>(64u64)
     defer std.sync.Channel.release(move job_ch)
     defer std.sync.Channel.release(move evt_ch)
+    defer std.sync.Channel.release(move watch_cmd_ch)
+    defer std.sync.Channel.release(move watch_evt_ch)
     let live_pool = ui.LiveRelayoutPool.empty()
     defer live_pool.close()
     defer {
@@ -1216,9 +1355,16 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
     let first_present_done = false
     let last_ext_poll_ns = anim_start_ns
     let last_tail_poll_ns = anim_start_ns
+    let last_tab_paths: Vec<str> = []
+    let last_watched_dirs: Vec<str> = []
+    let watch_fallback_all = false
+    let watch_failed_dirs: Vec<str> = []
+    let watch_host_handle = sh.host_handle()
     let sess_sync = bloodpad.config.SessionSyncState.capture(state, anim_start_ns)
 
     let upd_cancel = std.sync.Atomic.new(false)
+    let watch_cancel = std.sync.Atomic.new(false)
+    let watch_wake_pending = std.sync.Atomic.new(false)
     scope {
         let upd_task = fork {
             run_update_worker_loop(job_ch, evt_ch, upd_cancel)
@@ -1229,6 +1375,19 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
             std.sync.Channel.close(evt_ch)
             let _ = std.tasks.Task.join_ok(move upd_task)
         }
+        let watch_task = fork {
+            run_desktop_watch_worker(watch_cmd_ch, watch_evt_ch, watch_cancel, watch_host_handle, watch_wake_pending)
+        }
+        defer {
+            watch_cancel.store(true, .Release)
+            let _ = watch_cmd_ch.try_send(.Stop)
+            std.sync.Channel.close(watch_cmd_ch)
+            std.sync.Channel.close(watch_evt_ch)
+            let _ = std.tasks.Task.join_ok(move watch_task)
+        }
+
+        // Initial seed & directory attach for CLI-opened or session-restored file-backed tabs.
+        sync_watched_tab_dirs(mut state, mut last_tab_paths, mut last_watched_dirs, watch_cmd_ch, mut watch_fallback_all)
 
     loop {
         let is_gpu_anim = state.theme.is_gpu_fancy()
@@ -1421,7 +1580,14 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
         }
 
         let ev_slice = ev_buf.items.slice_mut(0u64, 32u64)
-        let poll_wait_ms: u64 = if is_gpu_anim { 16u64 } else { 40u64 }
+        let poll_wait_ms: u64 = compute_idle_poll_wait_ms(
+            state,
+            IdlePollContext {
+                is_linux: std.os.linux()
+                watch_fallback_all
+                has_failed_watch_dirs: !watch_failed_dirs.is_empty()
+            },
+        )
         let poll_dw = std.mem.replace(mut dev_win, .None)
         let n: u64 = if move poll_dw is .Some(dw) {
             let main_handle = sh.host_handle()
@@ -1448,6 +1614,9 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
         let keep_alive = true
         for i in 0u64..n {
             let ev = ev_buf[i]
+            if ev.kind == WATCH_WAKE_EVENT_KIND {
+                continue
+            }
             if ev.kind == 3u32 || ev.kind == 4u32 || ev.kind == 5u32 {
                 ptr_x = ev.a.to_f32() / 16.0
                 ptr_y = ev.b.to_f32() / 16.0
@@ -1634,31 +1803,91 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
             }
         }
 
-        // External file change auto-detection (~1s) & Live Tail (`tail -f`, ~250ms) polling.
-        let now_watch_ns = std.perf.now_ns()
-        if now_watch_ns > last_tail_poll_ns && (now_watch_ns - last_tail_poll_ns) >= 250_000_000u64 {
-            last_tail_poll_ns = now_watch_ns
-            let any_tail_upd = false
-            for ti in 0u64..state.tabs.len() {
-                if state.tabs[ti].tail_mode && !state.tabs[ti].path.is_empty() {
-                    if bloodpad.state.poll_tab_external_and_tail(mut state, ti, true) {
-                        any_tail_upd = true
+        // Sync watched parent directories after any tab open/close/save-as/rename/drop changes.
+        sync_watched_tab_dirs(mut state, mut last_tab_paths, mut last_watched_dirs, watch_cmd_ch, mut watch_fallback_all)
+
+        // Clear coalesced wake flag BEFORE draining `watch_evt_ch` so any event arriving during
+        // or after this drain arms a fresh `WATCH_WAKE_EVENT_KIND` without lost wakeups.
+        watch_wake_pending.store(false, .Release)
+
+        // Drain OS-native file watch notifications non-blockingly and repaint immediately on changes.
+        let any_watch_upd = false
+        loop {
+            match watch_evt_ch.try_recv() {
+                .Ok(.PathsChanged { paths, deleted_paths }) => {
+                    for pi in 0u64..paths.len() {
+                        if bloodpad.state.handle_watched_path_event(mut state, paths[pi], false) {
+                            any_watch_upd = true
+                        }
+                    }
+                    for di in 0u64..deleted_paths.len() {
+                        if bloodpad.state.handle_watched_path_event(mut state, deleted_paths[di], true) {
+                            any_watch_upd = true
+                        }
                     }
                 }
+                .Ok(.Overflow { .. }) => {
+                    if bloodpad.state.rescan_all_file_tabs(mut state) {
+                        any_watch_upd = true
+                    }
+                }
+                .Ok(.AttachFailed { dirs }) => {
+                    watch_failed_dirs = move dirs
+                }
+                .Ok(.FallbackActivated) => {
+                    watch_fallback_all = true
+                }
+                .Err(_) => break
             }
-            if any_tail_upd { scene.invalidate() }
         }
-        if now_watch_ns > last_ext_poll_ns && (now_watch_ns - last_ext_poll_ns) >= 1_000_000_000u64 {
-            last_ext_poll_ns = now_watch_ns
-            let any_ext_upd = false
-            for ti in 0u64..state.tabs.len() {
-                if !state.tabs[ti].tail_mode && !state.tabs[ti].path.is_empty() {
-                    if bloodpad.state.poll_tab_external_and_tail(mut state, ti, false) {
-                        any_ext_upd = true
+        if any_watch_upd { scene.invalidate() }
+
+        // Targeted 250 ms open-fd `lstat` heartbeat ONLY for active `tail_mode` tabs on non-Linux
+        // hosts (so unclosed O_APPEND writers keep streaming under macOS FSEvents) or fallback mode,
+        // plus 1,000 ms fallback `lstat` polling ONLY when OS watching failed globally or per-dir.
+        let now_watch_ns = std.perf.now_ns()
+        let has_failed_dirs = !watch_failed_dirs.is_empty()
+        if !std.os.linux() || watch_fallback_all || has_failed_dirs {
+            if now_watch_ns > last_tail_poll_ns && (now_watch_ns - last_tail_poll_ns) >= 250_000_000u64 {
+                last_tail_poll_ns = now_watch_ns
+                let any_tail_upd = false
+                for ti in 0u64..state.tabs.len() {
+                    if state.tabs[ti].tail_mode && !state.tabs[ti].path.is_empty() {
+                        let need_poll = !std.os.linux() || watch_fallback_all ||
+                            bloodpad.watch.str_slice_contains(
+                                watch_failed_dirs.view_of(),
+                                bloodpad.watch.canonical_parent_dir(state.tabs[ti].path),
+                            )
+                        if need_poll {
+                            if bloodpad.state.poll_tab_external_and_tail(mut state, ti, true) {
+                                any_tail_upd = true
+                            }
+                        }
                     }
                 }
+                if any_tail_upd { scene.invalidate() }
             }
-            if any_ext_upd { scene.invalidate() }
+        }
+        if watch_fallback_all || has_failed_dirs {
+            if now_watch_ns > last_ext_poll_ns && (now_watch_ns - last_ext_poll_ns) >= 1_000_000_000u64 {
+                last_ext_poll_ns = now_watch_ns
+                let any_ext_upd = false
+                for ti in 0u64..state.tabs.len() {
+                    if !state.tabs[ti].tail_mode && !state.tabs[ti].path.is_empty() {
+                        let need_poll = watch_fallback_all ||
+                            bloodpad.watch.str_slice_contains(
+                                watch_failed_dirs.view_of(),
+                                bloodpad.watch.canonical_parent_dir(state.tabs[ti].path),
+                            )
+                        if need_poll {
+                            if bloodpad.state.poll_tab_external_and_tail(mut state, ti, false) {
+                                any_ext_upd = true
+                            }
+                        }
+                    }
+                }
+                if any_ext_upd { scene.invalidate() }
+            }
         }
 
         // Session persistence: save immediately on tab open/close/switch/save or workspace changes

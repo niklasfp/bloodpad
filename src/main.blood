@@ -154,6 +154,7 @@ pub fn main() -> u8 {
         ui.WindowHost,
         ui.desktop.Host.Live,
         bloodpad.gui.MacMenuSys,
+        bloodpad.gui.WindowWakeSys,
         bloodpad.perf_report.SysTelemetry,
     } {
         let args = std.os.args()

@@ -15,6 +15,14 @@ pub extern service MacMenuSys {
     fn list_fonts(mut out: [u8]) -> u64 = "bloodpad_sys_list_fonts"
 }
 
+/// Thread-safe window wakeup bridge directly to `pkg/ui`'s `blood_ui_post_event`.
+/// Safe to invoke from background worker threads (e.g., OS-native `pkg/watch` worker) because
+/// `blood_ui_post_event` is mutex/SRWLock-protected on macOS, Linux, and Windows, and binding
+/// directly guarantees static linkage (never dead-stripped on release builds).
+pub shareable extern service WindowWakeSys {
+    fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+
 /// Handles a file dropped onto the BloodPad window from Finder / OS file manager:
 /// - `.tmLanguage.json` / `.tmLanguage` grammar files are installed into the pluggable grammars folder & loaded immediately.
 /// - Any source/text/log file is opened in a tab (using 64 KiB paged mode for large files) or focused if already open.

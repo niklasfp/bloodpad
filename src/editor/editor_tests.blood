@@ -607,6 +607,68 @@ priv fn has_group_title(groups: [bloodpad.search.SearchFileGroup], title: str) -
     false
 }
 
+priv layer TestWatchWaker(wakes: std.sync.Atomic<u64>): bloodpad.watch.WatchWaker {
+    fn wake() {
+        let _ = wakes.fetch_add(1u64, .AcqRel)
+    }
+}
+
+priv fn run_tracked_with_test_waker(
+    cmd_ch: std.sync.Channel<bloodpad.watch.WatchBgCmd>,
+    evt_ch: std.sync.Channel<bloodpad.watch.WatchBgEvent>,
+    cancel: std.sync.Atomic<bool>,
+    counters: bloodpad.watch.WatchWorkerCounters,
+    wakes: std.sync.Atomic<u64>,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    provide { TestWatchWaker(wakes) } {
+        bloodpad.watch.run_watch_worker_loop_tracked(cmd_ch, evt_ch, cancel, counters)
+    }
+}
+
+priv fn wait_until_atomic_at_least(a: std.sync.Atomic<u64>, target: u64, max_ms: u64) -> bool needs { std.sys.Clock } {
+    let waited: u64 = 0u64
+    while waited < max_ms {
+        if a.load(.Acquire) >= target { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+        waited += 5u64
+    }
+    a.load(.Acquire) >= target
+}
+
+priv fn wait_watch_path_event(
+    evt_ch: std.sync.Channel<bloodpad.watch.WatchBgEvent>,
+    target_key: str,
+    want_delete: bool,
+    max_ms: u64,
+) -> bool needs { std.sys.Fs } {
+    let waited: u64 = 0u64
+    while waited < max_ms {
+        match evt_ch.recv_timeout(100_000_000u64) {
+            .Ok(.PathsChanged { paths, deleted_paths }) => {
+                if want_delete {
+                    for i in 0u64..deleted_paths.len() {
+                        if bloodpad.watch.canonical_file_key(deleted_paths[i]) == target_key {
+                            return true
+                        }
+                    }
+                } else {
+                    for i in 0u64..paths.len() {
+                        if bloodpad.watch.canonical_file_key(paths[i]) == target_key {
+                            return true
+                        }
+                    }
+                }
+            }
+            .Ok(_) => {}
+            .Err(std.sync.RecvTimeoutError.Timeout) => {
+                waited += 100u64
+            }
+            .Err(std.sync.RecvTimeoutError.Closed) => return false
+        }
+    }
+    false
+}
+
 test "pkg/walk Find in Files: .gitignore, nested .gitignore, ! negation, .git/info/exclude, .ignore, global ignore, symlinks, respect_ignore toggle & globs" {
     provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys } {
         // 1. Enhanced glob_matches & glob_matches_entry checks (basename, path globstar, char class, Windows sep, adversarial multi-star)
@@ -1027,5 +1089,535 @@ test "pkg/walk fallback pruning stops descent via max_depth without truncating b
         assert res.groups.len() == 1u64
         assert res.total_hits == 1u64
         assert res.groups[0].title == "src/deep/er/nested.blood"
+    }
+}
+
+test "pkg/watch shallow config (ignore [\"*/\"]) delivers direct child events while pruning nested subdirectories" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_watch_shallow") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        let root = tmp.path()
+        let sub = std.path.join(root, "nested_dir")
+        let deep = std.path.join(sub, "deeper_dir")
+        std.sys.Fs.make_dir_all(deep)?
+
+        let direct_file = std.path.join(root, "direct.txt")
+        let nested_file = std.path.join(sub, "ignored.txt")
+        let deep_file = std.path.join(deep, "deep_ignored.txt")
+        std.sys.Fs.write_atomic(direct_file, std.bytes.of_str("init\n").view_of())?
+        std.sys.Fs.write_atomic(nested_file, std.bytes.of_str("nested init\n").view_of())?
+
+        let w = watch.Watch.open(bloodpad.watch.shallow_watch_config())?
+        defer watch.Watch.close(move w)
+
+        let rid = w.attach(root)
+        assert rid.is_some()
+        // Shallow watch must install exactly 1 watched root (never recursively walking sub/ or deep/).
+        assert w.count() == 1u64
+
+        // Write inside nested subdirectories FIRST, then modify direct child file.
+        std.sys.Fs.write_atomic(nested_file, std.bytes.of_str("nested updated payload\n").view_of())?
+        std.sys.Fs.write_atomic(deep_file, std.bytes.of_str("deep created payload\n").view_of())?
+        std.sys.Fs.write_atomic(direct_file, std.bytes.of_str("direct updated payload!\n").view_of())?
+
+        let direct_key = bloodpad.watch.canonical_file_key(direct_file)
+        let nested_key = bloodpad.watch.canonical_file_key(nested_file)
+        let deep_key = bloodpad.watch.canonical_file_key(deep_file)
+
+        let saw_direct = false
+        let saw_nested = false
+        let batch: Vec<watch.Event> = []
+        for _ in 0u64..40u64 {
+            batch.clear()
+            let _ = w.next_batch(mut batch, 100u64)?
+            for bi in 0u64..batch.len() {
+                let k = bloodpad.watch.canonical_file_key(batch[bi].path)
+                if k == direct_key { saw_direct = true }
+                if k == nested_key || k == deep_key { saw_nested = true }
+            }
+            if saw_direct { break }
+        }
+        assert saw_direct
+        assert !saw_nested
+    }
+}
+
+test "OS-native background watch worker handles atomic save clean/dirty, self-save suppression, delete, live tail, fallback, recycle, and bounded shutdown" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_watch_worker") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        let root = tmp.path()
+        let clean_path = std.path.join(root, "clean.txt")
+        let dirty_path = std.path.join(root, "dirty.txt")
+        let self_path = std.path.join(root, "selfsave.txt")
+        let del_path = std.path.join(root, "deleted.txt")
+        let tail_path = std.path.join(root, "live.log")
+
+        std.sys.Fs.write_atomic(clean_path, std.bytes.of_str("clean v1\n").view_of())?
+        std.sys.Fs.write_atomic(dirty_path, std.bytes.of_str("dirty orig\n").view_of())?
+        std.sys.Fs.write_atomic(self_path, std.bytes.of_str("self v1\n").view_of())?
+        std.sys.Fs.write_atomic(del_path, std.bytes.of_str("preserve my text\n").view_of())?
+        std.sys.Fs.write_atomic(tail_path, std.bytes.of_str("tail line 1\n").view_of())?
+
+        let st = bloodpad.state.state_with_tab("clean.txt", clean_path, bloodpad.buffer.TextBuffer.open_file(clean_path)?)
+        bloodpad.state.reduce(mut st, .OpenFileLoaded {
+            title: "dirty.txt"
+            path: dirty_path.clone()
+            buf: bloodpad.buffer.TextBuffer.open_file(dirty_path)?
+        })
+        bloodpad.state.reduce(mut st, .OpenFileLoaded {
+            title: "selfsave.txt"
+            path: self_path.clone()
+            buf: bloodpad.buffer.TextBuffer.open_file(self_path)?
+        })
+        bloodpad.state.reduce(mut st, .OpenFileLoaded {
+            title: "deleted.txt"
+            path: del_path.clone()
+            buf: bloodpad.buffer.TextBuffer.open_file(del_path)?
+        })
+        bloodpad.state.reduce(mut st, .OpenFileLoaded {
+            title: "live.log"
+            path: tail_path.clone()
+            buf: bloodpad.buffer.TextBuffer.open_file(tail_path)?
+        })
+        bloodpad.state.seed_unseeded_tab_stamps(mut st)
+        bloodpad.state.refresh_tab_watch_keys(mut st)
+
+        // Make tab 1 (dirty.txt) locally modified, and tab 4 (live.log) active tail_mode.
+        bloodpad.state.reduce(mut st, .SelectTab { idx: 1u64 })
+        bloodpad.state.reduce(mut st, .InsertText { text: "LOCAL EDIT " })
+        assert st.tabs[1].buf.dirty
+        st.tabs[4].tail_mode = true
+        st.tabs[4].tail_pinned = true
+
+        let all_keys: Vec<str> = []
+        for ti in 0u64..st.tabs.len() {
+            all_keys.push(st.tabs[ti].canonical_watch_key.clone())
+        }
+        let watched_dirs = bloodpad.watch.collect_watched_dirs(all_keys.view_of())
+        assert watched_dirs.len() == 1u64
+
+        let cmd_ch = std.sync.Channel.new<bloodpad.watch.WatchBgCmd>(8u64)
+        let evt_ch = std.sync.Channel.new<bloodpad.watch.WatchBgEvent>(64u64)
+        defer std.sync.Channel.release(move cmd_ch)
+        defer std.sync.Channel.release(move evt_ch)
+        let cancel = std.sync.Atomic.new(false)
+        let wakes = std.sync.Atomic.new(0u64)
+        let counters = bloodpad.watch.WatchWorkerCounters.new()
+
+        let stop_t0: u64 = 0u64
+        scope {
+            let worker = fork {
+                run_tracked_with_test_waker(cmd_ch, evt_ch, cancel, counters, wakes)
+            }
+            defer {
+                cancel.store(true, .Release)
+                let _ = cmd_ch.try_send(.Stop)
+                std.sync.Channel.close(cmd_ch)
+                std.sync.Channel.close(evt_ch)
+                let _ = std.tasks.Task.join_ok(move worker)
+            }
+
+            assert bloodpad.watch.enqueue_coalesced_watch_dirs(cmd_ch, watched_dirs.clone())
+            assert wait_until_atomic_at_least(counters.attaches, 1u64, 3_000u64)
+
+            // 1. Atomic save on clean tab -> WatchBgEvent.PathsChanged triggers auto-reload!
+            let clean_key = bloodpad.watch.canonical_file_key(clean_path)
+            std.sys.Fs.write_atomic(clean_path, std.bytes.of_str("clean v1\nclean v2 via atomic save\n").view_of())?
+            assert wait_watch_path_event(evt_ch, clean_key, false, 4_000u64)
+            assert wakes.load(.Acquire) >= 1u64
+            assert bloodpad.state.handle_watched_path_event(mut st, clean_key, false)
+            assert buf_to_str(st.tabs[0].buf) == "clean v1\nclean v2 via atomic save\n"
+            assert !st.tabs[0].external_changed
+
+            // 2. Atomic save on dirty tab -> sets external_changed banner without clobbering edits!
+            let dirty_key = bloodpad.watch.canonical_file_key(dirty_path)
+            std.sys.Fs.write_atomic(dirty_path, std.bytes.of_str("dirty orig\nexternal atomic change\n").view_of())?
+            assert wait_watch_path_event(evt_ch, dirty_key, false, 4_000u64)
+            assert bloodpad.state.handle_watched_path_event(mut st, dirty_key, false)
+            assert st.tabs[1].external_changed
+            assert buf_to_str(st.tabs[1].buf).starts_with("LOCAL EDIT ")
+
+            // 3. Self-save (save_atomic + disk_stamp refresh) suppresses spurious reload/banner!
+            let self_key = bloodpad.watch.canonical_file_key(self_path)
+            bloodpad.state.reduce(mut st, .SelectTab { idx: 2u64 })
+            bloodpad.state.reduce(mut st, .InsertText { text: "SELF_SAVED " })
+            st.tabs[2].buf.save_atomic(self_path)?
+            st.tabs[2].buf.dirty = false
+            st.tabs[2].disk_stamp = bloodpad.watch.stat_file(self_path)
+            st.tabs[2].external_changed = false
+            let rev_after_save = st.tabs[2].buf.rev
+            assert wait_watch_path_event(evt_ch, self_key, false, 4_000u64)
+            assert !bloodpad.state.handle_watched_path_event(mut st, self_key, false)
+            assert st.tabs[2].buf.rev == rev_after_save
+            assert !st.tabs[2].external_changed
+
+            // 4. External deletion -> Kind.Delete sets external_changed = true while preserving buffer text!
+            let del_key = bloodpad.watch.canonical_file_key(del_path)
+            std.sys.Fs.remove(del_path)?
+            assert wait_watch_path_event(evt_ch, del_key, true, 4_000u64)
+            assert bloodpad.state.handle_watched_path_event(mut st, del_key, true)
+            assert st.tabs[3].external_changed
+            assert !st.tabs[3].disk_stamp.exists
+            assert buf_to_str(st.tabs[3].buf) == "preserve my text\n"
+
+            // 5. Live Tail update via OS-native watch event!
+            let tail_key = bloodpad.watch.canonical_file_key(tail_path)
+            std.sys.Fs.write_atomic(tail_path, std.bytes.of_str("tail line 1\ntail line 2 streamed\n").view_of())?
+            assert wait_watch_path_event(evt_ch, tail_key, false, 4_000u64)
+            assert bloodpad.state.handle_watched_path_event(mut st, tail_key, false)
+            assert buf_to_str(st.tabs[4].buf) == "tail line 1\ntail line 2 streamed\n"
+            assert st.tabs[4].cursor == st.tabs[4].buf.total_bytes
+
+            // 6. AttachFailed path (missing directory) reports failure & fallback lstat + overflow rescan still work!
+            let missing_dir = std.path.join(root, "nonexistent_watch_dir")
+            let dirs_with_bad: Vec<str> = [watched_dirs[0].clone(), missing_dir.clone()]
+            assert bloodpad.watch.enqueue_coalesced_watch_dirs(cmd_ch, move dirs_with_bad)
+            let saw_attach_failed = false
+            for _ in 0u64..40u64 {
+                match evt_ch.recv_timeout(100_000_000u64) {
+                    .Ok(.AttachFailed { dirs }) => {
+                        if bloodpad.watch.str_slice_contains(dirs.view_of(), missing_dir) {
+                            saw_attach_failed = true
+                            break
+                        }
+                    }
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            }
+            assert saw_attach_failed
+
+            // Fallback lstat & overflow reconciliation (`rescan_all_file_tabs`) detect changes cleanly.
+            std.sys.Fs.write_atomic(clean_path, std.bytes.of_str("clean v3 via fallback rescan!\n").view_of())?
+            assert bloodpad.state.rescan_all_file_tabs(mut st)
+            assert buf_to_str(st.tabs[0].buf) == "clean v3 via fallback rescan!\n"
+
+            // 7. Emptying watched directories triggers clean Watch recycle (close + reopen).
+            let empty_dirs: Vec<str> = []
+            assert bloodpad.watch.enqueue_coalesced_watch_dirs(cmd_ch, move empty_dirs)
+            assert wait_until_atomic_at_least(counters.recycles, 1u64, 3_000u64)
+            assert wait_until_atomic_at_least(counters.opens, 2u64, 3_000u64)
+
+            // 8. Measure teardown + worker join bound executed by scope `defer`.
+            stop_t0 = std.perf.now_ns()
+        }
+        let stop_ms = (std.perf.now_ns() - stop_t0) / 1_000_000u64
+        assert stop_ms < 500u64
+    }
+}
+
+test "compute_idle_poll_wait_ms drops idle wakeups to 500 ms and adapts across theme, tooltip, DevTools, tail, and fallback states" {
+    let st = bloodpad.state.state_with_tab("main.blood", "/tmp/main.blood", bloodpad.buffer.TextBuffer.from_str("fn main() {}\n"))
+    st.theme = .ObsidianDark
+    st.devtools_open = false
+    st.session_dirty = false
+    st.tooltip_key = ""
+    st.tooltip_visible = false
+    st.update_status = .Idle
+    st.tabs[0].tail_mode = false
+
+    let healthy_mac = bloodpad.gui.IdlePollContext { is_linux: false, watch_fallback_all: false, has_failed_watch_dirs: false }
+    let healthy_linux = bloodpad.gui.IdlePollContext { is_linux: true, watch_fallback_all: false, has_failed_watch_dirs: false }
+    let fallback_all = bloodpad.gui.IdlePollContext { is_linux: true, watch_fallback_all: true, has_failed_watch_dirs: false }
+    let fallback_dir = bloodpad.gui.IdlePollContext { is_linux: false, watch_fallback_all: false, has_failed_watch_dirs: true }
+
+    // Truly idle on standard theme -> 500 ms (<= 2 Hz)
+    assert bloodpad.gui.compute_idle_poll_wait_ms(st, healthy_mac) == 500u64
+    assert bloodpad.gui.compute_idle_poll_wait_ms(st, healthy_linux) == 500u64
+
+    // Fallback mode with non-tail file tab -> 250 ms
+    assert bloodpad.gui.compute_idle_poll_wait_ms(st, fallback_all) == 250u64
+    assert bloodpad.gui.compute_idle_poll_wait_ms(st, fallback_dir) == 250u64
+
+    // Live Tail (`tail_mode`): 125 ms wait (hits 250 ms heartbeat on cadence) on macOS or fallback,
+    // 500 ms on healthy Linux!
+    st.tabs[0].tail_mode = true
+    assert bloodpad.gui.compute_idle_poll_wait_ms(st, healthy_mac) == 125u64
+    assert bloodpad.gui.compute_idle_poll_wait_ms(st, healthy_linux) == 500u64
+    assert bloodpad.gui.compute_idle_poll_wait_ms(st, fallback_all) == 125u64
+    assert bloodpad.gui.compute_idle_poll_wait_ms(st, fallback_dir) == 125u64
+    // Tail heartbeat takes precedence over DevTools (125 ms < 200 ms)
+    st.devtools_open = true
+    assert bloodpad.gui.compute_idle_poll_wait_ms(st, healthy_mac) == 125u64
+    st.devtools_open = false
+    st.tabs[0].tail_mode = false
+
+    // DevTools open or session dirty -> 200 ms
+    st.devtools_open = true
+    assert bloodpad.gui.compute_idle_poll_wait_ms(st, healthy_mac) == 200u64
+    st.devtools_open = false
+    st.session_dirty = true
+    assert bloodpad.gui.compute_idle_poll_wait_ms(st, healthy_mac) == 200u64
+    st.session_dirty = false
+
+    // Hover tooltip timer / visible or active update check -> 40 ms
+    st.tooltip_key = "tab_0"
+    assert bloodpad.gui.compute_idle_poll_wait_ms(st, healthy_mac) == 40u64
+    st.tooltip_key = ""
+    st.tooltip_visible = true
+    assert bloodpad.gui.compute_idle_poll_wait_ms(st, healthy_mac) == 40u64
+    st.tooltip_visible = false
+    st.update_status = .Checking { channel: .Stable }
+    assert bloodpad.gui.compute_idle_poll_wait_ms(st, healthy_mac) == 40u64
+    st.update_status = .Idle
+
+    // Animated GPU shader theme -> 16 ms (60 FPS)
+    st.theme = .SynthwaveHorizon
+    assert bloodpad.gui.compute_idle_poll_wait_ms(st, healthy_mac) == 16u64
+
+    // Recycle threshold unit checks
+    assert !bloodpad.watch.should_recycle_watcher(0u64, 0u64)
+    assert bloodpad.watch.should_recycle_watcher(1u64, 0u64)
+    assert !bloodpad.watch.should_recycle_watcher(9u64, 1u64)
+    assert bloodpad.watch.should_recycle_watcher(10u64, 1u64)
+}
+
+test "watch worker re-attaches retired root after watched directory is moved away and recreated" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_watch_recreate") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        let base = tmp.path()
+        let watch_dir = std.path.join(base, "proj")
+        let moved_dir = std.path.join(base, "proj_old")
+        std.sys.Fs.make_dir_all(watch_dir)?
+        let file_path = std.path.join(watch_dir, "app.txt")
+        std.sys.Fs.write_atomic(file_path, std.bytes.of_str("v1 original\n").view_of())?
+
+        let st = bloodpad.state.state_with_tab("app.txt", file_path, bloodpad.buffer.TextBuffer.open_file(file_path)?)
+        bloodpad.state.seed_unseeded_tab_stamps(mut st)
+        bloodpad.state.refresh_tab_watch_keys(mut st)
+
+        let canon_dir = bloodpad.watch.canonical_watch_dir(watch_dir)
+        let cmd_ch = std.sync.Channel.new<bloodpad.watch.WatchBgCmd>(8u64)
+        let evt_ch = std.sync.Channel.new<bloodpad.watch.WatchBgEvent>(64u64)
+        defer std.sync.Channel.release(move cmd_ch)
+        defer std.sync.Channel.release(move evt_ch)
+        let cancel = std.sync.Atomic.new(false)
+        let wakes = std.sync.Atomic.new(0u64)
+        let counters = bloodpad.watch.WatchWorkerCounters.new()
+
+        scope {
+            let worker = fork {
+                run_tracked_with_test_waker(cmd_ch, evt_ch, cancel, counters, wakes)
+            }
+            defer {
+                cancel.store(true, .Release)
+                let _ = cmd_ch.try_send(.Stop)
+                std.sync.Channel.close(cmd_ch)
+                std.sync.Channel.close(evt_ch)
+                let _ = std.tasks.Task.join_ok(move worker)
+            }
+
+            let dirs: Vec<str> = [canon_dir.clone()]
+            assert bloodpad.watch.enqueue_coalesced_watch_dirs(cmd_ch, move dirs)
+            assert wait_until_atomic_at_least(counters.attaches, 1u64, 3_000u64)
+
+            // Rename the watched directory away -> kernel retires root & emits Overflow.
+            std.sys.Fs.rename(watch_dir, moved_dir)?
+            assert wait_until_atomic_at_least(counters.overflows, 1u64, 4_000u64)
+
+            // Recreate the directory at the original path -> worker must re-attach automatically!
+            std.sys.Fs.make_dir_all(watch_dir)?
+            assert wait_until_atomic_at_least(counters.attaches, 2u64, 4_000u64)
+
+            // Drain any stale Overflow/AttachFailed events from the transition.
+            loop {
+                match evt_ch.try_recv() {
+                    .Ok(_) => continue
+                    .Err(_) => break
+                }
+            }
+
+            // Now write to the file inside the recreated directory -> subsequent edit MUST be detected!
+            std.sys.Fs.write_atomic(file_path, std.bytes.of_str("v2 after directory recreate!\n").view_of())?
+            let expected_key = bloodpad.watch.canonical_file_key(file_path)
+            assert wait_watch_path_event(evt_ch, expected_key, false, 4_000u64)
+            assert bloodpad.state.handle_watched_path_event(mut st, expected_key, false)
+            assert buf_to_str(st.tabs[0].buf) == "v2 after directory recreate!\n"
+        }
+    }
+}
+
+test "canonical_file_key resolves on-disk basename case mismatch and caches watch key on TabDoc" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_watch_case") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        let root = tmp.path()
+        let real_path = std.path.join(root, "README.md")
+        let lower_path = std.path.join(root, "readme.md")
+        std.sys.Fs.write_atomic(real_path, std.bytes.of_str("v1 readme\n").view_of())?
+
+        let real_key = bloodpad.watch.canonical_file_key(real_path)
+        assert real_key.ends_with("/README.md")
+
+        // On case-insensitive filesystems (macOS APFS / Windows NTFS), opening `readme.md`
+        // must canonicalize its cached key to `.../README.md` so FSEvents updates match!
+        let is_case_insensitive = try {
+            std.sys.Fs.exists(lower_path)?
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        let open_path = if is_case_insensitive { lower_path.clone() } else { real_path.clone() }
+        let lower_key = bloodpad.watch.canonical_file_key(open_path)
+        assert lower_key == real_key
+
+        let st = bloodpad.state.state_with_tab("readme.md", open_path, bloodpad.buffer.TextBuffer.open_file(open_path)?)
+        bloodpad.state.seed_unseeded_tab_stamps(mut st)
+        bloodpad.state.refresh_tab_watch_keys(mut st)
+        assert st.tabs[0].canonical_watch_key == real_key
+        assert st.tabs[0].canonical_watch_src == open_path
+
+        // Live OS watch delivers `real_key` (`.../README.md`); zero-syscall `handle_watched_canonical_event`
+        // must match the cached key and auto-reload the tab opened as `readme.md`!
+        let cmd_ch = std.sync.Channel.new<bloodpad.watch.WatchBgCmd>(8u64)
+        let evt_ch = std.sync.Channel.new<bloodpad.watch.WatchBgEvent>(64u64)
+        defer std.sync.Channel.release(move cmd_ch)
+        defer std.sync.Channel.release(move evt_ch)
+        let cancel = std.sync.Atomic.new(false)
+        let wakes = std.sync.Atomic.new(0u64)
+        let counters = bloodpad.watch.WatchWorkerCounters.new()
+
+        scope {
+            let worker = fork {
+                run_tracked_with_test_waker(cmd_ch, evt_ch, cancel, counters, wakes)
+            }
+            defer {
+                cancel.store(true, .Release)
+                let _ = cmd_ch.try_send(.Stop)
+                std.sync.Channel.close(cmd_ch)
+                std.sync.Channel.close(evt_ch)
+                let _ = std.tasks.Task.join_ok(move worker)
+            }
+
+            let dirs: Vec<str> = [bloodpad.watch.parent_dir_of(real_key)]
+            assert bloodpad.watch.enqueue_coalesced_watch_dirs(cmd_ch, move dirs)
+            assert wait_until_atomic_at_least(counters.attaches, 1u64, 3_000u64)
+
+            std.sys.Fs.write_atomic(real_path, std.bytes.of_str("v2 readme updated on disk!\n").view_of())?
+            assert wait_watch_path_event(evt_ch, real_key, false, 4_000u64)
+            assert bloodpad.state.handle_watched_path_event(mut st, real_key, false)
+            assert buf_to_str(st.tabs[0].buf) == "v2 readme updated on disk!\n"
+        }
+    }
+}
+
+test "push_watch_event preserves FallbackActivated, latest AttachFailed, and Overflow when channel saturates" {
+    let ch = std.sync.Channel.new<bloodpad.watch.WatchBgEvent>(3u64)
+    defer std.sync.Channel.release(move ch)
+
+    // Fill capacity 3 with critical control events + paths.
+    let fail1: Vec<str> = ["/missing/a"]
+    let fail2: Vec<str> = ["/missing/b"]
+    bloodpad.watch.push_watch_event(ch, .AttachFailed { dirs: move fail1 })
+    bloodpad.watch.push_watch_event(ch, .FallbackActivated)
+    bloodpad.watch.push_watch_event(ch, .PathsChanged { paths: ["/tmp/x.txt"], deleted_paths: [] })
+
+    // Saturate with many additional PathsChanged bursts and a newer AttachFailed.
+    for _ in 0u64..10u64 {
+        bloodpad.watch.push_watch_event(ch, .PathsChanged { paths: ["/tmp/y.txt"], deleted_paths: [] })
+    }
+    bloodpad.watch.push_watch_event(ch, .AttachFailed { dirs: move fail2 })
+    bloodpad.watch.push_watch_event(ch, .PathsChanged { paths: ["/tmp/z.txt"], deleted_paths: [] })
+
+    let saw_fallback = false
+    let saw_overflow = false
+    let saw_latest_fail = false
+    loop {
+        match ch.try_recv() {
+            .Ok(.FallbackActivated) => { saw_fallback = true }
+            .Ok(.Overflow { .. }) => { saw_overflow = true }
+            .Ok(.AttachFailed { dirs }) => {
+                if dirs.len() == 1u64 && dirs[0] == "/missing/b" {
+                    saw_latest_fail = true
+                }
+            }
+            .Ok(.PathsChanged { .. }) => {}
+            .Err(_) => break
+        }
+    }
+    assert saw_fallback
+    assert saw_latest_fail
+    assert saw_overflow
+}
+
+test "try_arm_watch_wake coalesces bursts and WindowWakeSys statically links blood_ui_post_event" {
+    // 1. Wake coalescing: only the first transition arms; subsequent calls coalesce until cleared.
+    let pending = std.sync.Atomic.new(false)
+    assert bloodpad.gui.try_arm_watch_wake(pending)
+    assert !bloodpad.gui.try_arm_watch_wake(pending)
+    assert !bloodpad.gui.try_arm_watch_wake(pending)
+    pending.store(false, .Release)
+    assert bloodpad.gui.try_arm_watch_wake(pending)
+
+    // 2. Direct static linkage to `blood_ui_post_event` via `WindowWakeSys` from a forked worker.
+    provide { ui.WindowHost, bloodpad.gui.WindowWakeSys, std.tasks.PoolTasks } {
+        // Host 0 must return 0 safely on every OS (verifies symbol is linked & callable).
+        assert bloodpad.gui.WindowWakeSys.post_event(0u64, bloodpad.gui.WATCH_WAKE_EVENT_KIND.to_u64(), 0u64, 0i64, 0i64) == 0u64
+
+        // When a headless GPU surface is available (macOS / GPU-enabled Linux), verify an actual
+        // cross-thread wake event lands in `Window.poll` with `ev.kind == WATCH_WAKE_EVENT_KIND`!
+        let sh = ui.Window.open(320.0, 200.0, "BloodPad Wake Test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+        if sh.is_open() {
+            defer sh.close()
+            let h = sh.host_handle()
+            let posted = std.sync.Atomic.new(0u64)
+            scope {
+                let t = fork {
+                    let rc = bloodpad.gui.WindowWakeSys.post_event(
+                        h,
+                        bloodpad.gui.WATCH_WAKE_EVENT_KIND.to_u64(),
+                        0u64,
+                        0i64,
+                        0i64,
+                    )
+                    posted.store(rc, .Release)
+                }
+                let _ = std.tasks.Task.join_ok(move t)
+            }
+            assert posted.load(.Acquire) == 1u64
+            let ev_buf = Vec.filled<ui.engine.HostEvent>(16u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
+            let ev_slice = ev_buf.items.slice_mut(0u64, 16u64)
+            let n = ui.WindowHost.poll(h, 50u64, mut ev_slice)
+            let saw_wake = false
+            for i in 0u64..n {
+                if ev_buf[i].kind == bloodpad.gui.WATCH_WAKE_EVENT_KIND {
+                    saw_wake = true
+                }
+            }
+            assert saw_wake
+        }
     }
 }

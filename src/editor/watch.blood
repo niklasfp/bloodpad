@@ -372,3 +372,578 @@ pub fn poll_tail_buffer(
 
     reload_buffer_into(mut buf, path, mut stamp, cur, threshold_bytes)
 }
+
+/// Coalescing window (ms) for OS-native `pkg/watch` events so rapid formatter/build bursts merge cleanly.
+pub const WATCH_COALESCE_MS: u64 = 25u64
+
+/// Max wait (ms) per `watch.Watch.next_batch` call in the background watch actor so shutdown completes <= 150 ms.
+pub const WATCH_POLL_STEP_MS: u64 = 150u64
+
+/// Recycle the linear `watch.Watch` once attached directories exceed active watched directories by this slack.
+pub const WATCH_STALE_RECYCLE_SLACK: u64 = 8u64
+
+/// Builds BloodPad's shallow parent-directory `watch.Config`: ignores all subdirectories (`"*/"`)
+/// so opening a file in `$HOME`, `/tmp`, or a monorepo root installs only 1 shallow watch per parent dir.
+pub fn shallow_watch_config() -> watch.Config {
+    watch.Config {
+        ignore: ["*/"]
+        coalesce_ms: WATCH_COALESCE_MS
+        gitignore: false
+    }
+}
+
+/// Command sent from the UI thread to the single-owner background OS watch worker.
+pub enum WatchBgCmd {
+    SyncDirs { dirs: Vec<str> }
+    Stop
+}
+
+/// Event emitted from the single-owner background OS watch worker back to the UI thread.
+pub enum WatchBgEvent {
+    PathsChanged { paths: Vec<str>, deleted_paths: Vec<str> }
+    Overflow { root_ids: Vec<u32> }
+    AttachFailed { dirs: Vec<str> }
+    FallbackActivated
+}
+
+/// Service used by the background OS watch worker to wake the UI event loop immediately on events.
+pub service WatchWaker {
+    fn wake()
+}
+
+/// No-op `WatchWaker` layer for headless callers and tests that do not need a window wakeup.
+pub layer WatchWaker.Noop: WatchWaker {
+    fn wake() {}
+}
+
+/// Atomic lifecycle counters observed by integration tests to verify open/attach/recycle/batch/overflow behavior.
+pub struct WatchWorkerCounters {
+    pub opens: std.sync.Atomic<u64>
+    pub attaches: std.sync.Atomic<u64>
+    pub recycles: std.sync.Atomic<u64>
+    pub batches: std.sync.Atomic<u64>
+    pub overflows: std.sync.Atomic<u64>
+}
+
+pub fn WatchWorkerCounters.new() -> WatchWorkerCounters {
+    WatchWorkerCounters {
+        opens: std.sync.Atomic.new(0u64)
+        attaches: std.sync.Atomic.new(0u64)
+        recycles: std.sync.Atomic.new(0u64)
+        batches: std.sync.Atomic.new(0u64)
+        overflows: std.sync.Atomic.new(0u64)
+    }
+}
+
+/// Returns the parent directory string of `path` (or `"."` for bare relative filenames, `""` for empty input).
+pub fn parent_dir_of(path: str) -> str {
+    if path.is_empty() { return "" }
+    try {
+        std.path.parent(path)?
+    } catch {
+        NotFound => "."
+    }
+}
+
+/// Resolves `dir` to the canonical directory spelling reported by the host OS watcher:
+/// on macOS uses `F_GETPATH` (`pal_watch_darwin_canonical`, matching APFS case/NFC & `/private/...`)
+/// with `std.sys.Fs.resolve` / `std.path.normalize` fallback; on Linux/Windows uses `Fs.resolve`
+/// with `std.path.normalize` fallback.
+pub fn canonical_watch_dir(dir: str) -> str needs { std.sys.Fs } {
+    if dir.is_empty() { return "" }
+    if std.os.macos() {
+        if std.sys.pal_watch_darwin_canonical(dir) is .Some(canon) {
+            return canon
+        }
+    }
+    try {
+        std.sys.Fs.resolve(dir)?
+    } catch {
+        std.sys.IoError { .. } => std.path.normalize(dir)
+    }
+}
+
+/// Returns the canonical watched parent directory for file `path` (or `""` if `path` is empty).
+pub fn canonical_parent_dir(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "" }
+    let parent = parent_dir_of(path)
+    if parent.is_empty() { return "" }
+    canonical_watch_dir(parent)
+}
+
+/// Retry interval (ms) for re-attaching previously failed watched directories (e.g. a moved/deleted
+/// directory that gets recreated by `git checkout` or a build tool) when no other dirs are attached.
+pub const WATCH_RETRY_FAILED_MS: u64 = 150u64
+
+/// Returns `true` if `s` contains any non-ASCII byte (>= 0x80), used for NFC/NFD basename matching.
+priv fn has_non_ascii_bytes(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) >= 0x80u8 { return true }
+    }
+    false
+}
+
+/// Resolves the exact on-disk basename inside `canon_dir` for an existing file `full_path` on
+/// case-folding / Unicode-normalizing filesystems (macOS APFS / Windows NTFS) so opened tabs like
+/// `readme.md` match OS watch events emitted as `README.md`.
+priv fn resolve_on_disk_basename(
+    canon_dir: str,
+    base: str,
+    target_st: std.sys.Stat,
+) -> str needs { std.sys.Fs } {
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(canon_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let entries = match move entries_opt {
+        .Some(es) => move es
+        .None => return base.clone()
+    }
+    // Pass 1 (O(N) pure string compare, 0 syscalls): exact match already has the on-disk spelling.
+    for i in 0u64..entries.len() {
+        if entries[i].name == base {
+            return base.clone()
+        }
+    }
+    // Pass 2: case-folded match verified by `Stat.file_id()` (handles `readme.md` -> `README.md`).
+    let target_id = target_st.file_id()
+    let base_low = base.lower()
+    for i in 0u64..entries.len() {
+        let ename = entries[i].name
+        if ename.lower() == base_low {
+            let cand = std.path.join(canon_dir, ename)
+            let cst_opt: Option<std.sys.Stat> = try {
+                .Some(std.sys.Fs.lstat(cand)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if cst_opt is .Some(cst) {
+                if cst.file_id() == target_id {
+                    return ename.clone()
+                }
+            }
+        }
+    }
+    // Pass 3: Unicode NFD vs NFC fallback (only when `base` contains non-ASCII bytes).
+    if has_non_ascii_bytes(base) {
+        for i in 0u64..entries.len() {
+            let ename = entries[i].name
+            if !has_non_ascii_bytes(ename) { continue }
+            let cand = std.path.join(canon_dir, ename)
+            let cst_opt: Option<std.sys.Stat> = try {
+                .Some(std.sys.Fs.lstat(cand)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if cst_opt is .Some(cst) {
+                if cst.file_id() == target_id {
+                    return ename.clone()
+                }
+            }
+        }
+    }
+    base.clone()
+}
+
+/// Returns the canonical file comparison key for `path` so OS-native `pkg/watch` events match open
+/// tabs across symlinks, APFS/NTFS case-folding (`readme.md` vs `README.md`), NFC/NFD Unicode, and
+/// external file deletion (falling back to canonical parent directory + basename when missing).
+pub fn canonical_file_key(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "" }
+    let canon_dir = canonical_parent_dir(path)
+    match std.path.file_name_view(path) {
+        .Some(base_v) => {
+            let base = base_v.to_owned()
+            if canon_dir.is_empty() {
+                return std.path.normalize(path)
+            }
+            let st_opt: Option<std.sys.Stat> = try {
+                .Some(std.sys.Fs.lstat(path)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if st_opt is .Some(st) {
+                if std.os.macos() || std.os.windows() {
+                    let disk_base = resolve_on_disk_basename(canon_dir, base, st)
+                    return std.path.join(canon_dir, disk_base)
+                }
+                if !(st.kind is std.sys.FileKind.Symlink) {
+                    let resolved: Option<str> = try {
+                        .Some(std.sys.Fs.resolve(path)?)
+                    } catch {
+                        std.sys.IoError { .. } => .None
+                    }
+                    if resolved is .Some(r) {
+                        return r
+                    }
+                }
+            }
+            std.path.join(canon_dir, base)
+        }
+        .None => if canon_dir.is_empty() { std.path.normalize(path) } else { canon_dir }
+    }
+}
+
+/// Returns the deduplicated, sorted list of parent directories for a slice of canonical file keys
+/// (zero filesystem syscalls when given cached `TabDoc.canonical_watch_key` values).
+pub fn collect_watched_dirs(canonical_file_keys: [str]) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for i in 0u64..canonical_file_keys.len() {
+        let key = canonical_file_keys[i]
+        if key.is_empty() { continue }
+        let dir = parent_dir_of(key)
+        if !dir.is_empty() && !seen.contains(dir) {
+            let _ = seen.insert(dir.clone())
+            out.push(move dir)
+        }
+    }
+    out.sort()
+    move out
+}
+
+/// Returns `true` when two directory slices contain identical strings in identical order.
+pub fn dirs_equal(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Returns `true` when `needle` appears in `xs`.
+pub fn str_slice_contains(xs: [str], needle: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+/// Returns `true` when accumulated unwatched roots justify recycling the linear `watch.Watch`.
+pub fn should_recycle_watcher(attached_count: u64, desired_count: u64) -> bool {
+    (desired_count == 0u64 && attached_count > 0u64) ||
+    (attached_count > desired_count + WATCH_STALE_RECYCLE_SLACK)
+}
+
+/// Coalesces any superseded `SyncDirs` commands in `cmd_ch` before sending `dirs` so rapid tab
+/// open/close bursts never back up the bounded command channel. Preserves `.Stop` if present.
+pub fn enqueue_coalesced_watch_dirs(
+    cmd_ch: std.sync.Channel<WatchBgCmd>,
+    move dirs: Vec<str>,
+) -> bool {
+    loop {
+        match cmd_ch.try_recv() {
+            .Ok(.SyncDirs { .. }) => continue
+            .Ok(.Stop) => {
+                let _ = cmd_ch.try_send(.Stop)
+                return false
+            }
+            .Err(_) => break
+        }
+    }
+    cmd_ch.try_send(.SyncDirs { dirs: move dirs }) is .Ok(())
+}
+
+/// Sends one watch event to the UI thread without blocking; if the bounded queue is saturated
+/// (e.g., while a native OS file dialog blocks the UI), drains and compacts queued entries while
+/// strictly preserving control/fallback events (`FallbackActivated`, latest `AttachFailed`, and
+/// `Overflow`) so neither fallback transitions nor external edits are ever silently dropped.
+pub fn push_watch_event(
+    evt_ch: std.sync.Channel<WatchBgEvent>,
+    move ev: WatchBgEvent,
+) {
+    match evt_ch.try_send(move ev) {
+        .Ok(()) => {}
+        .Err(std.sync.SendError.Full { item }) => {
+            let has_fallback = false
+            let has_overflow = false
+            let latest_attach_failed: Option<Vec<str>> = .None
+
+            // Drain all currently queued entries, preserving every control/fallback signal and
+            // collapsing path bursts into a single `.Overflow` reconciliation marker.
+            loop {
+                match evt_ch.try_recv() {
+                    .Ok(.FallbackActivated) => { has_fallback = true }
+                    .Ok(.AttachFailed { dirs }) => { latest_attach_failed = .Some(move dirs) }
+                    .Ok(.Overflow { .. }) | .Ok(.PathsChanged { .. }) => { has_overflow = true }
+                    .Err(_) => break
+                }
+            }
+            // Fold the newly arriving `item` on top (so newer `AttachFailed` supersedes older ones).
+            match move item {
+                .FallbackActivated => { has_fallback = true }
+                .AttachFailed { dirs } => { latest_attach_failed = .Some(move dirs) }
+                .Overflow { .. } | .PathsChanged { .. } => { has_overflow = true }
+            }
+
+            // Re-enqueue in priority order: FallbackActivated -> AttachFailed -> Overflow.
+            if has_fallback {
+                let _ = evt_ch.try_send(.FallbackActivated)
+            }
+            if move latest_attach_failed is .Some(dirs) {
+                let _ = evt_ch.try_send(.AttachFailed { dirs: move dirs })
+            }
+            if has_overflow {
+                let _ = evt_ch.try_send(.Overflow { root_ids: [] })
+            }
+        }
+        .Err(std.sync.SendError.Closed { .. }) => {}
+    }
+}
+
+/// Drops entries in `attached_dirs` whose `root_id` was reported in `overs` (or all entries if
+/// `overs` is empty) so retired roots (e.g. moved/deleted directories) are re-attached cleanly.
+priv fn drop_overflowed_roots(
+    mut attached_dirs: Map<str, u32>,
+    overs: [watch.Overflow],
+) {
+    if overs.is_empty() {
+        attached_dirs = Map.new()
+        return
+    }
+    let to_drop: Vec<str> = []
+    let keys = attached_dirs.keys_view()
+    for ki in 0u64..keys.len() {
+        let dir = keys[ki]
+        if attached_dirs.lookup(dir) is .Some(rid) {
+            for oi in 0u64..overs.len() {
+                if overs[oi].root_id == rid {
+                    to_drop.push(dir.clone())
+                    break
+                }
+            }
+        }
+    }
+    for di in 0u64..to_drop.len() {
+        let _ = attached_dirs.remove(to_drop[di])
+    }
+}
+
+/// Runs the single-owner background OS file watch actor loop with observable lifecycle counters.
+/// Owns `linear struct watch.Watch` locally, closes it deterministically via `defer watch.Watch.close(move w)`
+/// on every recycle/error/shutdown path, and wakes the UI thread via `WatchWaker.wake()`.
+pub fn run_watch_worker_loop_tracked(
+    cmd_ch: std.sync.Channel<WatchBgCmd>,
+    evt_ch: std.sync.Channel<WatchBgEvent>,
+    cancel: std.sync.Atomic<bool>,
+    counters: WatchWorkerCounters,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, WatchWaker } {
+    let desired_dirs: Vec<str> = []
+    let last_failed_dirs: Vec<str> = []
+    let stop_requested = false
+
+    loop {
+        if stop_requested || cancel.load(.Acquire) { break }
+
+        let opened: Option<watch.Watch> = try {
+            .Some(watch.Watch.open(shallow_watch_config())?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let w = match move opened {
+            .Some(watcher) => move watcher
+            .None => {
+                push_watch_event(evt_ch, .FallbackActivated)
+                WatchWaker.wake()
+                break
+            }
+        }
+        defer watch.Watch.close(move w)
+        let _ = counters.opens.fetch_add(1u64, .AcqRel)
+
+        let attached_dirs: Map<str, u32> = Map.new()
+        let batch: Vec<watch.Event> = Vec.with_capacity(32u64)
+        let overs: Vec<watch.Overflow> = Vec.with_capacity(4u64)
+        let need_attach_sync = !desired_dirs.is_empty() || !last_failed_dirs.is_empty()
+        let need_recycle = false
+
+        loop {
+            if cancel.load(.Acquire) {
+                stop_requested = true
+                break
+            }
+
+            // 1. Drain any pending commands, coalescing consecutive SyncDirs.
+            loop {
+                match cmd_ch.try_recv() {
+                    .Ok(.Stop) => {
+                        stop_requested = true
+                        break
+                    }
+                    .Ok(.SyncDirs { dirs }) => {
+                        desired_dirs = move dirs
+                        need_attach_sync = true
+                    }
+                    .Err(std.sync.TryRecvError.Closed) => {
+                        stop_requested = true
+                        break
+                    }
+                    .Err(std.sync.TryRecvError.Empty) => break
+                }
+            }
+            if stop_requested || cancel.load(.Acquire) { break }
+
+            // 2. Recycle the linear Watch if all tabs closed or stale roots accumulated.
+            if need_attach_sync && should_recycle_watcher(attached_dirs.len(), desired_dirs.len()) {
+                let _ = counters.recycles.fetch_add(1u64, .AcqRel)
+                need_recycle = true
+                break
+            }
+
+            // 3. Attach any desired parent directories not yet watched; report failures for targeted fallback.
+            if need_attach_sync {
+                need_attach_sync = false
+                let failed_now: Vec<str> = []
+                let recovered_any = false
+                for di in 0u64..desired_dirs.len() {
+                    let d = desired_dirs[di]
+                    if d.is_empty() { continue }
+                    if attached_dirs.contains(d) { continue }
+                    match w.attach(d) {
+                        .Some(rid) => {
+                            attached_dirs.insert(d.clone(), rid)
+                            let _ = counters.attaches.fetch_add(1u64, .AcqRel)
+                            if str_slice_contains(last_failed_dirs.view_of(), d) {
+                                recovered_any = true
+                            }
+                        }
+                        .None => {
+                            failed_now.push(d.clone())
+                        }
+                    }
+                }
+                failed_now.sort()
+                if !dirs_equal(failed_now.view_of(), last_failed_dirs.view_of()) {
+                    last_failed_dirs = failed_now.clone()
+                    push_watch_event(evt_ch, .AttachFailed { dirs: move failed_now })
+                    WatchWaker.wake()
+                }
+                if recovered_any {
+                    // Reconcile any file writes that raced with directory recreation before re-attach.
+                    push_watch_event(evt_ch, .Overflow { root_ids: [] })
+                    WatchWaker.wake()
+                }
+            }
+
+            // 4. When no directory is actively watched:
+            //    - If failed dirs exist (e.g. moved/deleted dir awaiting recreation), wait with a bounded
+            //      150 ms timeout and retry attaching automatically.
+            //    - Otherwise park cleanly on `cmd_ch.recv()` (zero CPU wakeups, instant wakeup on SyncDirs/Stop).
+            if attached_dirs.is_empty() {
+                if cancel.load(.Acquire) {
+                    stop_requested = true
+                    break
+                }
+                if !last_failed_dirs.is_empty() {
+                    match cmd_ch.recv_timeout(WATCH_RETRY_FAILED_MS * 1_000_000u64) {
+                        .Ok(.Stop) => {
+                            stop_requested = true
+                            break
+                        }
+                        .Ok(.SyncDirs { dirs }) => {
+                            desired_dirs = move dirs
+                            need_attach_sync = true
+                            continue
+                        }
+                        .Err(std.sync.RecvTimeoutError.Timeout) => {
+                            need_attach_sync = true
+                            continue
+                        }
+                        .Err(std.sync.RecvTimeoutError.Closed) => {
+                            stop_requested = true
+                            break
+                        }
+                    }
+                }
+                let next_cmd = try {
+                    cmd_ch.recv()?
+                } catch {
+                    std.sync.ChannelClosed => {
+                        stop_requested = true
+                        break
+                    }
+                }
+                match move next_cmd {
+                    .Stop => {
+                        stop_requested = true
+                        break
+                    }
+                    .SyncDirs { dirs } => {
+                        desired_dirs = move dirs
+                        need_attach_sync = true
+                        continue
+                    }
+                }
+            }
+
+            // 5. Block up to WATCH_POLL_STEP_MS (150 ms) for OS-native filesystem events.
+            batch.clear()
+            overs.clear()
+            let wait_ok = try {
+                let _ = w.next_batch(mut batch, WATCH_POLL_STEP_MS)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !wait_ok {
+                push_watch_event(evt_ch, .FallbackActivated)
+                WatchWaker.wake()
+                stop_requested = true
+                break
+            }
+
+            let ov_n = w.take_overflow(mut overs)
+            if ov_n > 0u64 {
+                let _ = w.rescan()
+                let root_ids: Vec<u32> = Vec.with_capacity(overs.len())
+                for oi in 0u64..overs.len() {
+                    root_ids.push(overs[oi].root_id)
+                }
+                // Drop overflowed/retired roots from `attached_dirs` so the next iteration immediately
+                // re-attaches them (e.g. after `mv dir dir.old && mkdir dir` or `git checkout`) or emits
+                // `AttachFailed` if the directory is still gone.
+                drop_overflowed_roots(mut attached_dirs, overs.view_of())
+                need_attach_sync = true
+                let _ = counters.overflows.fetch_add(1u64, .AcqRel)
+                push_watch_event(evt_ch, .Overflow { root_ids: move root_ids })
+                WatchWaker.wake()
+            } else if !last_failed_dirs.is_empty() {
+                // Retry previously failed directories periodically even while other directories stay attached.
+                need_attach_sync = true
+            }
+
+            if !batch.is_empty() {
+                let paths: Vec<str> = []
+                let deleted_paths: Vec<str> = []
+                for bi in 0u64..batch.len() {
+                    let ev_path = batch[bi].path.clone()
+                    match batch[bi].kind {
+                        .Delete => deleted_paths.push(move ev_path)
+                        .Create | .Update => paths.push(move ev_path)
+                    }
+                }
+                let _ = counters.batches.fetch_add(1u64, .AcqRel)
+                push_watch_event(evt_ch, .PathsChanged {
+                    paths: move paths
+                    deleted_paths: move deleted_paths
+                })
+                WatchWaker.wake()
+            }
+        }
+
+        if stop_requested || !need_recycle {
+            break
+        }
+    }
+}
+
+/// Runs the single-owner background OS file watch actor loop off the UI thread.
+pub fn run_watch_worker_loop(
+    cmd_ch: std.sync.Channel<WatchBgCmd>,
+    evt_ch: std.sync.Channel<WatchBgEvent>,
+    cancel: std.sync.Atomic<bool>,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, WatchWaker } {
+    let counters = WatchWorkerCounters.new()
+    run_watch_worker_loop_tracked(cmd_ch, evt_ch, cancel, counters)
+}

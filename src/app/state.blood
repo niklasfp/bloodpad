@@ -1360,6 +1360,15 @@ pub fn poll_tab_external_and_tail(
     } else {
         if is_tail_tick { return false }
         let cur = bloodpad.watch.stat_file(path)
+        if !cur.exists {
+            if s.tabs[idx].disk_stamp.exists {
+                s.tabs[idx].disk_stamp = cur
+                s.tabs[idx].external_changed = true
+                s.status_toast = "${s.tabs[idx].title} was removed or moved on disk"
+                return true
+            }
+            return false
+        }
         if !bloodpad.watch.stamp_changed(s.tabs[idx].disk_stamp, cur) {
             return false
         }
@@ -1394,4 +1403,113 @@ pub fn poll_tab_external_and_tail(
         s.status_toast = "${s.tabs[idx].title} changed on disk"
         true
     }
+}
+
+/// Refreshes cached `canonical_watch_key` for any tab whose `path` changed (or was never cached),
+/// avoiding repeated per-event filesystem canonicalization syscalls on the UI thread.
+pub fn refresh_tab_watch_keys(mut s: bloodpad.model.EditorState) needs { std.sys.Fs } {
+    for ti in 0u64..s.tabs.len() {
+        let tp = s.tabs[ti].path.clone()
+        if tp.is_empty() {
+            if !s.tabs[ti].canonical_watch_key.is_empty() || !s.tabs[ti].canonical_watch_src.is_empty() {
+                s.tabs[ti].canonical_watch_key = ""
+                s.tabs[ti].canonical_watch_src = ""
+            }
+        } else if s.tabs[ti].canonical_watch_src != tp || s.tabs[ti].canonical_watch_key.is_empty() {
+            s.tabs[ti].canonical_watch_key = bloodpad.watch.canonical_file_key(tp)
+            s.tabs[ti].canonical_watch_src = move tp
+        }
+    }
+}
+
+/// Seeds `disk_stamp` on any file-backed tab that has not been stamped yet (and is not already
+/// flagged for an external deletion) so the very first OS-native watch event is never swallowed.
+pub fn seed_unseeded_tab_stamps(mut s: bloodpad.model.EditorState) needs { std.sys.Fs } {
+    for ti in 0u64..s.tabs.len() {
+        let tp = s.tabs[ti].path.clone()
+        if !tp.is_empty() && !s.tabs[ti].disk_stamp.exists && !s.tabs[ti].external_changed {
+            s.tabs[ti].disk_stamp = bloodpad.watch.stat_file(tp)
+        }
+    }
+}
+
+/// Fast-path handler for a canonical OS watch event path (as emitted directly by `pkg/watch`).
+/// Compares against cached `tab.canonical_watch_key` with zero canonicalization syscalls on the UI thread.
+/// Returns `true` if any tab changed and the UI should repaint.
+pub fn handle_watched_path_event(
+    mut s: bloodpad.model.EditorState,
+    canonical_path: str,
+    is_delete: bool,
+) -> bool needs { std.sys.Fs } {
+    if canonical_path.is_empty() { return false }
+    let changed = false
+    for ti in 0u64..s.tabs.len() {
+        let tp = s.tabs[ti].path.clone()
+        if tp.is_empty() { continue }
+        if s.tabs[ti].canonical_watch_src != tp || s.tabs[ti].canonical_watch_key.is_empty() {
+            s.tabs[ti].canonical_watch_key = bloodpad.watch.canonical_file_key(tp)
+            s.tabs[ti].canonical_watch_src = tp.clone()
+        }
+        if s.tabs[ti].canonical_watch_key != canonical_path { continue }
+
+        if is_delete {
+            // Verify with `lstat` because atomic rename-replace can race with a `Delete` event.
+            let cur = bloodpad.watch.stat_file(tp)
+            if !cur.exists {
+                s.tabs[ti].external_changed = true
+                s.tabs[ti].disk_stamp = cur
+                s.status_toast = "${s.tabs[ti].title} was removed or moved on disk"
+                changed = true
+                continue
+            }
+        }
+
+        // If the file was previously deleted and has now reappeared on disk, ensure `poll_tab_external_and_tail`
+        // treats it as a change instead of silently re-seeding `disk_stamp`.
+        if !s.tabs[ti].disk_stamp.exists && s.tabs[ti].external_changed {
+            s.tabs[ti].disk_stamp = bloodpad.watch.FileStatStamp {
+                exists: true
+                size: std.u64.MAX
+                mtime_ns: -1i64
+            }
+        }
+
+        let is_tail = s.tabs[ti].tail_mode
+        if poll_tab_external_and_tail(mut s, ti, is_tail) {
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Runs a one-shot `lstat` reconciliation across all file-backed tabs after an OS watch queue
+/// overflow or watched-directory move. Returns `true` if any tab changed.
+pub fn rescan_all_file_tabs(mut s: bloodpad.model.EditorState) -> bool needs { std.sys.Fs } {
+    let changed = false
+    for ti in 0u64..s.tabs.len() {
+        let tp = s.tabs[ti].path.clone()
+        if tp.is_empty() { continue }
+        let cur = bloodpad.watch.stat_file(tp)
+        if !cur.exists {
+            if s.tabs[ti].disk_stamp.exists {
+                s.tabs[ti].disk_stamp = cur
+                s.tabs[ti].external_changed = true
+                s.status_toast = "${s.tabs[ti].title} was removed or moved on disk"
+                changed = true
+            }
+            continue
+        }
+        if !s.tabs[ti].disk_stamp.exists && s.tabs[ti].external_changed {
+            s.tabs[ti].disk_stamp = bloodpad.watch.FileStatStamp {
+                exists: true
+                size: std.u64.MAX
+                mtime_ns: -1i64
+            }
+        }
+        let is_tail = s.tabs[ti].tail_mode
+        if poll_tab_external_and_tail(mut s, ti, is_tail) {
+            changed = true
+        }
+    }
+    changed
 }
