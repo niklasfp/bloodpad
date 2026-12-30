@@ -870,6 +870,7 @@ priv fn draw_find_bar(
                     v.field("search_glob_input", "*.blood;*.ts", s.search_glob, glob_spec) { move txt => .SetSearchGlob { text: move txt } }
                     v.on_key(.Enter, ui.Mods {}, .RunMultiSearch)
                     v.on_key(.Escape, ui.Mods {}, .CloseFind)
+                    draw_text_pill(mut v, p, "rf_ignore", ".gitignore", s.search_respect_ignore, .ToggleSearchRespectIgnore)
                 }
             }
             if s.replace_open && (s.find_scope is .ActiveTab) {

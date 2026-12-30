@@ -54,77 +54,39 @@ pub enum FindScope {
     InFiles
 }
 
-/// Iterative directory-traversal frame for `search_in_files`.
-priv struct DirWalkFrame {
-    dir_path: str
-    rel_prefix: str
-    depth: u64
-    names: Vec<str>
-}
-
 priv fn is_ascii_ws(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
-priv fn ascii_lower_byte(b: u8) -> u8 {
-    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
-}
-
-/// Matches a single wildcard pattern slice (`*` = any sequence, `?` = single byte)
-/// case-insensitively against a filename slice with O(N*M) worst-case iterative backtracking.
-priv fn glob_match_slice(
-    pat: str,
-    p_lo: u64,
-    p_hi: u64,
-    name: str,
-    n_lo: u64,
-    n_hi: u64,
-) -> bool {
-    let pi = p_lo
-    let ni = n_lo
-    let star_pi: Option<u64> = .None
-    let star_ni = n_lo
-    while ni < n_hi {
-        if pi < p_hi && pat.byte(pi) == '*' {
-            star_pi = .Some(pi)
-            pi += 1u64
-            star_ni = ni
-        } else if pi < p_hi && (pat.byte(pi) == '?' || ascii_lower_byte(pat.byte(pi)) == ascii_lower_byte(name.byte(ni))) {
-            pi += 1u64
-            ni += 1u64
-        } else if star_pi is .Some(sp) {
-            pi = sp + 1u64
-            star_ni += 1u64
-            ni = star_ni
-        } else {
-            return false
+priv fn has_byte_in_range(s: str, lo: u64, hi: u64, target: u8) -> bool {
+    for i in lo..hi {
+        if s.byte(i) == target {
+            return true
         }
     }
-    while pi < p_hi && pat.byte(pi) == '*' {
-        pi += 1u64
-    }
-    pi == p_hi
+    false
 }
 
-/// Matches `filename` (using its basename if a path is provided) case-insensitively against a
-/// `;`- or `,`-separated glob filter list supporting `*` and `?`.
-/// An empty or whitespace-only `pattern_list` matches every filename.
-pub fn glob_matches(pattern_list: str, filename: str) -> bool {
+/// Normalizes `\` separators to `/` for a path-glob slice, allocating only when `\` is present.
+priv fn normalize_sep_bytes(s: str, lo: u64, hi: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    for i in lo..hi {
+        let b = s.byte(i)
+        out.push_byte(if b == '\\' { '/' } else { b })
+    }
+    move out
+}
+
+/// Matches a file entry's relative path (`rel`, always `/` separated) and basename (`name`)
+/// case-insensitively against a `;`- or `,`-separated glob filter list powered by `pkg/walk`
+/// (`walk.glob_at_plain_bytes`, forward-only linear time, zero exponential backtracking).
+/// Segments containing `/` or `\` match against `rel` (supporting `**`, `*`, `?`, `[a-z]`, `\`);
+/// segments without a separator match against `name`. Empty/whitespace-only matches everything.
+pub fn glob_matches_entry(pattern_list: str, rel: [u8], name: [u8]) -> bool {
     let plen = pattern_list.len()
     if plen == 0u64 { return true }
 
-    let nlen = filename.len()
-    let n_lo: u64 = 0u64
-    let k = nlen
-    while k > 0u64 {
-        let b = filename.byte(k - 1u64)
-        if b == '/' || b == '\\' {
-            n_lo = k
-            break
-        }
-        k -= 1u64
-    }
-
+    let pat_bytes: [u8] = pattern_list
     let has_any_pattern = false
     let pos: u64 = 0u64
     while pos < plen {
@@ -148,12 +110,59 @@ pub fn glob_matches(pattern_list: str, filename: str) -> bool {
         }
         if seg_lo < seg_hi {
             has_any_pattern = true
-            if glob_match_slice(pattern_list, seg_lo, seg_hi, filename, n_lo, nlen) {
-                return true
+            let has_fwd = has_byte_in_range(pattern_list, seg_lo, seg_hi, '/')
+            let has_bwd = has_byte_in_range(pattern_list, seg_lo, seg_hi, '\\')
+            if has_fwd || has_bwd {
+                let eff_lo = seg_lo
+                if eff_lo < seg_hi && (pattern_list.byte(eff_lo) == '/' || pattern_list.byte(eff_lo) == '\\') {
+                    eff_lo += 1u64
+                }
+                if has_bwd {
+                    let norm = normalize_sep_bytes(pattern_list, eff_lo, seg_hi)
+                    if walk.glob_at_plain_bytes(norm.view_of(), rel, .Insensitive, .Double) {
+                        return true
+                    }
+                } else {
+                    if walk.glob_at_plain_bytes(pat_bytes[eff_lo..seg_hi], rel, .Insensitive, .Double) {
+                        return true
+                    }
+                }
+            } else {
+                if walk.glob_at_plain_bytes(pat_bytes[seg_lo..seg_hi], name, .Insensitive, .Double) {
+                    return true
+                }
             }
         }
     }
     !has_any_pattern
+}
+
+/// Matches `filename` (basename for plain globs, or full normalized path for globs with `/` or `\`)
+/// case-insensitively against a `;`- or `,`-separated glob filter list (`*`, `**`, `?`, `[a-z]`).
+/// An empty or whitespace-only `pattern_list` matches every filename.
+pub fn glob_matches(pattern_list: str, filename: str) -> bool {
+    if pattern_list.is_empty() { return true }
+
+    let nlen = filename.len()
+    let n_lo: u64 = 0u64
+    let k = nlen
+    while k > 0u64 {
+        let b = filename.byte(k - 1u64)
+        if b == '/' || b == '\\' {
+            n_lo = k
+            break
+        }
+        k -= 1u64
+    }
+
+    if has_byte_in_range(filename, 0u64, nlen, '\\') {
+        let norm = normalize_sep_bytes(filename, 0u64, nlen)
+        let nv = norm.view_of()
+        glob_matches_entry(pattern_list, nv, nv[n_lo..nlen])
+    } else {
+        let fbytes: [u8] = filename
+        glob_matches_entry(pattern_list, fbytes, fbytes[n_lo..nlen])
+    }
 }
 
 /// Scans up to the first 4096 bytes and returns `true` if any NUL (`0u8`) byte is found.
@@ -407,89 +416,115 @@ pub fn search_open_tabs(
     }
 }
 
-/// Returns `true` for VCS, build-output, dependency, and cache directories skipped by Find in Files.
-priv fn is_skipped_dir_name(name: str) -> bool {
-    name == ".git"
-        || name == ".blood"
-        || name == "node_modules"
-        || name == "target"
-        || name == ".hg"
-        || name == ".svn"
-        || name == "dist"
-        || name == "build"
-        || name == "__pycache__"
-        || name == ".cache"
+/// Returns `true` for fallback noise directory names skipped only when `respect_ignore` is `true`
+/// and no `.gitignore` / `.ignore` / `.git/info/exclude` rules are active for the searched root.
+priv fn is_fallback_skipped_dir_bytes(seg: [u8]) -> bool {
+    std.bytes.eq(seg, b".blood")
+        || std.bytes.eq(seg, b"node_modules")
+        || std.bytes.eq(seg, b"target")
+        || std.bytes.eq(seg, b"dist")
+        || std.bytes.eq(seg, b"build")
+        || std.bytes.eq(seg, b"__pycache__")
 }
 
-/// Lists a directory and returns `(true, sorted_entry_names)`, or `(false, [])` if not a directory.
-priv fn list_dir_names_sorted(dir_path: str) -> (bool, Vec<str>) needs { std.sys.Fs } {
-    let entries: Vec<std.sys.DirEntry> = try {
-        std.sys.Fs.list(dir_path)?
-    } catch {
-        std.sys.IoError { .. } => return (false, [])
-    }
-    let names: Vec<str> = Vec.with_capacity(entries.len())
-    for i in 0u64..entries.len() {
-        let nm = entries[i].name.clone()
-        if !nm.is_empty() && nm != "." && nm != ".." {
-            names.push(move nm)
+/// Checks whether any `/`-delimited path segment in `rel` matches a fallback skipped directory.
+priv fn has_fallback_skipped_dir_segment(rel: [u8]) -> bool {
+    let n = rel.len
+    let start: u64 = 0u64
+    while start < n {
+        let end = start
+        while end < n && rel[end] != '/' {
+            end += 1u64
         }
+        if end > start && is_fallback_skipped_dir_bytes(rel[start..end]) {
+            return true
+        }
+        start = end + 1u64
     }
-    names.sort()
-    (true, move names)
+    false
 }
 
-/// Returns `(true, byte_len)` for a readable non-symlink entry, or `(false, 0)` if inaccessible
-/// or detected as a symlink (`stat` fails or differs in byte length from `lstat`).
-priv fn entry_size_if_regular(path: str) -> (bool, u64) needs { std.sys.Fs } {
-    let l_len: u64 = try {
-        std.sys.Fs.lstat(path)?.len
-    } catch {
-        std.sys.IoError { .. } => return (false, 0u64)
-    }
-    let s_len: u64 = try {
-        std.sys.Fs.stat(path)?.len
-    } catch {
-        std.sys.IoError { .. } => return (false, 0u64)
-    }
-    if l_len != s_len {
-        return (false, 0u64)
-    }
-    (true, l_len)
+/// Appends fallback noise-directory exclude globs so `walk.Walk` prunes unignored massive build
+/// and dependency directories without descending into them when no ignore rules exist.
+priv fn push_fallback_dir_excludes(mut excludes: Vec<walk.Glob>) {
+    excludes.push(walk.Glob.parse("node_modules/"))
+    excludes.push(walk.Glob.parse("target/"))
+    excludes.push(walk.Glob.parse("dist/"))
+    excludes.push(walk.Glob.parse("build/"))
+    excludes.push(walk.Glob.parse("__pycache__/"))
+    excludes.push(walk.Glob.parse(".blood/"))
+    excludes.push(walk.Glob.parse("node_modules/**"))
+    excludes.push(walk.Glob.parse("target/**"))
+    excludes.push(walk.Glob.parse("dist/**"))
+    excludes.push(walk.Glob.parse("build/**"))
+    excludes.push(walk.Glob.parse("__pycache__/**"))
+    excludes.push(walk.Glob.parse(".blood/**"))
 }
 
-/// Reads up to 4 KiB from the start of `path` to check for NUL bytes without loading large binaries.
-priv fn sniff_file_is_binary(path: str) -> (bool, bool) needs { std.sys.Fs } {
+/// Single-pass file open + `stat_fd` regular-file/size check + early 4 KiB binary sniff +
+/// bounded read up to `MAX_SEARCH_FILE_BYTES`. Returns `.None` for non-regular files, symlinks,
+/// oversized files, binary files, or unreadable paths.
+priv fn read_text_file_bounded(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     try {
-        let fd = std.sys.Fs.open(path, .Read)?
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
         defer std.sys.Fs.close_quiet(move fd)
-        let probe = std.bytes.Bytes.with_capacity(BINARY_SNIFF_BYTES)
-        let _ = std.sys.Fs.read_at(fd, 0u64, BINARY_SNIFF_BYTES, mut probe)?
-        (true, is_binary_sample(probe.view_of()))
+        let st = std.sys.Fs.stat_fd(fd)?
+        if !(st.kind is .File) || st.len > MAX_SEARCH_FILE_BYTES {
+            return .None
+        }
+        if st.len == 0u64 {
+            return .Some([])
+        }
+        if st.len > 65_536u64 {
+            let probe = std.bytes.Bytes.with_capacity(BINARY_SNIFF_BYTES)
+            let _ = std.sys.Fs.read_at(fd, 0u64, BINARY_SNIFF_BYTES, mut probe)?
+            if is_binary_sample(probe.view_of()) {
+                return .None
+            }
+            let buf = std.bytes.Bytes.with_capacity(st.len)
+            buf.push_bytes(probe.view_of())
+            let off = probe.len()
+            while off < st.len {
+                let want = st.len - off
+                let chunk = if want > 65_536u64 { 65_536u64 } else { want }
+                let got = std.sys.Fs.read_at(fd, off, chunk, mut buf)?
+                if got == 0u64 { break }
+                off += got
+                if buf.len() > MAX_SEARCH_FILE_BYTES {
+                    return .None
+                }
+            }
+            return .Some(std.bytes.Bytes.into_vec(move buf))
+        }
+        let buf = std.bytes.Bytes.with_capacity(st.len)
+        loop {
+            let got = std.sys.Fs.read_some(fd, mut buf)?
+            if got == 0u64 { break }
+            if buf.len() > MAX_SEARCH_FILE_BYTES {
+                return .None
+            }
+        }
+        if is_binary_sample(buf.view_of()) {
+            return .None
+        }
+        .Some(std.bytes.Bytes.into_vec(move buf))
     } catch {
-        std.sys.IoError { .. } => (false, false)
+        std.sys.IoError { .. } => .None
     }
 }
 
-/// Reads an entire file into a byte vector, returning `(false, [])` on I/O errors.
-priv fn read_file_bytes_ok(path: str) -> (bool, Vec<u8>) needs { std.sys.Fs } {
-    let raw: Vec<u8> = try {
-        std.sys.Fs.read(path)?
-    } catch {
-        std.sys.IoError { .. } => return (false, [])
-    }
-    (true, move raw)
-}
-
-/// Recursively searches text files under `root_dir` matching `glob_filter` up to `max_hits` total.
-/// Skips VCS/build directories, symlinks, files over 8 MiB, and binary files.
-pub fn search_in_files(
+/// Recursively searches text files under `root_dir` matching `glob_filter` up to `max_hits` total
+/// via `pkg/walk` (`Walk.next_raw`), with an explicit `global_ignore` override for deterministic
+/// testing. Skips symlinks, non-regular files, files over 8 MiB, and binary files.
+pub fn search_in_files_with_global(
     root_dir: str,
     glob_filter: str,
     query: str,
     opts: bloodpad.buffer.SearchOptions,
     max_hits: u64,
-) -> MultiSearchOutput needs { std.sys.Fs } {
+    respect_ignore: bool,
+    move global_ignore: Option<str>,
+) -> MultiSearchOutput needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys } {
     let root = root_dir.trim()
     if root.is_empty() || query.is_empty() || max_hits == 0u64 {
         return MultiSearchOutput {
@@ -517,8 +552,12 @@ pub fn search_in_files(
         }
     }
 
-    let (root_ok, root_names) = list_dir_names_sorted(root)
-    if !root_ok {
+    let root_is_dir = try {
+        walk.raw_root_stat(root)?.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !root_is_dir {
         return MultiSearchOutput {
             groups: []
             total_hits: 0u64
@@ -528,125 +567,102 @@ pub fn search_in_files(
         }
     }
 
-    let stack: Vec<DirWalkFrame> = [DirWalkFrame {
-        dir_path: move root
-        rel_prefix: ""
-        depth: 0u64
-        names: move root_names
-    }]
+    let walk_opts = walk.Options {
+        roots: [std.path.OsPath.from_str(root)]
+        hidden: !respect_ignore
+        no_ignore: !respect_ignore
+        gitignore: .Always
+        max_depth: .Some(MAX_SEARCH_DIR_DEPTH + 1u64)
+        enter_git: false
+        sorted: true
+        global_ignore: move global_ignore
+    }
+    let w = walk.Walk.new(move walk_opts)
+
     let groups: Vec<SearchFileGroup> = []
     let total_hits: u64 = 0u64
     let files_scanned: u64 = 0u64
     let truncated = false
-    let dirs_visited: u64 = 0u64
+    let dirs_visited: u64 = 1u64
+    let root_rules_checked = false
+    let use_fallback_dir_skip = false
 
-    while stack.len() > 0u64 {
+    while w.next_raw() is .Some(entry) {
+        if !root_rules_checked {
+            root_rules_checked = true
+            if respect_ignore && !w.ig.has_any_rules() {
+                use_fallback_dir_skip = true
+                push_fallback_dir_excludes(mut w.opts.excludes)
+            }
+        }
+        if use_fallback_dir_skip && !w.ig.has_any_rules() && has_fallback_skipped_dir_segment(entry.rel.view_of()) {
+            continue
+        }
+        if entry.kind is .Dir {
+            dirs_visited += 1u64
+            if dirs_visited > MAX_SEARCH_DIRS_VISITED {
+                truncated = true
+                break
+            }
+            continue
+        }
+        if !(entry.kind is .File) {
+            continue
+        }
+        let rel_path = try {
+            entry.rel.to_str()?
+        } catch {
+            std.Malformed { .. } => continue
+        }
+        if !glob_filter.is_empty() && !glob_matches(glob_filter, rel_path) {
+            continue
+        }
         if total_hits >= max_hits {
             truncated = true
             break
         }
-        let frame = stack.pop() catch { NotFound => break }
-        dirs_visited += 1u64
-        if dirs_visited > MAX_SEARCH_DIRS_VISITED {
+        let full_path = try {
+            entry.path.to_str()?
+        } catch {
+            std.Malformed { .. } => continue
+        }
+        let .Some(raw) = read_text_file_bounded(full_path) else {
+            continue
+        }
+
+        files_scanned += 1u64
+        let buf = bloodpad.buffer.TextBuffer.from_bytes(move raw)
+        let remaining = max_hits - total_hits
+        let res = bloodpad.buffer.search_buffer_cached(buf, query, opts, remaining)
+        if !res.error.is_empty() {
+            return MultiSearchOutput {
+                groups: []
+                total_hits: 0u64
+                files_scanned
+                truncated: false
+                error: res.error.clone()
+            }
+        }
+        if res.truncated {
             truncated = true
-            break
         }
-
-        let subdirs: Vec<DirWalkFrame> = []
-        for ni in 0u64..frame.names.len() {
-            if total_hits >= max_hits {
-                truncated = true
-                break
-            }
-            let name = frame.names[ni].clone()
-            if is_skipped_dir_name(name) {
-                continue
-            }
-            let full_path = std.path.join(frame.dir_path, name)
-            let (ok_stat, file_len) = entry_size_if_regular(full_path)
-            if !ok_stat {
-                continue
-            }
-            let rel_path = if frame.rel_prefix.is_empty() {
-                name.clone()
-            } else {
-                "${frame.rel_prefix}/$name"
-            }
-
-            let (is_dir, sub_names) = list_dir_names_sorted(full_path)
-            if is_dir {
-                if frame.depth < MAX_SEARCH_DIR_DEPTH {
-                    subdirs.push(DirWalkFrame {
-                        dir_path: move full_path
-                        rel_prefix: move rel_path
-                        depth: frame.depth + 1u64
-                        names: move sub_names
-                    })
-                }
-                continue
-            }
-
-            if file_len > MAX_SEARCH_FILE_BYTES {
-                continue
-            }
-            if !glob_matches(glob_filter, name) {
-                continue
-            }
-            if file_len > 65_536u64 {
-                let (sniff_ok, is_bin) = sniff_file_is_binary(full_path)
-                if !sniff_ok || is_bin {
-                    continue
-                }
-            }
-            let (read_ok, raw) = read_file_bytes_ok(full_path)
-            if !read_ok {
-                continue
-            }
-            if is_binary_sample(raw.view_of()) {
-                continue
-            }
-
-            files_scanned += 1u64
-            let buf = bloodpad.buffer.TextBuffer.from_bytes(move raw)
-            let remaining = max_hits - total_hits
-            let res = bloodpad.buffer.search_buffer_cached(buf, query, opts, remaining)
-            if !res.error.is_empty() {
-                return MultiSearchOutput {
-                    groups: []
-                    total_hits: 0u64
-                    files_scanned
-                    truncated: false
-                    error: res.error.clone()
-                }
-            }
-            if res.truncated {
-                truncated = true
-            }
-            if res.hits.len() > 0u64 {
-                let drawer_hits = build_drawer_hits(
-                    buf,
-                    res.hits.view_of(),
-                    full_path,
-                    rel_path,
-                    false,
-                    0u64,
-                )
-                total_hits += drawer_hits.len()
-                groups.push(SearchFileGroup {
-                    path: move full_path
-                    title: move rel_path
-                    tab_idx: .None
-                    hits: move drawer_hits
-                    collapsed: false
-                })
-            }
-        }
-
-        if !truncated && total_hits < max_hits {
-            while subdirs.len() > 0u64 {
-                let sub = subdirs.pop() catch { NotFound => break }
-                stack.push(move sub)
-            }
+        if res.hits.len() > 0u64 {
+            let drawer_hits = build_drawer_hits(
+                buf,
+                res.hits.view_of(),
+                full_path,
+                rel_path,
+                false,
+                0u64,
+            )
+            total_hits += drawer_hits.len()
+            groups.push(SearchFileGroup {
+                path: move full_path
+                title: move rel_path
+                tab_idx: .None
+                hits: move drawer_hits
+                collapsed: false
+            })
         }
     }
 
@@ -657,6 +673,29 @@ pub fn search_in_files(
         truncated
         error: ""
     }
+}
+
+/// Recursively searches text files under `root_dir` matching `glob_filter` up to `max_hits` total.
+/// Respects `.gitignore`, nested `.gitignore`, `.git/info/exclude`, `.ignore`, and global gitignore
+/// when `respect_ignore` is `true`, and skips symlinks, files over 8 MiB, and binary files.
+pub fn search_in_files(
+    root_dir: str,
+    glob_filter: str,
+    query: str,
+    opts: bloodpad.buffer.SearchOptions,
+    max_hits: u64,
+    respect_ignore: bool = true,
+) -> MultiSearchOutput needs { std.sys.Fs, std.sys.Env, std.os.Libc, walk.DarwinBulkSys } {
+    let global_ig: Option<str> = if respect_ignore { walk.resolve_global_ignore_env() } else { .None }
+    search_in_files_with_global(
+        root_dir,
+        glob_filter,
+        query,
+        opts,
+        max_hits,
+        respect_ignore,
+        move global_ig,
+    )
 }
 
 /// Adds every unique `hit.line` from `tab.find_hits` into `tab.bookmarks` (kept sorted ascending

@@ -101,7 +101,7 @@ priv fn process_pending_io(
     mut scene: ui.Scene<bloodpad.model.Msg>,
     job_ch: std.sync.Channel<UpdateBgJob>,
 )
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost, ui.desktop.Host }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, walk.DarwinBulkSys, ui.WindowHost, ui.desktop.Host }
 {
     let pending = std.mem.replace(mut s.pending_io, .None)
     match move pending {
@@ -483,8 +483,8 @@ priv fn process_pending_io(
                 .Ok(.None) => {}
             }
         }
-        .RunFindInFiles { dir, glob, query, opts } => {
-            let out = bloodpad.search.search_in_files(dir, glob, query, opts, s.settings.max_search_hits)
+        .RunFindInFiles { dir, glob, query, opts, respect_ignore } => {
+            let out = bloodpad.search.search_in_files(dir, glob, query, opts, s.settings.max_search_hits, respect_ignore)
             bloodpad.state.reduce(mut s, .ApplyMultiSearchResults { out: move out, query })
         }
         .OpenAndJump { path, line, col, match_len } => {
@@ -601,7 +601,8 @@ priv fn process_pending_io(
                 .Err(err) => bloodpad.state.reduce(mut s, .SetToast { text: err })
                 .Ok(.Some(paths)) => {
                     if paths.len() > 0u64 {
-                        let ws = bloodpad.folder_tree.open_workspace(paths[0].clone(), s.workspace.show_hidden)
+                        let global_ig = walk.resolve_global_ignore_env()
+                        let ws = bloodpad.folder_tree.open_workspace(paths[0].clone(), s.workspace.show_hidden, global_ig)
                         bloodpad.state.reduce(mut s, .ApplyWorkspaceState { ws: move ws })
                     }
                 }
@@ -609,7 +610,8 @@ priv fn process_pending_io(
             }
         }
         .OpenWorkspaceRoot { path } => {
-            let ws = bloodpad.folder_tree.open_workspace(path, s.workspace.show_hidden)
+            let global_ig = walk.resolve_global_ignore_env()
+            let ws = bloodpad.folder_tree.open_workspace(path, s.workspace.show_hidden, global_ig)
             bloodpad.state.reduce(mut s, .ApplyWorkspaceState { ws: move ws })
         }
         .ToggleWorkspaceDir { path } => {
@@ -617,6 +619,7 @@ priv fn process_pending_io(
             bloodpad.state.rebuild_workspace_rows(mut s)
         }
         .RefreshWorkspace => {
+            s.workspace.global_ignore = walk.resolve_global_ignore_env()
             bloodpad.folder_tree.refresh_workspace(mut s.workspace)
             bloodpad.state.rebuild_workspace_rows(mut s)
             bloodpad.state.reduce(mut s, .SetToast { text: "Refreshed workspace tree" })
@@ -829,7 +832,7 @@ priv fn apply_live_msg(
     find_input_id: ui.Id,
     mut pending_focus: Option<ui.Id>,
     job_ch: std.sync.Channel<UpdateBgJob>,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost, ui.desktop.Host, MacMenuSys } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, walk.DarwinBulkSys, ui.WindowHost, ui.desktop.Host, MacMenuSys } {
     let sink = ui.dispatch_prepare(mut scene)
     let prev_theme = state.theme
     let prev_modal = state.modal
@@ -1069,7 +1072,7 @@ priv fn resolve_window_cursor(
 
 /// Runs the native interactive desktop GPU application.
 pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) -> u8
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, MacMenuSys, bloodpad.perf_report.SysTelemetry }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys, ui.WindowHost, ui.desktop.Host, MacMenuSys, bloodpad.perf_report.SysTelemetry }
 {
     let boot_ns = std.perf.now_ns()
     let state = if open_paths.len() > 0u64 {

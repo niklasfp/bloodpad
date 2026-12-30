@@ -927,3 +927,108 @@ test "Tier 3.3 & 3.4: Folder as Workspace lazy tree, ignore rules, session resto
         assert inc_st.tabs[0].title == "untitled-1.txt"
     }
 }
+
+priv fn has_ws_node_name(nodes: [bloodpad.folder_tree.WorkspaceNode], name: str) -> bool {
+    for i in 0u64..nodes.len() {
+        if nodes[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+test "pkg/walk Folder-as-Workspace: .gitignore, ! negation, tracked build/, nested lazy toggle_dir, show_hidden reveal & global gitignore" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodpad_ws_walk_")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let root = tmp.path()
+
+        let git_dir = std.path.join(root, ".git")
+        let src_dir = std.path.join(root, "src")
+        let sub_dir = std.path.join(src_dir, "sub")
+        let gen_dir = std.path.join(root, "generated")
+        let build_dir = std.path.join(root, "build")
+        std.sys.Fs.make_dir_all(git_dir)?
+        std.sys.Fs.make_dir_all(sub_dir)?
+        std.sys.Fs.make_dir_all(gen_dir)?
+        std.sys.Fs.make_dir_all(build_dir)?
+
+        // Root .gitignore excludes *.o and generated/, re-includes !important.o and !.env.example,
+        // and does NOT ignore build/ (so tracked build/ stays visible when .gitignore rules exist).
+        std.sys.write_text(
+            std.path.join(root, ".gitignore"),
+            "*.o\ngenerated/\n!important.o\n!.env.example\n",
+        )?
+        // Nested src/.gitignore excludes *.tmp
+        std.sys.write_text(std.path.join(src_dir, ".gitignore"), "*.tmp\n")?
+        // Nested src/sub/.gitignore excludes local_skip.blood
+        std.sys.write_text(std.path.join(sub_dir, ".gitignore"), "local_skip.blood\n")?
+
+        std.sys.write_text(std.path.join(root, "foo.o"), "obj\n")?
+        std.sys.write_text(std.path.join(root, "important.o"), "keep\n")?
+        std.sys.write_text(std.path.join(root, ".env.example"), "KEY=1\n")?
+        std.sys.write_text(std.path.join(root, ".secret"), "hidden\n")?
+        std.sys.write_text(std.path.join(gen_dir, "out.blood"), "gen\n")?
+        std.sys.write_text(std.path.join(build_dir, "script.sh"), "echo ok\n")?
+        std.sys.write_text(std.path.join(src_dir, "app.blood"), "pub fn app() {}\n")?
+        std.sys.write_text(std.path.join(src_dir, "scratch.tmp"), "tmp\n")?
+        std.sys.write_text(std.path.join(sub_dir, "mod.blood"), "pub fn m() {}\n")?
+        std.sys.write_text(std.path.join(sub_dir, "inherited.o"), "from root gitignore\n")?
+        std.sys.write_text(std.path.join(sub_dir, "inherited.tmp"), "from src gitignore\n")?
+        std.sys.write_text(std.path.join(sub_dir, "local_skip.blood"), "from sub gitignore\n")?
+
+        // 1. Root workspace load: respects .gitignore + ! negations + shows tracked build/
+        let ws = bloodpad.folder_tree.open_workspace(root, false)
+        assert ws.open
+        assert has_ws_node_name(ws.nodes.view_of(), "build")
+        assert has_ws_node_name(ws.nodes.view_of(), "src")
+        assert has_ws_node_name(ws.nodes.view_of(), "important.o")
+        assert has_ws_node_name(ws.nodes.view_of(), ".env.example")
+        assert !has_ws_node_name(ws.nodes.view_of(), "generated")
+        assert !has_ws_node_name(ws.nodes.view_of(), "foo.o")
+        assert !has_ws_node_name(ws.nodes.view_of(), ".secret")
+        assert !has_ws_node_name(ws.nodes.view_of(), ".git")
+        // Directories must sort before files
+        assert ws.nodes[0].name == "build" && ws.nodes[0].is_dir
+        assert ws.nodes[1].name == "src" && ws.nodes[1].is_dir
+
+        // 2. Lazy toggle_dir into src -> hides scratch.tmp, shows sub/ and app.blood
+        assert bloodpad.folder_tree.toggle_dir(mut ws, src_dir)
+        let src_children = ws.nodes[1].children.view_of()
+        assert has_ws_node_name(src_children, "sub")
+        assert has_ws_node_name(src_children, "app.blood")
+        assert !has_ws_node_name(src_children, "scratch.tmp")
+
+        // 3. Lazy toggle_dir into src/sub -> inherits root (*.o) + src (*.tmp) AND applies sub (local_skip.blood)!
+        assert bloodpad.folder_tree.toggle_dir(mut ws, sub_dir)
+        let sub_children = ws.nodes[1].children[0].children.view_of()
+        assert has_ws_node_name(sub_children, "mod.blood")
+        assert !has_ws_node_name(sub_children, "inherited.o")
+        assert !has_ws_node_name(sub_children, "inherited.tmp")
+        assert !has_ws_node_name(sub_children, "local_skip.blood")
+
+        // 4. ToggleWorkspaceHidden + refresh_workspace reveals hidden dotfiles, .git, and .gitignore-excluded entries
+        let st = bloodpad.state.initial_state()
+        bloodpad.state.reduce(mut st, .ApplyWorkspaceState { ws: move ws })
+        bloodpad.state.reduce(mut st, .ToggleWorkspaceHidden)
+        assert st.workspace.show_hidden
+        assert st.pending_io == .RefreshWorkspace
+        bloodpad.folder_tree.refresh_workspace(mut st.workspace)
+        assert has_ws_node_name(st.workspace.nodes.view_of(), ".git")
+        assert has_ws_node_name(st.workspace.nodes.view_of(), ".secret")
+        assert has_ws_node_name(st.workspace.nodes.view_of(), "generated")
+        assert has_ws_node_name(st.workspace.nodes.view_of(), "foo.o")
+
+        // 5. Global gitignore support via `walk.resolve_global_ignore`
+        let fake_home = std.path.join(root, "_fake_ws_home")
+        let xdg_git = std.path.join(fake_home, ".config/git")
+        std.sys.Fs.make_dir_all(xdg_git)?
+        std.sys.write_text(std.path.join(xdg_git, "ignore"), "global_skip.blood\n")?
+        std.sys.write_text(std.path.join(root, "global_skip.blood"), "skip\n")?
+        let resolved_global = walk.resolve_global_ignore(fake_home, "")
+        assert resolved_global.is_some()
+        let ws_g = bloodpad.folder_tree.open_workspace(root, false, resolved_global)
+        assert !has_ws_node_name(ws_g.nodes.view_of(), "global_skip.blood")
+        assert has_ws_node_name(ws_g.nodes.view_of(), "src")
+    }
+}

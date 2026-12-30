@@ -190,7 +190,7 @@ pub enum PendingIo {
     ClipboardPaste
     DiscardSession
     PickSearchFolder
-    RunFindInFiles { dir: str, glob: str, query: str, opts: bloodpad.buffer.SearchOptions }
+    RunFindInFiles { dir: str, glob: str, query: str, opts: bloodpad.buffer.SearchOptions, respect_ignore: bool }
     OpenAndJump { path: str, line: u64, col: u64, match_len: u64 }
     ReloadWithEncoding { enc: bloodpad.encoding.TextEncoding }
     RenameTabFile { idx: u64, new_name: str }
@@ -333,6 +333,7 @@ pub struct EditorState {
     pub find_scope: bloodpad.search.FindScope = bloodpad.search.FindScope.ActiveTab
     pub search_dir: str = ""
     pub search_glob: str = ""
+    pub search_respect_ignore: bool = true
     pub search_drawer_open: bool = false
     pub search_drawer_h: f32 = 210.0
     pub workspace_w: f32 = 228.0
@@ -608,6 +609,7 @@ pub enum Msg {
     SetFindScope { scope: bloodpad.search.FindScope }
     SetSearchDir { text: str }
     SetSearchGlob { text: str }
+    ToggleSearchRespectIgnore
     RequestPickSearchFolder
     RunMultiSearch
     ApplyMultiSearchResults { out: bloodpad.search.MultiSearchOutput, query: str }

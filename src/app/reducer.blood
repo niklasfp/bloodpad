@@ -1745,6 +1745,9 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
         .SetSearchGlob { text } => {
             s.search_glob = move text
         }
+        .ToggleSearchRespectIgnore => {
+            s.search_respect_ignore = !s.search_respect_ignore
+        }
         .RequestPickSearchFolder => {
             s.pending_io = .PickSearchFolder
         }
@@ -1789,6 +1792,7 @@ pub fn reduce(mut s: bloodpad.model.EditorState, move msg: bloodpad.model.Msg) {
                         glob: s.search_glob.clone()
                         query: s.find_query.clone()
                         opts: s.find_opts
+                        respect_ignore: s.search_respect_ignore
                     }
                 }
             }

@@ -878,7 +878,11 @@ pub fn save_session_to_dir(s: bloodpad.model.EditorState, base_dir: str) -> bool
 
 /// Restores a previously saved session from `base_dir/session.json` into `s`.
 /// Returns `true` when a valid saved session was restored, including a persisted 0-tab Home session.
-pub fn restore_session_from_dir(mut s: bloodpad.model.EditorState, base_dir: str) -> bool needs { std.sys.Fs } {
+pub fn restore_session_from_dir(
+    mut s: bloodpad.model.EditorState,
+    base_dir: str,
+    global_ignore: Option<str> = .None,
+) -> bool needs { std.sys.Fs } {
     let spath = std.path.join(base_dir, "session.json")
     let raw_opt: Option<str> = try {
         .Some(std.sys.Fs.read_text(spath)?)
@@ -903,7 +907,7 @@ pub fn restore_session_from_dir(mut s: bloodpad.model.EditorState, base_dir: str
         s.outline_symbols.clear()
         s.next_tab_id = if ps.next_tab_id > 0u64 { ps.next_tab_id } else { 1u64 }
         if !ps.workspace_root.is_empty() {
-            let ws = bloodpad.folder_tree.open_workspace(ps.workspace_root, false)
+            let ws = bloodpad.folder_tree.open_workspace(ps.workspace_root, false, global_ignore)
             ws.open = ps.workspace_open
             s.workspace = move ws
             bloodpad.state.rebuild_workspace_rows(mut s)
@@ -990,7 +994,7 @@ pub fn restore_session_from_dir(mut s: bloodpad.model.EditorState, base_dir: str
     let min_next = max_id + 1u64
     s.next_tab_id = if ps.next_tab_id > min_next { ps.next_tab_id } else { min_next }
     if !ps.workspace_root.is_empty() {
-        let ws = bloodpad.folder_tree.open_workspace(ps.workspace_root, false)
+        let ws = bloodpad.folder_tree.open_workspace(ps.workspace_root, false, global_ignore)
         ws.open = ps.workspace_open
         s.workspace = move ws
         bloodpad.state.rebuild_workspace_rows(mut s)
@@ -1148,7 +1152,8 @@ pub fn save_session(s: bloodpad.model.EditorState) -> bool needs { std.sys.Env, 
 /// Restores the saved session from the default cross-platform BloodPad config directory.
 pub fn restore_session(mut s: bloodpad.model.EditorState) -> bool needs { std.sys.Env, std.sys.Fs } {
     let .Some(dir) = config_dir_path() else { return false }
-    restore_session_from_dir(mut s, dir)
+    let global_ig = walk.resolve_global_ignore_env()
+    restore_session_from_dir(mut s, dir, global_ig)
 }
 
 /// Deletes the saved session and unsaved scratchpad backups from the default config directory.

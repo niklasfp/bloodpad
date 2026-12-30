@@ -136,7 +136,7 @@ test "E2E UI: code folding gutter chevron click, inline fold pill unfold click, 
 // =============================================================================
 
 test "E2E UI: Find in Files scope toggle, folder & glob typing, Enter search trigger, drawer collapse & keyboard jump" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys } {
         let tmp = std.r#test.TempDir.with_prefix("bloodpad_e2e_fif") catch {
             std.sys.IoError { .. } => {
                 assert false
@@ -172,6 +172,7 @@ test "E2E UI: Find in Files scope toggle, folder & glob typing, Enter search tri
         let find_files_row_id = find_card_id.child("find_row_files")
         let search_dir_id = find_files_row_id.child("search_dir_input")
         let search_glob_id = find_files_row_id.child("search_glob_input")
+        let rf_ignore_id = find_files_row_id.child("rf_ignore")
 
         // Open Find bar and type query into `find_input`
         bloodpad.state.reduce(mut state, .OpenFind { with_replace: false })
@@ -189,6 +190,25 @@ test "E2E UI: Find in Files scope toggle, folder & glob typing, Enter search tri
         step_scene(mut scene, state, mut sh)
         assert scene.rect_of(search_dir_id).is_some()
         assert scene.rect_of(search_glob_id).is_some()
+        assert scene.rect_of(rf_ignore_id).is_some()
+        assert state.search_respect_ignore
+
+        // Hover tooltip resolves for `rf_ignore`
+        if scene.rect_of(rf_ignore_id) is .Some(igr) {
+            let tip_opt = bloodpad.gui.resolve_hover_tooltip(state, scene, igr.x + igr.w * 0.5, igr.y + igr.h * 0.5)
+            assert tip_opt.is_some()
+            if tip_opt is .Some(tip) {
+                assert tip.key == "rf_ignore"
+                assert tip.title.contains(".gitignore")
+            }
+        }
+
+        // Clicking `rf_ignore` flips `state.search_respect_ignore` off and back on
+        click_widget(mut scene, mut state, rf_ignore_id)
+        assert !state.search_respect_ignore
+        step_scene(mut scene, state, mut sh)
+        click_widget(mut scene, mut state, rf_ignore_id)
+        assert state.search_respect_ignore
 
         // Focus `search_dir_input`, commit temp directory path; focus `search_glob_input`, commit "*.blood", press Enter
         scene.input_with(mut state, .Focus { id: search_dir_id }, bloodpad.gui.draw, bloodpad.gui.on_msg)
@@ -208,11 +228,12 @@ test "E2E UI: Find in Files scope toggle, folder & glob typing, Enter search tri
         // Execute the queued `search_in_files` and apply results to open the Search Results Drawer
         let pending = std.mem.replace(mut state.pending_io, .None)
         match move pending {
-            .RunFindInFiles { dir, glob, query, opts } => {
+            .RunFindInFiles { dir, glob, query, opts, respect_ignore } => {
                 assert dir == root_dir
                 assert glob == "*.blood"
                 assert query == "needle_e2e"
-                let out = bloodpad.search.search_in_files(dir, glob, query, opts, state.settings.max_search_hits)
+                assert respect_ignore
+                let out = bloodpad.search.search_in_files(dir, glob, query, opts, state.settings.max_search_hits, respect_ignore)
                 assert out.error.is_empty()
                 assert out.groups.len() == 1u64
                 assert out.total_hits == 2u64
@@ -220,6 +241,19 @@ test "E2E UI: Find in Files scope toggle, folder & glob typing, Enter search tri
             }
             _ => assert false
         }
+
+        // Verify toggling `rf_ignore` off forwards `respect_ignore: false` in `PendingIo.RunFindInFiles`
+        step_scene(mut scene, state, mut sh)
+        click_widget(mut scene, mut state, rf_ignore_id)
+        assert !state.search_respect_ignore
+        bloodpad.state.reduce(mut state, .RunMultiSearch)
+        match state.pending_io {
+            .RunFindInFiles { respect_ignore, .. } => assert !respect_ignore
+            _ => assert false
+        }
+        state.pending_io = .None
+        click_widget(mut scene, mut state, rf_ignore_id)
+        assert state.search_respect_ignore
 
         step_scene(mut scene, state, mut sh)
         let drawer_id = shell_id.child("search_drawer")
@@ -574,6 +608,18 @@ test "E2E UI: Tier 3 Workspace sidebar, Symbol Outline click-to-jump, Incrementa
         assert scene.rect_of(out_id).is_some()
         assert scene.rect_of(inc_id).is_some()
         assert scene.rect_of(rec_id).is_some()
+
+        // Hover tooltips resolve for Workspace header buttons (`ws_hid`, `ws_find`, etc.)
+        let ws_hid_id = ws_id.child("ws_hdr").child("ws_hr").child("ws_hid")
+        assert scene.rect_of(ws_hid_id).is_some()
+        if scene.rect_of(ws_hid_id) is .Some(hr) {
+            let tip_opt = bloodpad.gui.resolve_hover_tooltip(state, scene, hr.x + hr.w * 0.5, hr.y + hr.h * 0.5)
+            assert tip_opt.is_some()
+            if tip_opt is .Some(tip) {
+                assert tip.key == "ws_hid"
+                assert tip.title == "Show Hidden & Ignored Files"
+            }
+        }
 
         // Click rendered Outline symbol row #1 -> jumps caret to that symbol's line!
         let out_r1 = out_id.child("out_scroll").child("out_rows").child("out_r_1")
