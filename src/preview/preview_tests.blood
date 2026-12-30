@@ -670,7 +670,7 @@ test "emoji and VS16 width estimator conservatively sizes SMP, BMP emoji, skin t
     let w_bmp_mix = bloodpad.preview.est_layout_text_w("⬛⌚⏰⏳⭕〰〽㊗㊙◽", 13.0, .Sans)
     assert w_bmp_mix >= 190.0
 
-    // Skin tone modifiers (U+1F3FB..=U+1F3FF) and flag tag chars (U+E0020..=U+E007F) contribute 0.0 width
+    // Skin tone modifiers (U+1F3FB..=U+1F3FF) attached to an emoji base and flag tag chars (U+E0020..=U+E007F) contribute 0.0 width
     let w_thumb = bloodpad.preview.est_layout_text_w("👍", 13.0, .Sans)
     let w_thumb_tone = bloodpad.preview.est_layout_text_w("👍\u{1F3FD}", 13.0, .Sans)
     assert w_thumb_tone == w_thumb
@@ -678,9 +678,30 @@ test "emoji and VS16 width estimator conservatively sizes SMP, BMP emoji, skin t
     let w_flag_tags = bloodpad.preview.est_layout_text_w("🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}", 13.0, .Sans)
     assert w_flag_tags == w_flag
 
-    // Rare wide glyphs: Arabic Presentation Forms-A (`﷽` -> 1.95em) and digraphs/symbols (`ǄǱ‰℃№Ⅷ` -> 1.15em)
+    // Standalone, space-separated, post-letter, and repeated skin-tone modifiers estimate full positive width (>= 30.0pt per swatch at 13.0pt)
+    let w_tone_solo = bloodpad.preview.est_layout_text_w("\u{1F3FD}", 13.0, .Sans)
+    assert w_tone_solo >= 30.0
+    let w_tone_spaced = bloodpad.preview.est_layout_text_w("a \u{1F3FD} b", 13.0, .Sans)
+    let w_ab_spaced = bloodpad.preview.est_layout_text_w("a  b", 13.0, .Sans)
+    assert w_tone_spaced - w_ab_spaced >= 30.0
+    let w_tone_letter = bloodpad.preview.est_layout_text_w("a\u{1F3FD}", 13.0, .Sans)
+    let w_a = bloodpad.preview.est_layout_text_w("a", 13.0, .Sans)
+    assert w_tone_letter - w_a >= 30.0
+    let w_tone_rep = bloodpad.preview.est_layout_text_w("\u{1F3FD}\u{1F3FD}", 13.0, .Sans)
+    assert w_tone_rep >= 60.0
+    let w_thumb_double_tone = bloodpad.preview.est_layout_text_w("👍\u{1F3FD}\u{1F3FD}", 13.0, .Sans)
+    assert w_thumb_double_tone - w_thumb >= 30.0
+
+    // Rare wide glyphs: Bismillah (`﷽` -> 3.30em), Arabic Presentation Forms-A (`U+FD6E` -> 2.25em),
+    // per-ten-thousand (`‱` -> 1.45em), bare symbols (`⬅⬆⬇⏏Ⓜ` -> 1.00em), and digraphs/symbols (`ǄǱ‰℃№Ⅷ` -> 1.15em)
     let w_bismillah = bloodpad.preview.est_layout_text_w("\u{FDFD}", 13.0, .Sans)
-    assert w_bismillah >= 26.0
+    assert w_bismillah >= 42.0
+    let w_arb_lig = bloodpad.preview.est_layout_text_w("\u{FD6E}", 13.0, .Sans)
+    assert w_arb_lig >= 30.0
+    let w_per_10k = bloodpad.preview.est_layout_text_w("\u{2031}", 13.0, .Sans)
+    assert w_per_10k >= 19.5
+    let w_bare_syms = bloodpad.preview.est_layout_text_w("⬅⬆⬇⏏Ⓜ", 13.0, .Sans)
+    assert w_bare_syms >= 68.0
     let w_rare_wide = bloodpad.preview.est_layout_text_w("ǄǱ‰℃№Ⅷ", 13.0, .Sans)
     assert w_rare_wide >= 92.0
 
@@ -704,4 +725,42 @@ test "emoji and VS16 width estimator conservatively sizes SMP, BMP emoji, skin t
         assert lw <= 120.5
     }
     assert rebuilt.to_str()? == vs16_tok
+
+    // Unbroken `base + skin_tone` keeps clusters atomic, while repeated standalone swatches wrap within `max_w`
+    let tone_cluster_tok = "👍\u{1F3FD}👍\u{1F3FD}👍\u{1F3FD}👍\u{1F3FD}👍\u{1F3FD}👍\u{1F3FD}"
+    let tone_cluster_runs: Vec<bloodpad.preview.MdRun> = [
+        bloodpad.preview.MdRun { text: tone_cluster_tok.clone(), kind: .Plain, href: "", safe: true }
+    ]
+    let wrapped_clusters = bloodpad.preview.wrap_md_runs_bounded(tone_cluster_runs.view_of(), 60.0, 13.0, false, 24.0)
+    assert wrapped_clusters.len() >= 2u64
+    let rebuilt_clusters = std.bytes.Bytes.with_capacity(64u64)
+    for li in 0u64..wrapped_clusters.len() {
+        let lw: f32 = 0.0
+        for ri in 0u64..wrapped_clusters[li].len() {
+            let frag = wrapped_clusters[li][ri].text
+            assert !frag.starts_with("\u{1F3FD}")
+            lw += bloodpad.preview.est_layout_text_w(frag, 13.0, .Sans)
+            rebuilt_clusters.push_str(frag)
+        }
+        assert lw <= 60.5
+    }
+    assert rebuilt_clusters.to_str()? == tone_cluster_tok
+
+    let solo_tones_tok = "\u{1F3FD}\u{1F3FD}\u{1F3FD}\u{1F3FD}\u{1F3FD}"
+    let solo_tones_runs: Vec<bloodpad.preview.MdRun> = [
+        bloodpad.preview.MdRun { text: solo_tones_tok.clone(), kind: .Plain, href: "", safe: true }
+    ]
+    let wrapped_solo_tones = bloodpad.preview.wrap_md_runs_bounded(solo_tones_runs.view_of(), 100.0, 13.0, false, 24.0)
+    assert wrapped_solo_tones.len() >= 2u64
+    let rebuilt_solo = std.bytes.Bytes.with_capacity(32u64)
+    for li in 0u64..wrapped_solo_tones.len() {
+        let lw: f32 = 0.0
+        for ri in 0u64..wrapped_solo_tones[li].len() {
+            let frag = wrapped_solo_tones[li][ri].text
+            lw += bloodpad.preview.est_layout_text_w(frag, 13.0, .Sans)
+            rebuilt_solo.push_str(frag)
+        }
+        assert lw <= 100.5
+    }
+    assert rebuilt_solo.to_str()? == solo_tones_tok
 }

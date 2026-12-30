@@ -1239,14 +1239,18 @@ priv fn is_zero_width_scalar(cp: u32) -> bool {
         || (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
         || (cp >= 0x200Bu32 && cp <= 0x200Du32)
         || cp == 0xFEFFu32
-        || (cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32)
         || (cp >= 0xE0020u32 && cp <= 0xE007Fu32)
+}
+
+/// Returns `true` for Unicode Fitzpatrick emoji skin-tone modifiers (`U+1F3FB..=U+1F3FF`).
+priv fn is_emoji_skin_tone(cp: u32) -> bool {
+    cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32
 }
 
 /// Returns `true` for SMP and BMP emoji-presentation Unicode scalars (rendered ~1.46em on GPU).
 priv fn is_emoji_scalar(cp: u32) -> bool {
     if cp >= 0x1F000u32 {
-        return !(cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32)
+        return !is_emoji_skin_tone(cp)
             && !(cp >= 0xE0020u32 && cp <= 0xE007Fu32)
     }
     (cp >= 0x231Au32 && cp <= 0x231Bu32)
@@ -1307,16 +1311,30 @@ priv fn scalar_advance_em(cp: u32, style: MdTextStyle) -> f32 {
     if is_zero_width_scalar(cp) { return 0.0 }
     if style is .Mono {
         if cp == 0x09u32 { return 0.64 * 4.0 }
-        if cp >= 0xFB50u32 && cp <= 0xFDFFu32 { return 1.95 }
+        if is_emoji_skin_tone(cp) { return 2.45 }
+        if cp == 0xFDFDu32 { return 3.30 }
+        if cp >= 0xFB50u32 && cp <= 0xFDFFu32 { return 2.25 }
+        if cp == 0x2031u32 { return 1.45 }
         if is_emoji_scalar(cp) { return 1.44 }
         if is_wide_scalar(cp) { return 1.15 }
+        if cp == 0x2B05u32 || cp == 0x2B06u32 || cp == 0x2B07u32
+            || cp == 0x23CFu32 || cp == 0x24C2u32 { return 1.00 }
         return 0.64
     }
-    let base: f32 = if is_emoji_scalar(cp) {
-        1.44
+    let base: f32 = if is_emoji_skin_tone(cp) {
+        // Standalone Fitzpatrick skin-tone swatch (when not attached to a preceding emoji base)
+        2.45
+    } else if cp == 0xFDFDu32 {
+        // Arabic ligature Bismillah `﷽`
+        3.30
     } else if cp >= 0xFB50u32 && cp <= 0xFDFFu32 {
-        // Arabic Presentation Forms-A ligatures (e.g. U+FDFD `﷽`)
-        1.95
+        // Arabic Presentation Forms-A ligatures (e.g. U+FD6E, U+FDA9, U+FDAB)
+        2.25
+    } else if cp == 0x2031u32 {
+        // Per ten thousand sign `‱`
+        1.45
+    } else if is_emoji_scalar(cp) {
+        1.44
     } else if (cp >= 0x01C4u32 && cp <= 0x01CCu32)
         || (cp >= 0x01F1u32 && cp <= 0x01F3u32)
         || cp == 0x2030u32 || cp == 0x2103u32
@@ -1325,6 +1343,10 @@ priv fn scalar_advance_em(cp: u32, style: MdTextStyle) -> f32 {
         1.15
     } else if is_wide_scalar(cp) {
         1.06
+    } else if cp == 0x2B05u32 || cp == 0x2B06u32 || cp == 0x2B07u32
+        || cp == 0x23CFu32 || cp == 0x24C2u32 {
+        // Bare text-presentation symbols (`⬅`, `⬆`, `⬇`, `⏏`, `Ⓜ`)
+        1.00
     } else if cp == 0x20u32 {
         0.30
     } else if cp == 0x09u32 {
@@ -1421,6 +1443,7 @@ pub fn est_layout_text_w(text: str, font_pt: f32, style: MdTextStyle) -> f32 {
     let emoji_em = emoji_advance_em(style)
     let last_em: f32 = 0.0
     let has_prev = false
+    let prev_can_take_skin_tone = false
     while pos < n {
         let dec = std.text.decode_char(text, pos)
         let step = if dec.len > 0u64 { dec.len } else { 1u64 }
@@ -1431,12 +1454,27 @@ pub fn est_layout_text_w(text: str, font_pt: f32, style: MdTextStyle) -> f32 {
                 ems += emoji_em - last_em
                 last_em = emoji_em
             }
+        } else if is_emoji_skin_tone(cp) {
+            if prev_can_take_skin_tone {
+                // Modifier attaches to the immediately preceding emoji base scalar (zero extra advance).
+                prev_can_take_skin_tone = false
+            } else {
+                // Standalone, post-space, post-letter, or repeated skin-tone swatch renders as a wide glyph.
+                let adv = scalar_advance_em(cp, style)
+                ems += adv
+                last_em = adv
+                has_prev = true
+                prev_can_take_skin_tone = false
+            }
         } else {
             let adv = scalar_advance_em(cp, style)
             ems += adv
             if !is_zero_width_scalar(cp) {
                 last_em = adv
                 has_prev = true
+                prev_can_take_skin_tone = is_emoji_scalar(cp)
+            } else {
+                prev_can_take_skin_tone = false
             }
         }
         pos += step
@@ -1507,14 +1545,18 @@ priv fn push_long_token_chunks(
         let prev_w: f32 = 0.0
         let last_em: f32 = 0.0
         let has_prev = false
+        let prev_can_take_skin_tone = false
         let last_sep_e: u64 = 0u64
         let last_sep_w: f32 = 0.0
         while e < n {
             let dec = std.text.decode_char(text, e)
             let step = if dec.len > 0u64 { dec.len } else { 1u64 }
             let cp: u32 = dec.c
+            let is_attaching_tone = is_emoji_skin_tone(cp) && prev_can_take_skin_tone
             let adv_em: f32 = if cp == 0xFE0Fu32 {
                 if has_prev && last_em < emoji_em { emoji_em - last_em } else { 0.0 }
+            } else if is_attaching_tone {
+                0.0
             } else {
                 scalar_advance_em(cp, style)
             }
@@ -1528,17 +1570,24 @@ priv fn push_long_token_chunks(
                         break
                     }
                     // Keep a leading `base + U+FE0F` cluster intact even if narrower than one emoji.
+                } else if is_attaching_tone {
+                    // Keep `base + skin_tone` atomic (zero extra advance; breaking would orphan the swatch).
                 } else {
                     break
                 }
             }
             if cp == 0xFE0Fu32 {
                 if has_prev && last_em < emoji_em { last_em = emoji_em }
+            } else if is_attaching_tone {
+                prev_can_take_skin_tone = false
             } else if !is_zero_width_scalar(cp) {
                 prev_e = e
                 prev_w = acc_w
                 last_em = adv_em
                 has_prev = true
+                prev_can_take_skin_tone = is_emoji_scalar(cp)
+            } else {
+                prev_can_take_skin_tone = false
             }
             e += step
             acc_w += sw
