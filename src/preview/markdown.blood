@@ -1247,6 +1247,65 @@ priv fn is_emoji_skin_tone(cp: u32) -> bool {
     cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32
 }
 
+/// Returns `true` for exact Unicode `Emoji_Modifier_Base` scalars that combine with Fitzpatrick skin-tone modifiers.
+priv fn is_emoji_modifier_base(cp: u32) -> bool {
+    if cp < 0x261Du32 { return false }
+    if cp <= 0x270Du32 {
+        return cp == 0x261Du32
+            || cp == 0x26F9u32
+            || (cp >= 0x270Au32 && cp <= 0x270Du32)
+    }
+    if cp < 0x1F385u32 { return false }
+    if cp <= 0x1F3CCu32 {
+        return cp == 0x1F385u32
+            || (cp >= 0x1F3C2u32 && cp <= 0x1F3C4u32)
+            || cp == 0x1F3C7u32
+            || (cp >= 0x1F3CAu32 && cp <= 0x1F3CCu32)
+    }
+    if cp <= 0x1F4AAu32 {
+        return (cp >= 0x1F442u32 && cp <= 0x1F443u32)
+            || (cp >= 0x1F446u32 && cp <= 0x1F450u32)
+            || (cp >= 0x1F466u32 && cp <= 0x1F478u32)
+            || cp == 0x1F47Cu32
+            || (cp >= 0x1F481u32 && cp <= 0x1F483u32)
+            || (cp >= 0x1F485u32 && cp <= 0x1F487u32)
+            || cp == 0x1F48Fu32
+            || cp == 0x1F491u32
+            || cp == 0x1F4AAu32
+    }
+    if cp <= 0x1F596u32 {
+        return (cp >= 0x1F574u32 && cp <= 0x1F575u32)
+            || cp == 0x1F57Au32
+            || cp == 0x1F590u32
+            || (cp >= 0x1F595u32 && cp <= 0x1F596u32)
+    }
+    if cp <= 0x1F6CCu32 {
+        return (cp >= 0x1F645u32 && cp <= 0x1F647u32)
+            || (cp >= 0x1F64Bu32 && cp <= 0x1F64Fu32)
+            || cp == 0x1F6A3u32
+            || (cp >= 0x1F6B4u32 && cp <= 0x1F6B6u32)
+            || cp == 0x1F6C0u32
+            || cp == 0x1F6CCu32
+    }
+    if cp <= 0x1F9DFu32 {
+        return cp == 0x1F90Cu32
+            || cp == 0x1F90Fu32
+            || (cp >= 0x1F918u32 && cp <= 0x1F91Fu32)
+            || cp == 0x1F926u32
+            || (cp >= 0x1F930u32 && cp <= 0x1F939u32)
+            || (cp >= 0x1F93Cu32 && cp <= 0x1F93Eu32)
+            || cp == 0x1F977u32
+            || (cp >= 0x1F9B5u32 && cp <= 0x1F9B6u32)
+            || (cp >= 0x1F9B8u32 && cp <= 0x1F9B9u32)
+            || cp == 0x1F9BBu32
+            || (cp >= 0x1F9CDu32 && cp <= 0x1F9CFu32)
+            || (cp >= 0x1F9D1u32 && cp <= 0x1F9DDu32)
+            || cp == 0x1F9DFu32
+    }
+    (cp >= 0x1FAC3u32 && cp <= 0x1FAC5u32)
+        || (cp >= 0x1FAF0u32 && cp <= 0x1FAF8u32)
+}
+
 /// Returns `true` for SMP and BMP emoji-presentation Unicode scalars (rendered ~1.46em on GPU).
 priv fn is_emoji_scalar(cp: u32) -> bool {
     if cp >= 0x1F000u32 {
@@ -1472,7 +1531,7 @@ pub fn est_layout_text_w(text: str, font_pt: f32, style: MdTextStyle) -> f32 {
             if !is_zero_width_scalar(cp) {
                 last_em = adv
                 has_prev = true
-                prev_can_take_skin_tone = is_emoji_scalar(cp)
+                prev_can_take_skin_tone = is_emoji_modifier_base(cp)
             } else {
                 prev_can_take_skin_tone = false
             }
@@ -1585,7 +1644,7 @@ priv fn push_long_token_chunks(
                 prev_w = acc_w
                 last_em = adv_em
                 has_prev = true
-                prev_can_take_skin_tone = is_emoji_scalar(cp)
+                prev_can_take_skin_tone = is_emoji_modifier_base(cp)
             } else {
                 prev_can_take_skin_tone = false
             }

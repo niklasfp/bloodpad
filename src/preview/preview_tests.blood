@@ -692,6 +692,21 @@ test "emoji and VS16 width estimator conservatively sizes SMP, BMP emoji, skin t
     let w_thumb_double_tone = bloodpad.preview.est_layout_text_w("👍\u{1F3FD}\u{1F3FD}", 13.0, .Sans)
     assert w_thumb_double_tone - w_thumb >= 30.0
 
+    // Non-Emoji_Modifier_Base emoji + skin-tone modifier do NOT combine: swatch renders separately
+    let w_grin_one = bloodpad.preview.est_layout_text_w("😀", 13.0, .Sans)
+    let w_grin_tone = bloodpad.preview.est_layout_text_w("😀\u{1F3FD}", 13.0, .Sans)
+    assert w_grin_tone >= w_grin_one + w_tone_solo - 0.01
+    assert w_grin_tone >= 38.0
+    let w_heart_one = bloodpad.preview.est_layout_text_w("❤", 13.0, .Sans)
+    let w_heart_tone = bloodpad.preview.est_layout_text_w("❤\u{1F3FD}", 13.0, .Sans)
+    assert w_heart_tone >= w_heart_one + w_tone_solo - 0.01
+    let w_party_one = bloodpad.preview.est_layout_text_w("🎉", 13.0, .Sans)
+    let w_party_tone = bloodpad.preview.est_layout_text_w("🎉\u{1F3FD}", 13.0, .Sans)
+    assert w_party_tone >= w_party_one + w_tone_solo - 0.01
+    let w_star_one = bloodpad.preview.est_layout_text_w("⭐", 13.0, .Sans)
+    let w_star_tone = bloodpad.preview.est_layout_text_w("⭐\u{1F3FD}", 13.0, .Sans)
+    assert w_star_tone >= w_star_one + w_tone_solo - 0.01
+
     // Rare wide glyphs: Bismillah (`﷽` -> 3.30em), Arabic Presentation Forms-A (`U+FD6E` -> 2.25em),
     // per-ten-thousand (`‱` -> 1.45em), bare symbols (`⬅⬆⬇⏏Ⓜ` -> 1.00em), and digraphs/symbols (`ǄǱ‰℃№Ⅷ` -> 1.15em)
     let w_bismillah = bloodpad.preview.est_layout_text_w("\u{FDFD}", 13.0, .Sans)
@@ -763,4 +778,23 @@ test "emoji and VS16 width estimator conservatively sizes SMP, BMP emoji, skin t
         assert lw <= 100.5
     }
     assert rebuilt_solo.to_str()? == solo_tones_tok
+
+    // Unbroken repeated non-modifier-base emoji + skin-tone token wraps into bounded chunks via `push_long_token_chunks`
+    let non_base_tone_tok = "😀\u{1F3FD}😀\u{1F3FD}😀\u{1F3FD}😀\u{1F3FD}😀\u{1F3FD}"
+    let non_base_tone_runs: Vec<bloodpad.preview.MdRun> = [
+        bloodpad.preview.MdRun { text: non_base_tone_tok.clone(), kind: .Plain, href: "", safe: true }
+    ]
+    let wrapped_non_base = bloodpad.preview.wrap_md_runs_bounded(non_base_tone_runs.view_of(), 100.0, 13.0, false, 24.0)
+    assert wrapped_non_base.len() >= 3u64
+    let rebuilt_non_base = std.bytes.Bytes.with_capacity(64u64)
+    for li in 0u64..wrapped_non_base.len() {
+        let lw: f32 = 0.0
+        for ri in 0u64..wrapped_non_base[li].len() {
+            let frag = wrapped_non_base[li][ri].text
+            lw += bloodpad.preview.est_layout_text_w(frag, 13.0, .Sans)
+            rebuilt_non_base.push_str(frag)
+        }
+        assert lw <= 100.5
+    }
+    assert rebuilt_non_base.to_str()? == non_base_tone_tok
 }
