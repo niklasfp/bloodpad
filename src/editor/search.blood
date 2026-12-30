@@ -621,6 +621,13 @@ pub fn search_in_files_with_global(
         }
         if skipped_dir_depth > 0u64 {
             if entry.depth > skipped_dir_depth {
+                if entry.depth > skipped_dir_depth + 1u64 && entry.kind is .Dir {
+                    dirs_visited += 1u64
+                    if dirs_visited > MAX_SEARCH_DIRS_VISITED {
+                        truncated = true
+                        break
+                    }
+                }
                 continue
             }
             skipped_dir_depth = 0u64
@@ -629,7 +636,9 @@ pub fn search_in_files_with_global(
         if entry.kind is .Dir {
             if respect_ignore && !w.ig.has_any_rules() && is_fallback_skipped_dir_bytes(entry.name.view_of()) {
                 skipped_dir_depth = entry.depth
-                w.opts.max_depth = .Some(entry.depth + 1u64)
+                if entry.depth <= MAX_SEARCH_DIR_DEPTH {
+                    w.opts.max_depth = .Some(entry.depth + 1u64)
+                }
                 continue
             }
             dirs_visited += 1u64

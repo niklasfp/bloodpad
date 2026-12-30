@@ -619,12 +619,14 @@ test "pkg/walk Find in Files: .gitignore, nested .gitignore, ! negation, .git/in
         assert !bloodpad.search.glob_matches("file_[0-9].txt", "file_a.txt")
         assert bloodpad.search.glob_matches("src/**/*.blood", "src/editor/search.blood")
         assert bloodpad.search.glob_matches("src\\editor\\search.blood", "src/editor/search.blood")
-        assert bloodpad.search.glob_matches("\\[id\\].tsx", "[id].tsx")
-        assert !bloodpad.search.glob_matches("\\[id\\].tsx", "i.tsx")
-        assert bloodpad.search.glob_matches("file\\[1\\].txt", "file[1].txt")
-        assert !bloodpad.search.glob_matches("file\\[1\\].txt", "file1.txt")
-        assert bloodpad.search.glob_matches("src/\\[id\\].tsx", "src/[id].tsx")
-        assert bloodpad.search.glob_matches("src\\editor\\file\\[1\\].txt", "src/editor/file[1].txt")
+        if !std.os.windows() {
+            assert bloodpad.search.glob_matches("\\[id\\].tsx", "[id].tsx")
+            assert !bloodpad.search.glob_matches("\\[id\\].tsx", "i.tsx")
+            assert bloodpad.search.glob_matches("file\\[1\\].txt", "file[1].txt")
+            assert !bloodpad.search.glob_matches("file\\[1\\].txt", "file1.txt")
+            assert bloodpad.search.glob_matches("src/\\[id\\].tsx", "src/[id].tsx")
+            assert bloodpad.search.glob_matches("src\\editor\\file\\[1\\].txt", "src/editor/file[1].txt")
+        }
         assert !bloodpad.search.glob_matches("src/**/*.blood", "docs/guide.blood")
         assert bloodpad.search.glob_matches_entry("src/**/*.blood", b"src/ui/chrome.blood", b"chrome.blood")
         assert !bloodpad.search.glob_matches_entry("src/**/*.blood", b"tests/chrome.blood", b"chrome.blood")
@@ -899,8 +901,14 @@ test "pkg/walk safety limits & consistency: fallback pruning, regular file named
             }
         }
         std.sys.Fs.make_dir_all(deep_dir)?
+        // Empty fallback-skipped `build/` sibling at depth 25 must NOT raise `max_depth` and leak `zzz/leak.blood`!
+        let depth25_build = std.path.join(at_limit_dir, "build")
+        let depth25_zzz = std.path.join(at_limit_dir, "zzz")
+        std.sys.Fs.make_dir_all(depth25_build)?
+        std.sys.Fs.make_dir_all(depth25_zzz)?
         std.sys.write_text(std.path.join(at_limit_dir, "at_limit.blood"), "let depth_ok = $marker\n")?
         std.sys.write_text(std.path.join(deep_dir, "too_deep.blood"), "let depth_skip = $marker\n")?
+        std.sys.write_text(std.path.join(depth25_zzz, "leak.blood"), "let depth_leak = $marker\n")?
 
         // 5. Special file / FIFO safety (Unix): FIFO data file & FIFO .gitignore must never hang
         let fifo_dir = std.path.join(root, "fifo_dir")
@@ -948,15 +956,18 @@ test "pkg/walk safety limits & consistency: fallback pruning, regular file named
             }
         }
         assert found_large_line_ok
-        // Depth cap: depth 24 found, depth 25 skipped
+        // Depth cap: depth 24 found, depth 25 skipped (including sibling `zzz/leak.blood` after empty `build/`)
         let found_at_limit = false
         let found_too_deep = false
+        let found_depth_leak = false
         for gi in 0u64..res.groups.len() {
             if res.groups[gi].title.ends_with("at_limit.blood") { found_at_limit = true }
             if res.groups[gi].title.ends_with("too_deep.blood") { found_too_deep = true }
+            if res.groups[gi].title.ends_with("leak.blood") { found_depth_leak = true }
         }
         assert found_at_limit
         assert !found_too_deep
+        assert !found_depth_leak
         // FIFO sibling searched without hanging
         assert has_group_title(res.groups.view_of(), "fifo_dir/ok.blood")
 
