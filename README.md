@@ -8,7 +8,7 @@
 
 **A fast, standalone, Notepad++-inspired cross-platform native GPU desktop code editor written in 100% [Blood](https://github.com/anomalyco/blood).**
 
-4.7 MiB single binary · 91 ms cold startup · 100 MiB files in 27.6 MiB RAM · 371 FPS Metal GPU · Zero Electron.
+8.6 MiB single binary · 77 ms cold startup · 100 MiB files in 16.6 MiB RAM · 322 FPS Metal GPU · Zero Electron.
 
 [Releases](https://github.com/niklasfp/bloodpad/releases) · [Documentation](docs/README.md) · [Getting Started](docs/getting-started.md) · [Signed Updates](docs/updates.md) · [Features](docs/features.md) · [Shortcuts](docs/shortcuts.md) · [Themes & Syntax](docs/themes-and-syntax.md) · [Lua Macros](docs/macros-and-lua.md) · [Website](https://niklasfp.github.io/bloodpad/) · [Brand Kit](website/brand.html)
 
@@ -26,93 +26,14 @@
 
 ## Why BloodPad?
 
-BloodPad pairs instant-open, power-user editing ergonomics with a modern hardware-accelerated GPU desktop UI and a formally verified pure-Blood core (`0.0.28`, plus a thin `src/native/macos_menu.c` AppKit menu shim):
+Most modern editors ship a web browser just to edit text. BloodPad compiles down to one **8.6 MiB** native executable written in pure Blood — giving you Notepad++-style instant speed with a hardware-accelerated GPU UI.
 
-- **Piece Table + Lazy 64 KiB Paged Large-File Engine:** O(1) edits with typing coalescing (`37 ns/op`) and full undo/redo. Files over `4 MiB` open lazily with a bounded `2 MiB` LRU page cache (`pread`), sparse newline checkpoints, streaming `pkg/regex` search, and streaming atomic save — keeping **100 MiB** files at a flat **`27.6 MiB`** physical memory footprint.
-- **13 Curated Themes (6 Matte + 7 Real-Time GPU Animated):** Matte themes (`Obsidian Dark`, `GitHub Black`, `Blood Crimson`, `Classic Light`, `Monokai Pro`, `Solarized Dark`) hit 0% idle wakeups; GPU themes (`Boreal Aurora`, `Plastic Blood`, `Bioluminescent Abyss`, `Volcanic Forge`, `Sakura Twilight`, `Synthwave Horizon`, `Solar Silk`) run smooth 120 Hz+ Gouraud meshes & feathered lighting.
-- **18 Built-In + 679+ Pluggable Syntax Grammars:** Linear-time SIMD/DFA `pkg/regex` syntax highlighter with 18 zero-skipped-rule built-in languages plus drop-in VS Code `.tmLanguage.json` and GitHub Linguist XML `.tmLanguage` grammar installation right from `Settings → Syntax & Languages` or the CLI.
-- **Power Editing Tools & Sandboxed Lua 5.1 Macros (`pkg/lua`):** Side-by-side Split View, Multi-Cursor & Column Selection, Code Folding, Find in Tabs / Find in Files + Search Results Drawer, Incremental Search, Folder as Workspace & Symbol Outline sidebars, Five-Pen Highlighters, Bookmarks, Encoding conversion, Live Tail (`tail -f`), and recordable/editable Lua macros running in a zero-FFI `caps: []` sandbox.
-- **Platform-Idiomatic Desktop Chrome & Developer Tools:** Native macOS `NSApp.mainMenu` + single-row unified titlebar, classic Linux/Windows menu bar, fuzzy `⌘K` / `Ctrl+K` Command Palette, and an optional native Developer Tools side window (`⌥⌘I` / `Ctrl+Shift+I`) with live FPS sparkline and TTFR telemetry.
-- **Privacy-First Signed Updates & Linux Self-Update:** Manual by default (zero startup network calls). Opt-in update checks verify Ed25519-signed `latest.json` manifests over OS TLS with monotonic anti-rollback (`updates.json`), plus atomic `.tar.zst` in-app self-updates on Linux user installs (`bloodpad --install-linux`).
-
-## Install
-
-Prebuilt archives, `latest.json`, and `SHA256SUMS.txt` are on [GitHub Releases](https://github.com/niklasfp/bloodpad/releases) (current pre-release: **`v0.1.0-alpha.2`**). See [Releases & Prebuilt Installation](docs/releasing.md) for what each platform gets, or [build from source](#build-from-source) below.
-
-### macOS (Apple Silicon, macOS 15+)
-
-On an Apple silicon Mac, this installs the latest stable release into `/Applications` (verifying `SHA256SUMS.txt` and clearing the quarantine flag):
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/niklasfp/bloodpad/main/packaging/macos/install.sh | sh
-```
-
-A prerelease is not GitHub's latest release. This selects one:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/niklasfp/bloodpad/main/packaging/macos/install.sh | BLOODPAD_VERSION=v0.1.0-alpha.2 sh
-```
-
-A copy downloaded in a browser is quarantined and macOS 15+ refuses to open it (`Right-click → Open` no longer bypasses Gatekeeper on macOS 15+). After moving `BloodPad.app` to `/Applications`, clear the flag once (or open it, dismiss the warning, and choose **Open Anyway** in **System Settings → Privacy & Security**):
-
-```sh
-xattr -dr com.apple.quarantine /Applications/BloodPad.app
-```
-
-From a terminal, launch with files or folders via:
-
-```sh
-open -n -a BloodPad --args /path/to/file.blood
-```
-
-### Linux (`x86_64`)
-
-Download `bloodpad-v0.1.0-alpha.2-x86_64-unknown-linux-gnu.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/niklasfp/bloodpad/releases), verify the checksum, and run `--install-linux` to install to `~/.local/lib/bloodpad`, symlink `~/.local/bin/bloodpad`, register the XDG desktop entry & icons, and enable atomic `.tar.zst` in-app self-updates:
-
-```sh
-sha256sum -c --ignore-missing SHA256SUMS.txt
-tar -xzf bloodpad-v0.1.0-alpha.2-x86_64-unknown-linux-gnu.tar.gz
-./bloodpad-v0.1.0-alpha.2-x86_64-unknown-linux-gnu/bloodpad --install-linux
-```
-
-Remove cleanly anytime with `bloodpad --uninstall-linux`.
-
-### Windows
-
-Prebuilt `x86_64` Windows release archives are temporarily paused pending an upstream Blood compiler fix ([anomalyco/blood#214](https://github.com/anomalyco/blood/issues/214)).
-
-### Updates & Auto-Updater
-
-- **Zero network traffic on startup by default:** `updates.check = "manual"` is the default. BloodPad makes no update requests until you click **Check for Updates** (app/`Help` menu, About modal, or `⌘K`/`Ctrl+K` Command Palette), run `bloodpad update check`, or opt into startup checks in **Settings → Updates**.
-- **Release channels:** **Stable** is the default. While every published release is a prerelease, checking the Stable channel reports that no stable release is published yet (not an error); set **Release channel** to **Prerelease** in **Settings → Updates** (or run `bloodpad update check --channel prerelease`) to check for alphas.
-- **Per-platform behavior:** Every check verifies the Ed25519-signed `latest.json` manifest over OS TLS with monotonic anti-rollback (`updates.json`). Linux `--install-linux` user installs download, verify, probe, and swap `.tar.zst` releases atomically on **Restart to Update** (with unsaved-buffer quit consent). Ad-hoc signed macOS bundles and read-only/system installs open the verified GitHub Release page (or re-run `packaging/macos/install.sh`). See [docs/updates.md](docs/updates.md) for the full security model and support matrix.
-
-## Build from Source
-
-Prerequisite: install the [Blood](https://github.com/anomalyco/blood) toolchain (version pinned in `package.blood`, default install `~/.blood/bin` on macOS/Linux, `%LOCALAPPDATA%\Programs\Blood\bin` on Windows).
-
-```sh
-export PATH="$HOME/.blood/bin:$PATH"
-
-# Launch BloodPad desktop GPU app
-blood run
-
-# Open a file or huge log directly with a chosen theme
-blood run -- /path/to/huge.log --theme github-black
-blood run -- --theme boreal-aurora
-
-# Build optimized release binary (~4.7 MiB)
-blood build --release -o /tmp/bloodpad-release
-
-# Check Blood toolchain updates & pkg.sig API drift (read-only, 100% pure Blood)
-blood run -- --sync-blood
-blood run -- --sync-pr --sync-dry-run
-
-# Verify everything: type-check, lint (0 findings), tests & pkg/verify proofs
-blood check && blood lint && blood test
-```
-
-See [docs/getting-started.md](docs/getting-started.md) for the complete CLI flag reference (`--install-lang`, `--install-grammar`, `--perf-report`, `--snap`, `--audit`, `--sync-blood`, `--sync-pr`, `--version`).
+- **Opens 100 MiB logs like a 10 KB note.** Cold-starts in **77 ms** (`14.5 ms` warm) and holds a 100 MiB file at **16.6 MiB RAM** while scrolling at **305 FPS** via a lazy 64 KiB paged Piece Table — no freezing, no spinner, no Electron bloat.
+- **Power-user editing out of the box.** Multi-cursor & column selection, 2-pane Split View, Code Folding, `.gitignore`-aware Find in Files, OS-native file watching & Live Tail (`tail -f`), 5-pen highlighters, bookmarks, encoding conversion, and recordable **Lua 5.1 macros** in a safe zero-FFI sandbox.
+- **Git diffs & live previews built right in.** Side-by-side and unified Diff View backed by pure-Blood Git, plus virtualized live Markdown split preview and native SVG / image tabs.
+- **Fast syntax highlighting for 679+ languages.** Linear-time `pkg/regex` highlighting at **345K lines/s** across 18 built-in grammars, with on-demand VS Code & GitHub Linguist grammar installs.
+- **Native GPU polish, matte or animated.** 6 zero-idle-wakeup matte themes and 7 real-time 200+ FPS GPU themes with frosted glass overlays, native macOS `NSApp.mainMenu` + unified titlebar, scored fuzzy Command Palette (`⌘K` / `Ctrl+K`), and an optional live DevTools window (`⌥⌘I`).
+- **Private by default, cryptographically verified updates.** Zero startup network calls; opt-in checks verify Ed25519-signed `latest.json` manifests over OS TLS with anti-rollback protection and atomic `.tar.zst` self-updates on Linux.
 
 ## Visual Showcase (Retina 2× Metal GPU)
 
@@ -194,6 +115,85 @@ See [docs/getting-started.md](docs/getting-started.md) for the complete CLI flag
 
 </details>
 
+## Install
+
+Prebuilt archives, `latest.json`, and `SHA256SUMS.txt` are on [GitHub Releases](https://github.com/niklasfp/bloodpad/releases) (current pre-release: **`v0.1.0-alpha.3`**). See [Releases & Prebuilt Installation](docs/releasing.md) for what each platform gets, or [build from source](#build-from-source) below.
+
+### macOS (Apple Silicon, macOS 15+)
+
+On an Apple silicon Mac, this installs the latest stable release into `/Applications` (verifying `SHA256SUMS.txt` and clearing the quarantine flag):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/niklasfp/bloodpad/main/packaging/macos/install.sh | sh
+```
+
+A prerelease is not GitHub's latest release. This selects one:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/niklasfp/bloodpad/main/packaging/macos/install.sh | BLOODPAD_VERSION=v0.1.0-alpha.3 sh
+```
+
+A copy downloaded in a browser is quarantined and macOS 15+ refuses to open it (`Right-click → Open` no longer bypasses Gatekeeper on macOS 15+). After moving `BloodPad.app` to `/Applications`, clear the flag once (or open it, dismiss the warning, and choose **Open Anyway** in **System Settings → Privacy & Security**):
+
+```sh
+xattr -dr com.apple.quarantine /Applications/BloodPad.app
+```
+
+From a terminal, launch with files or folders via:
+
+```sh
+open -n -a BloodPad --args /path/to/file.blood
+```
+
+### Linux (`x86_64`)
+
+Download `bloodpad-v0.1.0-alpha.3-x86_64-unknown-linux-gnu.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/niklasfp/bloodpad/releases), verify the checksum, and run `--install-linux` to install to `~/.local/lib/bloodpad`, symlink `~/.local/bin/bloodpad`, register the XDG desktop entry & icons, and enable atomic `.tar.zst` in-app self-updates:
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS.txt
+tar -xzf bloodpad-v0.1.0-alpha.3-x86_64-unknown-linux-gnu.tar.gz
+./bloodpad-v0.1.0-alpha.3-x86_64-unknown-linux-gnu/bloodpad --install-linux
+```
+
+Remove cleanly anytime with `bloodpad --uninstall-linux`.
+
+### Windows
+
+Prebuilt `x86_64` Windows release archives are temporarily paused pending an upstream Blood compiler fix ([anomalyco/blood#214](https://github.com/anomalyco/blood/issues/214)).
+
+### Updates & Auto-Updater
+
+- **Zero network traffic on startup by default:** `updates.check = "manual"` is the default. BloodPad makes no update requests until you click **Check for Updates** (app/`Help` menu, About modal, or `⌘K`/`Ctrl+K` Command Palette), run `bloodpad update check`, or opt into startup checks in **Settings → Updates**.
+- **Release channels:** **Stable** is the default. While every published release is a prerelease, checking the Stable channel reports that no stable release is published yet (not an error); set **Release channel** to **Prerelease** in **Settings → Updates** (or run `bloodpad update check --channel prerelease`) to check for alphas.
+- **Per-platform behavior:** Every check verifies the Ed25519-signed `latest.json` manifest over OS TLS with monotonic anti-rollback (`updates.json`). Linux `--install-linux` user installs download, verify, probe, and swap `.tar.zst` releases atomically on **Restart to Update** (with unsaved-buffer quit consent). Ad-hoc signed macOS bundles and read-only/system installs open the verified GitHub Release page (or re-run `packaging/macos/install.sh`). See [docs/updates.md](docs/updates.md) for the full security model and support matrix.
+
+## Build from Source
+
+Prerequisite: install the [Blood](https://github.com/anomalyco/blood) toolchain (version pinned in `package.blood`, default install `~/.blood/bin` on macOS/Linux, `%LOCALAPPDATA%\Programs\Blood\bin` on Windows).
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+
+# Launch BloodPad desktop GPU app
+blood run
+
+# Open a file or huge log directly with a chosen theme
+blood run -- /path/to/huge.log --theme github-black
+blood run -- --theme boreal-aurora
+
+# Build optimized release binary (~8.6 MiB)
+blood build --release -o /tmp/bloodpad-release
+
+# Check Blood toolchain updates & pkg.sig API drift (read-only, 100% pure Blood)
+blood run -- --sync-blood
+blood run -- --sync-pr --sync-dry-run
+
+# Verify everything: type-check, lint (0 findings), tests & pkg/verify proofs
+blood check && blood lint && blood test
+```
+
+See [docs/getting-started.md](docs/getting-started.md) for the complete CLI flag reference (`--install-lang`, `--install-grammar`, `--perf-report`, `--snap`, `--audit`, `--sync-blood`, `--sync-pr`, `--version`).
+
 ## Documentation
 
 | Guide | Description |
@@ -233,11 +233,11 @@ blood run --release -- --perf-report perf-report.html --perf-label "Milestone Na
 
 ## Formal Verification & Test Coverage
 
-All tests pass with **`0` lint findings** across colocated domain test suites (`src/editor/*_tests.blood`, `src/syntax/syntax_tests.blood`, `src/app/state_tests.blood`, `src/ui/*_tests.blood`, `src/perf/report_tests.blood`, `src/sync/sync_tests.blood`, `src/updates/updates_tests.blood`):
+All tests pass with **`0` lint findings** across colocated domain test suites (`src/editor/*_tests.blood`, `src/syntax/syntax_tests.blood`, `src/preview/preview_tests.blood`, `src/app/state_tests.blood`, `src/ui/*_tests.blood`, `src/perf/report_tests.blood`, `src/sync/sync_tests.blood`, `src/updates/updates_tests.blood`):
 
 - Piece Table exact equivalence + `pkg/verify` formal conformance proof over all reachable edits, plus 2 MiB paged large-file roundtrip & streaming atomic save.
 - All 18 built-in syntax grammars (`0` skipped rules) + pluggable `.tmLanguage.json` and XML Plist `.tmLanguage` loader tests.
-- Tier 1–3 feature suites: session restore & `.bak` recovery, line/case/bookmark transforms, Find in Files, Code Folding (`pkg/verify` exhaustive bijection proof), Live Tail, Split View, Multi-Cursor, Encoding roundtrips, Workspace Tree, Symbol Outline, Incremental Search, and sandboxed `pkg/lua` macro tests (incl. infinite-loop `lua.Limits` termination proof).
+- Tier 1–4 feature suites: session restore & `.bak` recovery, line/case/bookmark transforms, `.gitignore`-aware Find in Files, Code Folding (`pkg/verify` exhaustive bijection proof), OS-native file watching & Live Tail, Split View, Multi-Cursor, Encoding roundtrips, Workspace Tree, Symbol Outline, Incremental Search, Diff View & Git integration, virtualized Markdown / SVG / Image preview, Ed25519-signed updates, and sandboxed `pkg/lua` macro tests (incl. infinite-loop `lua.Limits` termination proof).
 - Headless `ui.Scene` / `ui.Tape` UI E2E suite clicking real rendered widget rects (`scene.rect_of`) + `pkg/verify` exhaustive **780-state** BFS model checking across all 13 themes.
 
 ## Roadmap Status
@@ -245,6 +245,7 @@ All tests pass with **`0` lint findings** across colocated domain test suites (`
 - [x] **Tier 1 — Everyday Essentials:** Session restore & scratchpads, extended line/case/bookmark ops, Find in Files + Search Results Drawer, Code Folding, External Change Detection & Live Tail (`tail -f`).
 - [x] **Tier 2 — Power-User Signatures:** Side-by-side Split View, Multi-Cursor & Column Selection, Smart Word Highlighting, Encoding detection & conversion, Extended Search (`\n`, `\r`, `\t`, `\xNN`), Document Summary, Read-Only Lock, Rename & Move to Trash.
 - [x] **Tier 3 — Scripting & Workspace:** Sandboxed Lua 5.1 Macros (`pkg/lua`), Function List / Symbol Outline Sidebar, Folder as Workspace Sidebar, Incremental Search Bar.
+- [x] **Tier 4 — Git, Diff, Previews & Signed Releases:** In-editor Diff View & pure-Blood Git integration, live virtualized Markdown split preview & native SVG/Image tabs, scored fuzzy Command Palette & Quick Open, OS-native file watching (`pkg/watch`), `.gitignore`-aware search/tree (`pkg/walk`), `QuadFrost` GPU overlays, and Ed25519-signed updates with Linux atomic self-update.
 - [ ] **Future Exploration:** Hybrid Tree-sitter AST engine (`pkg/tree_sitter` once custom `ExtScanner` & `.bstb` v2 packs land) and confined resumable JS scripting (`psychoscript`) if a pure-Blood port becomes available.
 
 ## Contributing, Security & License
