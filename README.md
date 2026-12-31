@@ -216,14 +216,14 @@ Measured on **Apple M2 Pro** (`macos:apple-m2-pro:12c:32gb`, 12 cores, 32 GiB RA
 |---|---|
 | `blood check` / `blood lint` (warm) | **`0.09 s`** · **`0.08 s`** (**`0` lint findings**) |
 | `blood build --release` (incl. Lua, Diff, Git, Walk, Watch, MD/SVG/Image) | **`2.27 s`** · **`8.64 MiB`** (`9,068,381 bytes`) |
-| **Time to First Render (Cold Startup → 1st Retina 2× GPU Frame)** | **`76.34 ms`** (`15.23 ms` warm window) |
-| Idle startup baseline (pre-GPU) | **`1.68 MiB`** physical footprint (`4.82 MiB` RSS) |
-| Large-file scaling (`10 MiB` → `50 MiB` → **`100 MiB`** / `810,298` lines) | **`15.29 MiB` → `16.42 MiB` → `16.43 MiB`** physical footprint |
-| Retina 2× Metal GPU frame (`Obsidian Dark`, `2760×1720 px`) | **`3.46 ms`** avg (**288 FPS**, `120 Hz+`) |
-| Retina 2× Metal GPU frame (`Boreal Aurora` / `Plastic Blood` GPU FX) | **`4.94 ms`** (**202 FPS**) / **`4.80 ms`** (**208 FPS**) |
-| 60-frame **50 MiB Paged Scroll** (Retina 2× Metal GPU) | **`3.33 ms`** avg (**300 FPS**, `4.70 ms` max) |
-| Syntax highlighter throughput (Blood + TS + Log) | **`335,756 lines/s`** · **`11.61 MiB/s`** |
-| Piece-Table sequential typing / undo+redo | **`37 ns/op`** · **`2,281 ns/op`** undo/redo |
+| **Time to First Render (Cold Startup → 1st Retina 2× GPU Frame)** | **`76.76 ms`** (`14.48 ms` warm window) |
+| Idle startup baseline (pre-GPU) | **`1.70 MiB`** physical footprint (`4.84 MiB` RSS) |
+| Large-file scaling (`10 MiB` → `50 MiB` → **`100 MiB`** / `810,298` lines) | **`15.35 MiB` → `16.51 MiB` → `16.56 MiB`** physical footprint |
+| Retina 2× Metal GPU frame (`Obsidian Dark`, `2760×1720 px`) | **`3.10 ms`** avg (**322 FPS**, `120 Hz+`) |
+| Retina 2× Metal GPU frame (`Boreal Aurora` / `Plastic Blood` GPU FX) | **`4.87 ms`** (**205 FPS**) / **`4.82 ms`** (**207 FPS**) |
+| 60-frame **50 MiB Paged Scroll** (Retina 2× Metal GPU) | **`3.27 ms`** avg (**305 FPS**, `4.11 ms` max) |
+| Syntax highlighter throughput (Blood + TS + Log) | **`345,703 lines/s`** · **`11.96 MiB/s`** |
+| Piece-Table sequential typing / undo+redo | **`37 ns/op`** · **`2,259 ns/op`** undo/redo |
 
 Regenerate a fresh single-page HTML performance report in ~2 seconds:
 
