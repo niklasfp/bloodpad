@@ -1976,3 +1976,88 @@ test "review fixes: tab-indexed preview toggle, media pan, Full preview guards, 
         assert !r3.stale_gpu_images.is_empty()
     }
 }
+
+test "Blood 0.0.28 smooth notched wheel easing, page wheel, and WheelDeltaKind latch" {
+    let lines = std.bytes.Bytes.with_capacity(4096u64)
+    for i in 0u64..120u64 {
+        lines.push_str("line_${i}\n")
+    }
+    let text = std.bytes.Bytes.into_vec(move lines).into_str_lossy()
+    let st = bloodpad.state.state_with_tab("long.txt", "", bloodpad.buffer.TextBuffer.from_str(text))
+    st.viewport_rows = 20u64
+
+    // 1. Discrete mouse-wheel notch starts `editor_wheel_ease` and glides smoothly to target line 3
+    st.wheel_event_notch = true
+    st.wheel_event_ns = 1_000_000_000u64
+    bloodpad.state.reduce(mut st, .ScrollWheel { dx: 0.0, dy: 60.0, row_h: 20.0, char_w: 8.0, precise: false })
+    assert bloodpad.state.has_active_wheel_ease(st)
+    assert st.editor_wheel_ease.is_some()
+
+    // 2. Second notch retargets smoothly to line 6 without snapping
+    st.wheel_event_notch = true
+    st.wheel_event_ns = 1_050_000_000u64
+    bloodpad.state.reduce(mut st, .ScrollWheel { dx: 0.0, dy: 60.0, row_h: 20.0, char_w: 8.0, precise: false })
+    let moved_any = false
+    for _ in 0u64..80u64 {
+        if bloodpad.state.advance_smooth_scroll(mut st, 0.016) {
+            moved_any = true
+        }
+        if !bloodpad.state.has_active_wheel_ease(st) { break }
+    }
+    assert moved_any
+    assert !bloodpad.state.has_active_wheel_ease(st)
+    assert st.tabs[0].scroll_line == 6u64
+
+    // 3. Page-wheel flag (`ui.engine.WHEEL_PAGE`) scrolls by one full viewport page (`viewport_rows - 1` = 19)
+    st.wheel_event_notch = true
+    st.wheel_event_page = true
+    st.wheel_event_ns = 2_000_000_000u64
+    bloodpad.state.reduce(mut st, .ScrollWheel { dx: 0.0, dy: 20.0, row_h: 20.0, char_w: 8.0, precise: false })
+    assert bloodpad.state.has_active_wheel_ease(st)
+    for _ in 0u64..120u64 {
+        let _ = bloodpad.state.advance_smooth_scroll(mut st, 0.016)
+        if !bloodpad.state.has_active_wheel_ease(st) { break }
+    }
+    assert st.tabs[0].scroll_line == 25u64
+
+    // 4. Precise trackpad swipe cancels any active wheel ease and scrolls 1:1 immediately
+    st.wheel_event_notch = true
+    st.wheel_event_ns = 3_000_000_000u64
+    bloodpad.state.reduce(mut st, .ScrollWheel { dx: 0.0, dy: 60.0, row_h: 20.0, char_w: 8.0, precise: false })
+    assert bloodpad.state.has_active_wheel_ease(st)
+    st.wheel_event_notch = false
+    st.wheel_event_ns = 3_020_000_000u64
+    bloodpad.state.reduce(mut st, .ScrollWheel { dx: 0.0, dy: 20.0, row_h: 20.0, char_w: 8.0, precise: true })
+    assert !bloodpad.state.has_active_wheel_ease(st)
+    assert st.tabs[0].scroll_line == 26u64
+
+    // 5. Split pane notched scroll eases smoothly too (ToggleSplitView starts synced at active tab's scroll_line = 26)
+    bloodpad.state.reduce(mut st, .ToggleSplitView)
+    assert st.split_open && st.split_scroll_line == 26u64
+    st.wheel_event_notch = true
+    st.wheel_event_ns = 4_000_000_000u64
+    bloodpad.state.reduce(mut st, .SplitScrollWheel { dx: 0.0, dy: 60.0, row_h: 20.0, char_w: 8.0, precise: false })
+    assert st.split_wheel_ease.is_some()
+    for _ in 0u64..80u64 {
+        let _ = bloodpad.state.advance_smooth_scroll(mut st, 0.016)
+        if !bloodpad.state.has_active_wheel_ease(st) { break }
+    }
+    assert st.split_scroll_line == 29u64
+}
+
+test "Blood 0.0.27 grapheme-safe input LengthLimit clamping preserves multi-codepoint clusters" {
+    // Family ZWJ emoji is 1 grapheme cluster (25 UTF-8 bytes) and e + combining acute is 1 grapheme (3 bytes)
+    let family = "👨‍👩‍👧‍👦"
+    let accented = "e\u{0301}"
+    let sample = "${family}${accented}AB"
+    assert bloodpad.state.clamp_input_graphemes(sample, 1u64) == family
+    assert bloodpad.state.clamp_input_graphemes(sample, 2u64) == "${family}${accented}"
+    assert bloodpad.state.clamp_input_graphemes(sample, 4u64) == sample
+
+    // Reducer modal inputs enforce grapheme caps cleanly
+    let st = bloodpad.state.initial_state()
+    bloodpad.state.reduce(mut st, .SetMacroRepeatInput { text: "12345678901234567890" })
+    assert st.macro_repeat_input == "123456789012"
+    bloodpad.state.reduce(mut st, .SetGoToInput { text: "1234567890123456789012345678901234567890" })
+    assert st.goto_input.len() == 32u64
+}

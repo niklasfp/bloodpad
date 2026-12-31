@@ -2539,3 +2539,56 @@ test "UI: VS16 emoji lines (150 x ⚠️ + <END> and README status line) reach <
     let _ = scene.step_with(st_rm, mut sh, ot, bloodpad.gui.draw)
     assert scene.rect_of(diff_id.child("diff_h_scrollbar")).is_some()
 }
+
+test "Blood 0.0.27/0.0.28 native OS alert builders, EV_ALERT state machine, and 120 Hz wheel poll cadence" {
+    // 1. Native destructive dirty-reload alert specification
+    let reload_alert = bloodpad.gui.build_dirty_reload_alert("main.blood")
+    assert reload_alert.title == "Discard Unsaved Changes?"
+    assert reload_alert.message.contains("main.blood")
+    assert reload_alert.confirm == "Discard & Reload"
+    assert reload_alert.cancel is .Some(_)
+    assert reload_alert.style is .Warning
+    assert reload_alert.action is .Destructive
+
+    // 2. Native update-restart alert specification (singular and plural)
+    let upd1 = bloodpad.gui.build_update_restart_alert("0.2.0", 1u64)
+    assert upd1.message.contains("1 unsaved tab") && upd1.message.contains("BloodPad v0.2.0")
+    assert upd1.action is .Default
+    let upd3 = bloodpad.gui.build_update_restart_alert("0.2.0", 3u64)
+    assert upd3.message.contains("3 unsaved tabs")
+
+    // 3. EV_ALERT completion matching ignores stale IDs, confirms matching IDs, and clears pending state
+    let p_reload = bloodpad.gui.PendingNativeAlert.ReloadDirtyTab { alert_id: 42i32, tab_idx: 2u64 }
+    assert bloodpad.gui.resolve_native_alert_event(mut p_reload, 99i32, ui.ALERT_CONFIRM).is_none()
+    assert p_reload is .ReloadDirtyTab { alert_id: 42i32, tab_idx: 2u64 }
+    let res_ok = bloodpad.gui.resolve_native_alert_event(mut p_reload, 42i32, ui.ALERT_CONFIRM)
+    assert p_reload is .None
+    assert res_ok is .Some(.ConfirmReloadTab { idx: 2u64 })
+
+    let p_cancel = bloodpad.gui.PendingNativeAlert.ReloadDirtyTab { alert_id: 43i32, tab_idx: 1u64 }
+    let res_no = bloodpad.gui.resolve_native_alert_event(mut p_cancel, 43i32, ui.ALERT_CANCEL)
+    assert p_cancel is .None
+    assert res_no is .Some(.SetToast { .. })
+
+    let p_upd = bloodpad.gui.PendingNativeAlert.UpdateRestart { alert_id: 7i32 }
+    let res_upd = bloodpad.gui.resolve_native_alert_event(mut p_upd, 7i32, ui.ALERT_CONFIRM)
+    assert p_upd is .None
+    assert res_upd is .Some(.ConfirmRestartToUpdate { save_dirty_first: true })
+
+    // 4. Idle poll cadence drops to 8 ms (~120 Hz) during active smooth wheel easing, then returns to 500 ms
+    let lines = std.bytes.Bytes.with_capacity(1024u64)
+    for i in 0u64..80u64 { lines.push_str("row $i\n") }
+    let st = bloodpad.state.state_with_tab("scroll.txt", "", bloodpad.buffer.TextBuffer.from_str(std.bytes.Bytes.into_vec(move lines).into_str_lossy()))
+    st.viewport_rows = 20u64
+    let ctx = bloodpad.gui.IdlePollContext {}
+    assert bloodpad.gui.compute_idle_poll_wait_ms(st, ctx) == 500u64
+    st.wheel_event_notch = true
+    st.wheel_event_ns = 1_000_000_000u64
+    bloodpad.state.reduce(mut st, .ScrollWheel { dx: 0.0, dy: 60.0, row_h: 20.0, char_w: 8.0, precise: false })
+    assert bloodpad.gui.compute_idle_poll_wait_ms(st, ctx) == 8u64
+    for _ in 0u64..80u64 {
+        let _ = bloodpad.state.advance_smooth_scroll(mut st, 0.016)
+        if !bloodpad.state.has_active_wheel_ease(st) { break }
+    }
+    assert bloodpad.gui.compute_idle_poll_wait_ms(st, ctx) == 500u64
+}
