@@ -385,3 +385,416 @@ test "large edited Markdown piece table parses in linear time with exact post-ed
     }
     assert saw_code && saw_tbl
 }
+
+test "MdLayoutCache wraps 27 KB lines into bounded visual rows with O(log N) visible_range and source-line mapping" {
+    let grammars = bloodpad.textmate.builtin_grammars()
+    let b = std.bytes.Bytes.with_capacity(64_000u64)
+    b.push_str("# Giant Markdown Layout Stress\n\n")
+    // Single-run 27 KB plain paragraph (must NOT stay unwrapped in a single huge MdRun!)
+    for i in 0u64..420u64 {
+        b.push_str("alpha_segment_${i} beta_token gamma_prose delta_layout epsilon_wrap ")
+    }
+    b.push_str("\n\n")
+    // Unbroken 600-byte single token without spaces + giant inline code pill
+    let unbroken = std.bytes.Bytes.with_capacity(700u64)
+    for _k in 0u64..20u64 {
+        unbroken.push_str("superlong/segment_without_any_spaces/")
+    }
+    let unbroken_s = unbroken.to_str()?
+    b.push_str("Link & token: $unbroken_s and `$unbroken_s` end.\n\n")
+    // Nested blockquote, task list, table, code block, image, and HR
+    b.push_str("> **Quoted** line with `inline_code` and *emphasis*.\n>\n> Second quoted paragraph.\n\n")
+    b.push_str("- [x] First task item with **bold** and [docs](https://example.com/docs)\n")
+    b.push_str("- [ ] Second task item\n\n")
+    b.push_str("| Col A | Col B |\n| :--- | ---: |\n| **Row 1** | `42` |\n| Row 2 | 99 |\n\n")
+    b.push_str("```blood\npub fn demo() -> u64 { 42u64 }\n```\n\n---\n\n![Logo](logo.png)\n")
+
+    let src = b.to_str()?
+    let buf = bloodpad.buffer.TextBuffer.from_str(src)
+    let doc = bloodpad.preview.parse_markdown_doc(buf, grammars.view_of(), bloodpad.preview.MAX_PREVIEW_MARKDOWN_BYTES)
+    let dims: Vec<bloodpad.preview.MdInlineDim> = [
+        bloodpad.preview.MdInlineDim { dest: "logo.png", w: 320u32, h: 180u32 }
+    ]
+    let layout = bloodpad.preview.build_md_layout(doc, 480.0, 120u64, 1u64, dims.view_of(), 0u64)
+
+    assert layout.valid
+    assert layout.build_count == 1u64
+    assert layout.rows.len() > 200u64
+    assert layout.total_h > 4000.0
+
+    // Verify monotonic cumulative y offsets, positive heights, and strictly bounded run lengths (no 27 KB single run!)
+    let prev_y: f32 = 0.0
+    let max_run_len: u64 = 0u64
+    let saw_quote = false
+    let saw_code = false
+    let saw_table = false
+    let saw_img = false
+    for ri in 0u64..layout.rows.len() {
+        assert layout.rows[ri].h > 0.0
+        assert layout.rows[ri].y >= prev_y - 0.01
+        prev_y = layout.rows[ri].y + layout.rows[ri].h
+        if layout.rows[ri].quote_depth > 0u8 { saw_quote = true }
+        if layout.rows[ri].kind is .CodeLine { saw_code = true }
+        if layout.rows[ri].kind is .TableRow { saw_table = true }
+        if layout.rows[ri].kind is .ImageCard {
+            saw_img = true
+            assert layout.rows[ri].img_w > 0.0 && layout.rows[ri].img_h > 0.0
+        }
+        for k in 0u64..layout.rows[ri].runs.len() {
+            let rl = layout.rows[ri].runs[k].text.len()
+            if rl > max_run_len { max_run_len = rl }
+        }
+    }
+    assert saw_quote && saw_code && saw_table && saw_img
+    assert max_run_len < 160u64 // Bounded single-line text — never a 27 KB or 600 B run!
+
+    // Verify O(log N) visible_range returns small bounded windows at top, middle, and bottom
+    let (f0, e0) = layout.visible_range(0.0, 760.0)
+    assert f0 == 0u64 && e0 > f0 && (e0 - f0) < 60u64
+    let mid_y = layout.total_h * 0.5
+    let (fm, em) = layout.visible_range(mid_y, mid_y + 760.0)
+    assert fm > 0u64 && em > fm && (em - fm) < 60u64
+    let bot_y = layout.total_h - 760.0
+    let (fb, eb) = layout.visible_range(bot_y, layout.total_h + 100.0)
+    assert fb > fm && eb == layout.rows.len()
+
+    // Verify source-line mapping progresses monotonically
+    let y_top = layout.y_for_source_line(0u64)
+    let y_mid = layout.y_for_source_line(4u64)
+    let y_end = layout.y_for_source_line(20u64)
+    assert y_top == 0.0
+    assert y_mid > y_top
+    assert y_end >= y_mid
+}
+
+test "per-scalar width estimator handles ALL-CAPS, CJK, empty pills, and narrow 6-column table cells" {
+    // Wide uppercase glyphs estimate significantly wider than narrow lowercase glyphs (B1)
+    let w_caps = bloodpad.preview.est_layout_text_w("WWWWW MMMMM", 13.0, .Sans)
+    let w_narrow = bloodpad.preview.est_layout_text_w("iiiii lllll", 13.0, .Sans)
+    assert w_caps > w_narrow * 2.0
+
+    // CJK width walks UTF-8 scalars (10 scalars), not raw UTF-8 bytes (30 bytes) (N2)
+    let cjk = "日本語テスト文字列漢"
+    assert cjk.len() == 30u64
+    let w_cjk = bloodpad.preview.est_layout_text_w(cjk, 13.0, .Sans)
+    assert w_cjk > 120.0 && w_cjk < 175.0
+
+    // Empty inline pills are skipped without emitting blank rows (N3)
+    let empty_pills: Vec<bloodpad.preview.MdRun> = [
+        bloodpad.preview.MdRun { text: "", kind: .ImageAlt, href: "x.png", safe: true }
+        bloodpad.preview.MdRun { text: "", kind: .Code, href: "", safe: true }
+    ]
+    let wrapped_empty = bloodpad.preview.wrap_md_runs_bounded(empty_pills.view_of(), 400.0, 13.0, false)
+    assert wrapped_empty.is_empty()
+
+    // All-caps MIT disclaimer wraps cleanly within 380pt with zero dropped words (B1)
+    let mit = "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY OR INSTRUCTION."
+    let mit_runs: Vec<bloodpad.preview.MdRun> = [
+        bloodpad.preview.MdRun { text: move mit, kind: .Plain, href: "", safe: true }
+    ]
+    let mit_lines = bloodpad.preview.wrap_md_runs_bounded(mit_runs.view_of(), 380.0, 13.0, false)
+    assert mit_lines.len() >= 5u64
+    let joined = std.bytes.Bytes.with_capacity(512u64)
+    for li in 0u64..mit_lines.len() {
+        let lw: f32 = 0.0
+        for ri in 0u64..mit_lines[li].len() {
+            lw += bloodpad.preview.est_layout_text_w(mit_lines[li][ri].text, 13.0, .Sans)
+            joined.push_str(mit_lines[li][ri].text)
+        }
+        joined.push_byte(' ')
+        assert lw <= 380.5
+    }
+    let rejoined = joined.to_str()?
+    assert rejoined.contains("MERCHANTABILITY")
+    assert rejoined.contains("NONINFRINGEMENT")
+    assert rejoined.contains("INSTRUCTION.")
+
+    // 6-column table at narrow Split width (~380pt content_w -> ~50pt cell inner width) wraps to real cell width (B2)
+    let cell_wrap_w = bloodpad.preview.md_table_cell_wrap_w(380.0, 6u64)
+    assert cell_wrap_w < 60.0 && cell_wrap_w >= 24.0
+    let grammars = bloodpad.textmate.builtin_grammars()
+    let tbl_md = "| Column One | Column Two | Column Three | Column Four | Column Five | Column Six |\n| :--- | :--- | :---: | :---: | ---: | ---: |\n| Alpha description text | Beta description text | Gamma value | Delta status | Epsilon metric | Zeta instruction |\n"
+    let tbl_buf = bloodpad.buffer.TextBuffer.from_str(tbl_md)
+    let tbl_doc = bloodpad.preview.parse_markdown_doc(tbl_buf, grammars.view_of(), bloodpad.preview.MAX_PREVIEW_MARKDOWN_BYTES)
+    let tbl_layout = bloodpad.preview.build_md_layout(tbl_doc, 380.0, 95u64, 0u64, [], 0u64)
+    let saw_multi_line_cell = false
+    for ri in 0u64..tbl_layout.rows.len() {
+        if tbl_layout.rows[ri].kind is .TableRow {
+            assert tbl_layout.rows[ri].table_cells.len() == 6u64
+            let max_lines: u64 = 1u64
+            for ci in 0u64..6u64 {
+                let ln_n = tbl_layout.rows[ri].table_cells[ci].lines.len()
+                if ln_n > max_lines { max_lines = ln_n }
+            }
+            assert max_lines >= 2u64
+            saw_multi_line_cell = true
+            // Row height must accommodate all wrapped cell lines + vertical padding
+            assert tbl_layout.rows[ri].h >= (max_lines.to_f32()) * 19.0 + 14.0
+        }
+    }
+    assert saw_multi_line_cell
+}
+
+test "nested blockquotes preserve depth indentation without double padding" {
+    let grammars = bloodpad.textmate.builtin_grammars()
+    let src = "> Outer quote text\n>> Inner nested quote\n>>> Deepest quote\n>\n> Back to outer\n\n>> Direct double nested\n"
+    let buf = bloodpad.buffer.TextBuffer.from_str(src)
+    let doc = bloodpad.preview.parse_markdown_doc(buf, grammars.view_of(), bloodpad.preview.MAX_PREVIEW_MARKDOWN_BYTES)
+    let layout = bloodpad.preview.build_md_layout(doc, 480.0, 120u64, 0u64, [], 0u64)
+
+    let saw_d1 = false
+    let saw_d2 = false
+    let saw_d3 = false
+    let saw_back = false
+    let direct_h: f32 = 0.0
+    for ri in 0u64..layout.rows.len() {
+        let r = layout.rows[ri]
+        if r.kind is .ParagraphLine && !r.runs.is_empty() {
+            let txt = r.runs[0].text
+            if txt.contains("Outer quote") {
+                assert r.quote_depth == 1u8
+                assert r.quote_first
+                assert !r.quote_last
+                saw_d1 = true
+            } else if txt.contains("Inner nested") {
+                assert r.quote_depth == 2u8
+                assert !r.quote_first
+                assert !r.quote_last
+                saw_d2 = true
+            } else if txt.contains("Deepest quote") {
+                assert r.quote_depth == 3u8
+                assert !r.quote_first
+                assert !r.quote_last
+                saw_d3 = true
+            } else if txt.contains("Back to outer") {
+                assert r.quote_depth == 1u8
+                assert !r.quote_first
+                assert r.quote_last
+                saw_back = true
+            } else if txt.contains("Direct double") {
+                assert r.quote_depth == 2u8
+                assert r.quote_first
+                assert r.quote_last
+                direct_h = r.h
+            }
+        }
+    }
+    assert saw_d1 && saw_d2 && saw_d3 && saw_back
+    // Single-line paragraph inside quote (`1pt pad_top + 20pt line + 6pt blk_gap = 27pt`)
+    // plus ONE outer top pad/border (`9pt`) + ONE outer bottom pad/border (`12pt`) = `48pt` (never double-counted!)
+    assert direct_h >= 47.0 && direct_h <= 49.0
+}
+
+test "deeply nested 20000 blockquotes parse and build layout without stack overflow while preserving text" {
+    let grammars = bloodpad.textmate.builtin_grammars()
+    let b = std.bytes.Bytes.with_capacity(20_128u64)
+    for _i in 0u64..20_000u64 {
+        b.push_byte('>')
+    }
+    b.push_str(" deep text\n\nTop-level paragraph after deep quote.\n")
+    let src = b.to_str()?
+    let buf = bloodpad.buffer.TextBuffer.from_str(src)
+    let doc = bloodpad.preview.parse_markdown_doc(buf, grammars.view_of(), bloodpad.preview.MAX_PREVIEW_MARKDOWN_BYTES)
+    let layout = bloodpad.preview.build_md_layout(doc, 480.0, 120u64, 0u64, [], 0u64)
+
+    assert layout.valid
+    assert !layout.doc_empty
+    let saw_deep = false
+    let saw_after = false
+    for ri in 0u64..layout.rows.len() {
+        let r = layout.rows[ri]
+        if r.kind is .ParagraphLine {
+            for k in 0u64..r.runs.len() {
+                if r.runs[k].text.contains("deep text") {
+                    assert r.quote_depth == 4u8
+                    saw_deep = true
+                }
+                if r.runs[k].text.contains("Top-level paragraph") {
+                    assert r.quote_depth == 0u8
+                    saw_after = true
+                }
+            }
+        }
+    }
+    assert saw_deep && saw_after
+}
+
+test "glyph width estimator conservatively sizes digits, ligatures, accented Latin, Greek capitals, and wide Cyrillic" {
+    // Digit '1' matches uniform ASCII digit width (no longer underestimated at 0.35em)
+    let w_ones = bloodpad.preview.est_layout_text_w("1111111111", 13.0, .Sans)
+    let w_eights = bloodpad.preview.est_layout_text_w("8888888888", 13.0, .Sans)
+    assert w_ones == w_eights
+    assert w_ones >= 80.0
+
+    // Ligatures Æ/Œ and æ/œ exceed ordinary ASCII letters
+    let w_ae = bloodpad.preview.est_layout_text_w("ÆŒ", 13.0, .Sans)
+    let w_ab = bloodpad.preview.est_layout_text_w("AB", 13.0, .Sans)
+    assert w_ae > w_ab * 1.4
+    let w_ae_lo = bloodpad.preview.est_layout_text_w("æœ", 13.0, .Sans)
+    let w_ab_lo = bloodpad.preview.est_layout_text_w("ab", 13.0, .Sans)
+    assert w_ae_lo > w_ab_lo * 1.5
+
+    // Greek capitals, wide Cyrillic capitals/lowercase, and accented Latin capitals stay conservative
+    let w_greek = bloodpad.preview.est_layout_text_w("ΣΥΓΚΕΚΡΙΜΕΝΟ", 13.0, .Sans)
+    assert w_greek > 135.0
+    let w_cyr_wide = bloodpad.preview.est_layout_text_w("ЖШЩЮФМЫ", 13.0, .Sans)
+    assert w_cyr_wide > 94.0
+    let w_cyr_lo_wide = bloodpad.preview.est_layout_text_w("жшщюфмы", 13.0, .Sans)
+    let w_cyr_lo_plain = bloodpad.preview.est_layout_text_w("абвгдек", 13.0, .Sans)
+    assert w_cyr_lo_wide > w_cyr_lo_plain * 1.3
+    let w_acc_caps = bloodpad.preview.est_layout_text_w("ÖÜØÅÑŃŹŽ", 13.0, .Sans)
+    assert w_acc_caps > 82.0
+}
+
+test "emoji and VS16 width estimator conservatively sizes SMP, BMP emoji, skin tones, tags, and rare wide glyphs" {
+    // 10x SMP emoji, Dingbat emoji, Star BMP emoji, and Heart+VS16 each estimate >= 190.0pt at 13.0pt (>= 1.46em effective)
+    let w_grin = bloodpad.preview.est_layout_text_w("😀😀😀😀😀😀😀😀😀😀", 13.0, .Sans)
+    let w_check = bloodpad.preview.est_layout_text_w("✅✅✅✅✅✅✅✅✅✅", 13.0, .Sans)
+    let w_star = bloodpad.preview.est_layout_text_w("⭐⭐⭐⭐⭐⭐⭐⭐⭐⭐", 13.0, .Sans)
+    let w_heart_vs16 = bloodpad.preview.est_layout_text_w("❤\u{FE0F}❤\u{FE0F}❤\u{FE0F}❤\u{FE0F}❤\u{FE0F}❤\u{FE0F}❤\u{FE0F}❤\u{FE0F}❤\u{FE0F}❤\u{FE0F}", 13.0, .Sans)
+    assert w_grin >= 190.0
+    assert w_check >= 190.0
+    assert w_star >= 190.0
+    assert w_heart_vs16 >= 190.0
+
+    // VS16 upgrades non-emoji base scalars (`©` + U+FE0F, keycap `1` + U+FE0F + U+20E3, `⚠` + U+FE0F) to full emoji advance
+    let w_copy_text = bloodpad.preview.est_layout_text_w("©©©©©©©©©©", 13.0, .Sans)
+    let w_copy_vs16 = bloodpad.preview.est_layout_text_w("©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}", 13.0, .Sans)
+    let w_keycap = bloodpad.preview.est_layout_text_w("1\u{FE0F}\u{20E3}1\u{FE0F}\u{20E3}1\u{FE0F}\u{20E3}1\u{FE0F}\u{20E3}1\u{FE0F}\u{20E3}1\u{FE0F}\u{20E3}1\u{FE0F}\u{20E3}1\u{FE0F}\u{20E3}1\u{FE0F}\u{20E3}1\u{FE0F}\u{20E3}", 13.0, .Sans)
+    let w_warn_vs16 = bloodpad.preview.est_layout_text_w("⚠\u{FE0F}⚠\u{FE0F}⚠\u{FE0F}⚠\u{FE0F}⚠\u{FE0F}⚠\u{FE0F}⚠\u{FE0F}⚠\u{FE0F}⚠\u{FE0F}⚠\u{FE0F}", 13.0, .Sans)
+    assert w_copy_vs16 >= 190.0 && w_copy_vs16 > w_copy_text * 1.5
+    assert w_keycap >= 190.0
+    assert w_warn_vs16 >= 190.0
+
+    // Additional BMP emoji-presentation scalars (⬛ ⌚ ⏰ ⏳ ⭕ 〰 〽 ㊗ ㊙ ◽) match full emoji width
+    let w_bmp_mix = bloodpad.preview.est_layout_text_w("⬛⌚⏰⏳⭕〰〽㊗㊙◽", 13.0, .Sans)
+    assert w_bmp_mix >= 190.0
+
+    // Skin tone modifiers (U+1F3FB..=U+1F3FF) attached to an emoji base and flag tag chars (U+E0020..=U+E007F) contribute 0.0 width
+    let w_thumb = bloodpad.preview.est_layout_text_w("👍", 13.0, .Sans)
+    let w_thumb_tone = bloodpad.preview.est_layout_text_w("👍\u{1F3FD}", 13.0, .Sans)
+    assert w_thumb_tone == w_thumb
+    let w_flag = bloodpad.preview.est_layout_text_w("🏴", 13.0, .Sans)
+    let w_flag_tags = bloodpad.preview.est_layout_text_w("🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}", 13.0, .Sans)
+    assert w_flag_tags == w_flag
+
+    // Standalone, space-separated, post-letter, and repeated skin-tone modifiers estimate full positive width (>= 30.0pt per swatch at 13.0pt)
+    let w_tone_solo = bloodpad.preview.est_layout_text_w("\u{1F3FD}", 13.0, .Sans)
+    assert w_tone_solo >= 30.0
+    let w_tone_spaced = bloodpad.preview.est_layout_text_w("a \u{1F3FD} b", 13.0, .Sans)
+    let w_ab_spaced = bloodpad.preview.est_layout_text_w("a  b", 13.0, .Sans)
+    assert w_tone_spaced - w_ab_spaced >= 30.0
+    let w_tone_letter = bloodpad.preview.est_layout_text_w("a\u{1F3FD}", 13.0, .Sans)
+    let w_a = bloodpad.preview.est_layout_text_w("a", 13.0, .Sans)
+    assert w_tone_letter - w_a >= 30.0
+    let w_tone_rep = bloodpad.preview.est_layout_text_w("\u{1F3FD}\u{1F3FD}", 13.0, .Sans)
+    assert w_tone_rep >= 60.0
+    let w_thumb_double_tone = bloodpad.preview.est_layout_text_w("👍\u{1F3FD}\u{1F3FD}", 13.0, .Sans)
+    assert w_thumb_double_tone - w_thumb >= 30.0
+
+    // Non-Emoji_Modifier_Base emoji + skin-tone modifier do NOT combine: swatch renders separately
+    let w_grin_one = bloodpad.preview.est_layout_text_w("😀", 13.0, .Sans)
+    let w_grin_tone = bloodpad.preview.est_layout_text_w("😀\u{1F3FD}", 13.0, .Sans)
+    assert w_grin_tone >= w_grin_one + w_tone_solo - 0.01
+    assert w_grin_tone >= 38.0
+    let w_heart_one = bloodpad.preview.est_layout_text_w("❤", 13.0, .Sans)
+    let w_heart_tone = bloodpad.preview.est_layout_text_w("❤\u{1F3FD}", 13.0, .Sans)
+    assert w_heart_tone >= w_heart_one + w_tone_solo - 0.01
+    let w_party_one = bloodpad.preview.est_layout_text_w("🎉", 13.0, .Sans)
+    let w_party_tone = bloodpad.preview.est_layout_text_w("🎉\u{1F3FD}", 13.0, .Sans)
+    assert w_party_tone >= w_party_one + w_tone_solo - 0.01
+    let w_star_one = bloodpad.preview.est_layout_text_w("⭐", 13.0, .Sans)
+    let w_star_tone = bloodpad.preview.est_layout_text_w("⭐\u{1F3FD}", 13.0, .Sans)
+    assert w_star_tone >= w_star_one + w_tone_solo - 0.01
+
+    // Rare wide glyphs: Bismillah (`﷽` -> 3.30em), Arabic Presentation Forms-A (`U+FD6E` -> 2.25em),
+    // per-ten-thousand (`‱` -> 1.45em), bare symbols (`⬅⬆⬇⏏Ⓜ` -> 1.00em), and digraphs/symbols (`ǄǱ‰℃№Ⅷ` -> 1.15em)
+    let w_bismillah = bloodpad.preview.est_layout_text_w("\u{FDFD}", 13.0, .Sans)
+    assert w_bismillah >= 42.0
+    let w_arb_lig = bloodpad.preview.est_layout_text_w("\u{FD6E}", 13.0, .Sans)
+    assert w_arb_lig >= 30.0
+    let w_per_10k = bloodpad.preview.est_layout_text_w("\u{2031}", 13.0, .Sans)
+    assert w_per_10k >= 19.5
+    let w_bare_syms = bloodpad.preview.est_layout_text_w("⬅⬆⬇⏏Ⓜ", 13.0, .Sans)
+    assert w_bare_syms >= 68.0
+    let w_rare_wide = bloodpad.preview.est_layout_text_w("ǄǱ‰℃№Ⅷ", 13.0, .Sans)
+    assert w_rare_wide >= 92.0
+
+    // Unbroken base+VS16 long token wraps cleanly via `push_long_token_chunks` without splitting `©` from U+FE0F
+    let vs16_tok = "©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}©\u{FE0F}"
+    let vs16_runs: Vec<bloodpad.preview.MdRun> = [
+        bloodpad.preview.MdRun { text: vs16_tok.clone(), kind: .Plain, href: "", safe: true }
+    ]
+    let wrapped = bloodpad.preview.wrap_md_runs_bounded(vs16_runs.view_of(), 120.0, 13.0, false)
+    assert wrapped.len() >= 2u64
+    let rebuilt = std.bytes.Bytes.with_capacity(128u64)
+    for li in 0u64..wrapped.len() {
+        let lw: f32 = 0.0
+        for ri in 0u64..wrapped[li].len() {
+            let frag = wrapped[li][ri].text
+            // Must never start a chunk with an orphaned U+FE0F selector
+            assert !frag.starts_with("\u{FE0F}")
+            lw += bloodpad.preview.est_layout_text_w(frag, 13.0, .Sans)
+            rebuilt.push_str(frag)
+        }
+        assert lw <= 120.5
+    }
+    assert rebuilt.to_str()? == vs16_tok
+
+    // Unbroken `base + skin_tone` keeps clusters atomic, while repeated standalone swatches wrap within `max_w`
+    let tone_cluster_tok = "👍\u{1F3FD}👍\u{1F3FD}👍\u{1F3FD}👍\u{1F3FD}👍\u{1F3FD}👍\u{1F3FD}"
+    let tone_cluster_runs: Vec<bloodpad.preview.MdRun> = [
+        bloodpad.preview.MdRun { text: tone_cluster_tok.clone(), kind: .Plain, href: "", safe: true }
+    ]
+    let wrapped_clusters = bloodpad.preview.wrap_md_runs_bounded(tone_cluster_runs.view_of(), 60.0, 13.0, false, 24.0)
+    assert wrapped_clusters.len() >= 2u64
+    let rebuilt_clusters = std.bytes.Bytes.with_capacity(64u64)
+    for li in 0u64..wrapped_clusters.len() {
+        let lw: f32 = 0.0
+        for ri in 0u64..wrapped_clusters[li].len() {
+            let frag = wrapped_clusters[li][ri].text
+            assert !frag.starts_with("\u{1F3FD}")
+            lw += bloodpad.preview.est_layout_text_w(frag, 13.0, .Sans)
+            rebuilt_clusters.push_str(frag)
+        }
+        assert lw <= 60.5
+    }
+    assert rebuilt_clusters.to_str()? == tone_cluster_tok
+
+    let solo_tones_tok = "\u{1F3FD}\u{1F3FD}\u{1F3FD}\u{1F3FD}\u{1F3FD}"
+    let solo_tones_runs: Vec<bloodpad.preview.MdRun> = [
+        bloodpad.preview.MdRun { text: solo_tones_tok.clone(), kind: .Plain, href: "", safe: true }
+    ]
+    let wrapped_solo_tones = bloodpad.preview.wrap_md_runs_bounded(solo_tones_runs.view_of(), 100.0, 13.0, false, 24.0)
+    assert wrapped_solo_tones.len() >= 2u64
+    let rebuilt_solo = std.bytes.Bytes.with_capacity(32u64)
+    for li in 0u64..wrapped_solo_tones.len() {
+        let lw: f32 = 0.0
+        for ri in 0u64..wrapped_solo_tones[li].len() {
+            let frag = wrapped_solo_tones[li][ri].text
+            lw += bloodpad.preview.est_layout_text_w(frag, 13.0, .Sans)
+            rebuilt_solo.push_str(frag)
+        }
+        assert lw <= 100.5
+    }
+    assert rebuilt_solo.to_str()? == solo_tones_tok
+
+    // Unbroken repeated non-modifier-base emoji + skin-tone token wraps into bounded chunks via `push_long_token_chunks`
+    let non_base_tone_tok = "😀\u{1F3FD}😀\u{1F3FD}😀\u{1F3FD}😀\u{1F3FD}😀\u{1F3FD}"
+    let non_base_tone_runs: Vec<bloodpad.preview.MdRun> = [
+        bloodpad.preview.MdRun { text: non_base_tone_tok.clone(), kind: .Plain, href: "", safe: true }
+    ]
+    let wrapped_non_base = bloodpad.preview.wrap_md_runs_bounded(non_base_tone_runs.view_of(), 100.0, 13.0, false, 24.0)
+    assert wrapped_non_base.len() >= 3u64
+    let rebuilt_non_base = std.bytes.Bytes.with_capacity(64u64)
+    for li in 0u64..wrapped_non_base.len() {
+        let lw: f32 = 0.0
+        for ri in 0u64..wrapped_non_base[li].len() {
+            let frag = wrapped_non_base[li][ri].text
+            lw += bloodpad.preview.est_layout_text_w(frag, 13.0, .Sans)
+            rebuilt_non_base.push_str(frag)
+        }
+        assert lw <= 100.5
+    }
+    assert rebuilt_non_base.to_str()? == non_base_tone_tok
+}

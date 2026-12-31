@@ -11,6 +11,12 @@ pub const MD_FEED_CHUNK_BYTES: u64 = 65_536u64
 /// Deferral threshold triggering `EventStream.begin_index()` + `rewind()` for forward link refs.
 pub const MD_DEFER_INDEX_THRESHOLD: u64 = 65_536u64
 
+/// Maximum nested blockquote stack depth retained during parsing (renderer clamps at 4).
+pub const MAX_QUOTE_STACK_DEPTH: u64 = 16u64
+
+/// Maximum recursion depth for `flatten_md_block` as a defense-in-depth stack guard.
+priv const MAX_FLATTEN_DEPTH: u64 = 32u64
+
 /// Task checkbox state on a GFM list item.
 @derive(Copy, Eq, Hash, Show)
 pub enum MdTaskState {
@@ -570,10 +576,11 @@ priv fn record_local_image(mut out: Vec<str>, dest: str) {
 priv struct ParseSink {
     pub blocks: Vec<MdBlock>
     pub quote_depth: u64
-    pub quote_buf: Vec<MdBlock>
-    pub quote_start: u64
-    pub quote_end: u64
-    pub quote_line: u64
+    pub quote_overflow: u64
+    pub quote_stack: Vec<Vec<MdBlock>>
+    pub quote_starts: Vec<u64>
+    pub quote_ends: Vec<u64>
+    pub quote_lines: Vec<u64>
     pub list_depth: u64
     pub list_ordered: Vec<bool>
     pub list_ordinal: Vec<u64>
@@ -583,23 +590,41 @@ priv struct ParseSink {
 }
 
 priv fn sink_push_block(mut sink: ParseSink, move blk: MdBlock) {
-    if sink.quote_depth > 0u64 {
-        sink.quote_buf.push(move blk)
+    let qn = sink.quote_stack.len()
+    if qn > 0u64 {
+        sink.quote_stack[qn - 1u64].push(move blk)
     } else {
         sink.blocks.push(move blk)
     }
 }
 
+priv fn pop_one_quote_frame(mut sink: ParseSink) {
+    if sink.quote_stack.is_empty() {
+        sink.quote_depth = 0u64
+        return
+    }
+    let popped_depth = sink.quote_stack.len()
+    let inner = sink.quote_stack.pop() catch { NotFound => [] }
+    let q_start = sink.quote_starts.pop() catch { NotFound => 0u64 }
+    let q_end = sink.quote_ends.pop() catch { NotFound => 0u64 }
+    let q_line = sink.quote_lines.pop() catch { NotFound => 0u64 }
+    sink.quote_depth = sink.quote_stack.len()
+    if !inner.is_empty() {
+        sink_push_block(mut sink, .BlockQuote {
+            depth: popped_depth
+            blocks: move inner
+            src_start: q_start
+            src_end: q_end
+            src_line: q_line
+        })
+    }
+}
+
 priv fn flush_quote_if_nonempty(mut sink: ParseSink) {
-    if sink.quote_buf.is_empty() { return }
-    let inner = std.mem.replace(mut sink.quote_buf, [])
-    sink.blocks.push(.BlockQuote {
-        depth: if sink.quote_depth > 0u64 { sink.quote_depth } else { 1u64 }
-        blocks: move inner
-        src_start: sink.quote_start
-        src_end: sink.quote_end
-        src_line: sink.quote_line
-    })
+    sink.quote_overflow = 0u64
+    while !sink.quote_stack.is_empty() {
+        pop_one_quote_frame(mut sink)
+    }
 }
 
 priv fn convert_task(t: md.TaskState) -> MdTaskState {
@@ -663,19 +688,30 @@ priv fn consume_batch(
         let src_end = sp.end
         match evs[i] {
             .Quote { count } => {
-                if sink.quote_depth == 0u64 {
-                    sink.quote_start = src_start
-                    sink.quote_end = src_end
-                    sink.quote_line = offset_to_line_fast(line_starts, src_start)
+                let q_line = offset_to_line_fast(line_starts, src_start)
+                for _qi in 0u64..count {
+                    if sink.quote_stack.len() < MAX_QUOTE_STACK_DEPTH {
+                        sink.quote_stack.push([])
+                        sink.quote_starts.push(src_start)
+                        sink.quote_ends.push(src_end)
+                        sink.quote_lines.push(q_line)
+                    } else {
+                        sink.quote_overflow += 1u64
+                    }
                 }
-                sink.quote_depth += count
+                sink.quote_depth = sink.quote_stack.len()
             }
             .EndQuote { count } => {
-                if count >= sink.quote_depth {
-                    sink.quote_depth = 0u64
-                    flush_quote_if_nonempty(mut sink)
-                } else {
-                    sink.quote_depth -= count
+                let rem = count
+                while rem > 0u64 {
+                    if sink.quote_overflow > 0u64 {
+                        sink.quote_overflow -= 1u64
+                    } else if !sink.quote_stack.is_empty() {
+                        pop_one_quote_frame(mut sink)
+                    } else {
+                        break
+                    }
+                    rem -= 1u64
                 }
             }
             .Item { kind, position, task } => {
@@ -910,10 +946,11 @@ pub fn parse_markdown_doc(
     let sink = ParseSink {
         blocks: []
         quote_depth: 0u64
-        quote_buf: []
-        quote_start: 0u64
-        quote_end: 0u64
-        quote_line: 0u64
+        quote_overflow: 0u64
+        quote_stack: []
+        quote_starts: []
+        quote_ends: []
+        quote_lines: []
         list_depth: 0u64
         list_ordered: []
         list_ordinal: []
@@ -987,5 +1024,1321 @@ pub fn parse_markdown_doc(
         total_bytes
         used_bookmark_index: used_bookmark
         local_images: move sink.local_images
+    }
+}
+
+// =============================================================================
+// Cached Flat Visual-Row Layout (`MdLayoutCache`) for O(log N) Virtualized Scroll
+// =============================================================================
+
+/// Maximum number of top-level blocks laid out into visual rows (virtualized, so only visible rows mount).
+pub const MAX_PREVIEW_MD_BLOCKS: u64 = 2000u64
+
+/// Maximum display byte length per fenced code block line (prevents CoreText stalls on minified lines).
+pub const MAX_PREVIEW_CODE_LINE_BYTES: u64 = 320u64
+
+/// Flat `Copy` tag identifying each pre-laid-out Markdown visual row kind (avoids enum payload copies during draw).
+@derive(Copy, Eq, Hash, Show)
+pub enum MdVisualRowKind {
+    Spacer
+    HeadingLine
+    ParagraphLine
+    ListItemLine
+    CodeHeader
+    CodeLine
+    CodeTruncated
+    TableHeader
+    TableRow
+    TableTruncated
+    HorizontalRule
+    ImageCard
+    RawHtmlNotice
+    BlocksTruncated
+}
+
+/// Pre-wrapped inline lines for one cell in a GFM table row.
+pub struct MdVisualTableCell {
+    pub lines: Vec<Vec<MdRun>>
+}
+
+/// Lightweight `(dest, w, h)` tuple passed into `build_md_layout` for local inline image sizing.
+pub struct MdInlineDim {
+    pub dest: str
+    pub w: u32
+    pub h: u32
+}
+
+/// One flat, fixed-height visual row in the pre-laid-out Markdown preview document.
+pub struct MdVisualRow {
+    pub kind: MdVisualRowKind
+    pub y: f32
+    pub h: f32
+    pub src_line: u64
+    // Blockquote container metadata (`0` = top-level)
+    pub quote_depth: u8 = 0u8
+    pub quote_first: bool = false
+    pub quote_last: bool = false
+    // Per-kind compact metadata
+    pub level: u8 = 0u8
+    pub is_first: bool = false
+    pub is_last: bool = false
+    pub ordered: bool = false
+    pub ordinal: u64 = 0u64
+    pub task: MdTaskState = MdTaskState.None
+    pub zebra: bool = false
+    pub has_header: bool = false
+    pub has_footer: bool = false
+    pub font_pt: f32 = 13.0
+    pub pad_top: f32 = 0.0
+    pub pad_bottom: f32 = 0.0
+    // Flat payloads (only relevant fields populated per row kind; borrowed zero-copy during draw)
+    pub runs: Vec<MdRun> = []
+    pub text: str = ""
+    pub aux: str = ""
+    pub code_spans: Vec<bloodpad.textmate.TokenSpan> = []
+    pub table_cells: Vec<MdVisualTableCell> = []
+    pub table_aligns: Vec<md.Align> = []
+    pub img_w: f32 = 0.0
+    pub img_h: f32 = 0.0
+    pub img_local: bool = false
+}
+
+/// Cached flat visual-row layout keyed by `(doc_rev, width_bucket, inline_sig)`.
+/// Built lazily on document/width/image changes and reused with ZERO re-wrapping on scroll frames.
+pub struct MdLayoutCache {
+    pub valid: bool = false
+    pub doc_rev: u64 = 18446744073709551615u64
+    pub width_bucket: u64 = 0u64
+    pub content_w: f32 = 0.0
+    pub inline_sig: u64 = 0u64
+    pub doc_truncated: bool = false
+    pub doc_empty: bool = true
+    pub total_h: f32 = 0.0
+    pub build_count: u64 = 0u64
+    pub rows: Vec<MdVisualRow> = []
+}
+
+pub fn MdLayoutCache.empty() -> MdLayoutCache {
+    MdLayoutCache {}
+}
+
+pub fn MdLayoutCache.invalidate(mut cache: MdLayoutCache) {
+    cache.valid = false
+}
+
+pub fn MdLayoutCache.matches(
+    cache: MdLayoutCache,
+    doc_rev: u64,
+    width_bucket: u64,
+    inline_sig: u64,
+) -> bool {
+    cache.valid
+        && cache.doc_rev == doc_rev
+        && cache.width_bucket == width_bucket
+        && cache.inline_sig == inline_sig
+}
+
+/// Finds the half-open slice `[first, end)` of rows intersecting `[vis_lo, vis_hi]` in O(log N).
+pub fn MdLayoutCache.visible_range(cache: MdLayoutCache, vis_lo: f32, vis_hi: f32) -> (u64, u64) {
+    let n = cache.rows.len()
+    if n == 0u64 { return (0u64, 0u64) }
+    // Lower bound: first row whose bottom (`y + h`) > `vis_lo`.
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if cache.rows[mid].y + cache.rows[mid].h <= vis_lo {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let first = if lo < n { lo } else { n - 1u64 }
+    // Upper bound: first row whose top (`y`) >= `vis_hi`.
+    let lo2 = first
+    let hi2 = n
+    while lo2 < hi2 {
+        let mid = lo2 + (hi2 - lo2) / 2u64
+        if cache.rows[mid].y < vis_hi {
+            lo2 = mid + 1u64
+        } else {
+            hi2 = mid
+        }
+    }
+    let end = if lo2 <= first { if first + 1u64 <= n { first + 1u64 } else { n } } else { lo2 }
+    (first, end)
+}
+
+/// Finds the anchor row within `[first, end)` whose vertical span covers `scroll_y` in O(log N).
+pub fn MdLayoutCache.anchor_for_scroll(
+    cache: MdLayoutCache,
+    scroll_y: f32,
+    first: u64,
+    end: u64,
+) -> u64 {
+    if end <= first { return first }
+    let lo = first
+    let hi = end
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if cache.rows[mid].y + cache.rows[mid].h <= scroll_y {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo < end { lo } else { end - 1u64 }
+}
+
+/// Maps a 0-indexed source line to the matching visual scroll `y` offset via O(log N) binary search
+/// with smooth linear interpolation across multi-line blocks.
+pub fn MdLayoutCache.y_for_source_line(cache: MdLayoutCache, line: u64) -> f32 {
+    let n = cache.rows.len()
+    if n == 0u64 || line == 0u64 { return 0.0 }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if cache.rows[mid].src_line < line {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo >= n {
+        return cache.total_h
+    }
+    let cur_ln = cache.rows[lo].src_line
+    let cur_y = cache.rows[lo].y
+    if cur_ln == line || lo == 0u64 {
+        return cur_y
+    }
+    // Interpolate between the start of the previous distinct source line and `cur_y`.
+    let prev_ln = cache.rows[lo - 1u64].src_line
+    let prev_i = lo - 1u64
+    while prev_i > 0u64 && cache.rows[prev_i - 1u64].src_line == prev_ln {
+        prev_i -= 1u64
+    }
+    let prev_y = cache.rows[prev_i].y
+    if cur_ln <= prev_ln { return prev_y }
+    let frac = ((line - prev_ln).to_f64() / (cur_ln - prev_ln).to_f64()).to_f32()
+    prev_y + (cur_y - prev_y) * frac
+}
+
+/// Returns `true` for zero-width Unicode combining marks and format characters.
+priv fn is_zero_width_scalar(cp: u32) -> bool {
+    (cp >= 0x0300u32 && cp <= 0x036Fu32)
+        || (cp >= 0x0483u32 && cp <= 0x0489u32)
+        || cp == 0x0E31u32
+        || (cp >= 0x0E34u32 && cp <= 0x0E3Au32)
+        || (cp >= 0x0E47u32 && cp <= 0x0E4Eu32)
+        || (cp >= 0x1AB0u32 && cp <= 0x1AFFu32)
+        || (cp >= 0x1DC0u32 && cp <= 0x1DFFu32)
+        || (cp >= 0x20D0u32 && cp <= 0x20FFu32)
+        || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32)
+        || (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
+        || (cp >= 0x200Bu32 && cp <= 0x200Du32)
+        || cp == 0xFEFFu32
+        || (cp >= 0xE0020u32 && cp <= 0xE007Fu32)
+}
+
+/// Returns `true` for Unicode Fitzpatrick emoji skin-tone modifiers (`U+1F3FB..=U+1F3FF`).
+priv fn is_emoji_skin_tone(cp: u32) -> bool {
+    cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32
+}
+
+/// Returns `true` for exact Unicode `Emoji_Modifier_Base` scalars that combine with Fitzpatrick skin-tone modifiers.
+priv fn is_emoji_modifier_base(cp: u32) -> bool {
+    if cp < 0x261Du32 { return false }
+    if cp <= 0x270Du32 {
+        return cp == 0x261Du32
+            || cp == 0x26F9u32
+            || (cp >= 0x270Au32 && cp <= 0x270Du32)
+    }
+    if cp < 0x1F385u32 { return false }
+    if cp <= 0x1F3CCu32 {
+        return cp == 0x1F385u32
+            || (cp >= 0x1F3C2u32 && cp <= 0x1F3C4u32)
+            || cp == 0x1F3C7u32
+            || (cp >= 0x1F3CAu32 && cp <= 0x1F3CCu32)
+    }
+    if cp <= 0x1F4AAu32 {
+        return (cp >= 0x1F442u32 && cp <= 0x1F443u32)
+            || (cp >= 0x1F446u32 && cp <= 0x1F450u32)
+            || (cp >= 0x1F466u32 && cp <= 0x1F478u32)
+            || cp == 0x1F47Cu32
+            || (cp >= 0x1F481u32 && cp <= 0x1F483u32)
+            || (cp >= 0x1F485u32 && cp <= 0x1F487u32)
+            || cp == 0x1F48Fu32
+            || cp == 0x1F491u32
+            || cp == 0x1F4AAu32
+    }
+    if cp <= 0x1F596u32 {
+        return (cp >= 0x1F574u32 && cp <= 0x1F575u32)
+            || cp == 0x1F57Au32
+            || cp == 0x1F590u32
+            || (cp >= 0x1F595u32 && cp <= 0x1F596u32)
+    }
+    if cp <= 0x1F6CCu32 {
+        return (cp >= 0x1F645u32 && cp <= 0x1F647u32)
+            || (cp >= 0x1F64Bu32 && cp <= 0x1F64Fu32)
+            || cp == 0x1F6A3u32
+            || (cp >= 0x1F6B4u32 && cp <= 0x1F6B6u32)
+            || cp == 0x1F6C0u32
+            || cp == 0x1F6CCu32
+    }
+    if cp <= 0x1F9DFu32 {
+        return cp == 0x1F90Cu32
+            || cp == 0x1F90Fu32
+            || (cp >= 0x1F918u32 && cp <= 0x1F91Fu32)
+            || cp == 0x1F926u32
+            || (cp >= 0x1F930u32 && cp <= 0x1F939u32)
+            || (cp >= 0x1F93Cu32 && cp <= 0x1F93Eu32)
+            || cp == 0x1F977u32
+            || (cp >= 0x1F9B5u32 && cp <= 0x1F9B6u32)
+            || (cp >= 0x1F9B8u32 && cp <= 0x1F9B9u32)
+            || cp == 0x1F9BBu32
+            || (cp >= 0x1F9CDu32 && cp <= 0x1F9CFu32)
+            || (cp >= 0x1F9D1u32 && cp <= 0x1F9DDu32)
+            || cp == 0x1F9DFu32
+    }
+    (cp >= 0x1FAC3u32 && cp <= 0x1FAC5u32)
+        || (cp >= 0x1FAF0u32 && cp <= 0x1FAF8u32)
+}
+
+/// Returns `true` for SMP and BMP emoji-presentation Unicode scalars (rendered ~1.46em on GPU).
+priv fn is_emoji_scalar(cp: u32) -> bool {
+    if cp >= 0x1F000u32 {
+        return !is_emoji_skin_tone(cp)
+            && !(cp >= 0xE0020u32 && cp <= 0xE007Fu32)
+    }
+    (cp >= 0x231Au32 && cp <= 0x231Bu32)
+        || (cp >= 0x23E9u32 && cp <= 0x23F3u32)
+        || (cp >= 0x23F8u32 && cp <= 0x23FAu32)
+        || (cp >= 0x25FDu32 && cp <= 0x25FEu32)
+        || (cp >= 0x2600u32 && cp <= 0x27BFu32)
+        || (cp >= 0x2B1Bu32 && cp <= 0x2B1Cu32)
+        || cp == 0x2B50u32
+        || cp == 0x2B55u32
+        || cp == 0x3030u32
+        || cp == 0x303Du32
+        || cp == 0x3297u32
+        || cp == 0x3299u32
+}
+
+/// Target base advance (in ems) for emoji-presentation scalars under `style`.
+priv fn emoji_advance_em(style: MdTextStyle) -> f32 {
+    if style is .SansBold { 1.44 * 1.07 } else { 1.44 }
+}
+
+/// Returns `true` for uppercase letters in Latin Extended-A (`0x0100..=0x017F`) and Latin Extended Additional (`0x1E00..=0x1EFF`).
+priv fn is_latin_ext_upper(cp: u32) -> bool {
+    if cp >= 0x0100u32 && cp <= 0x0137u32 { return (cp % 2u32) == 0u32 }
+    if cp >= 0x0139u32 && cp <= 0x0148u32 { return (cp % 2u32) == 1u32 }
+    if cp >= 0x014Au32 && cp <= 0x0178u32 { return (cp % 2u32) == 0u32 }
+    if cp >= 0x0179u32 && cp <= 0x017Eu32 { return (cp % 2u32) == 1u32 }
+    if cp >= 0x1E00u32 && cp <= 0x1EFFu32 { return (cp % 2u32) == 0u32 }
+    false
+}
+
+/// Returns `true` for wide East Asian / CJK / Fullwidth / Emoji Unicode scalars.
+priv fn is_wide_scalar(cp: u32) -> bool {
+    (cp >= 0x1100u32 && cp <= 0x115Fu32)
+        || cp == 0x2329u32
+        || cp == 0x232Au32
+        || (cp >= 0x2E80u32 && cp <= 0x303Eu32)
+        || (cp >= 0x3040u32 && cp <= 0xA4CFu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7A3u32)
+        || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+        || (cp >= 0xFE10u32 && cp <= 0xFE19u32)
+        || (cp >= 0xFE30u32 && cp <= 0xFE6Fu32)
+        || (cp >= 0xFF00u32 && cp <= 0xFF60u32)
+        || (cp >= 0xFFE0u32 && cp <= 0xFFE6u32)
+        || cp >= 0x1F000u32
+}
+
+/// Typography style category for conservative per-scalar width estimation during Markdown layout.
+@derive(Copy, Eq, Hash, Show)
+pub enum MdTextStyle {
+    Sans
+    SansBold
+    Mono
+}
+
+/// Conservative advance-width ratio (in ems) for one Unicode scalar value.
+priv fn scalar_advance_em(cp: u32, style: MdTextStyle) -> f32 {
+    if is_zero_width_scalar(cp) { return 0.0 }
+    if style is .Mono {
+        if cp == 0x09u32 { return 0.64 * 4.0 }
+        if is_emoji_skin_tone(cp) { return 2.45 }
+        if cp == 0xFDFDu32 { return 3.30 }
+        if cp >= 0xFB50u32 && cp <= 0xFDFFu32 { return 2.25 }
+        if cp == 0x2031u32 { return 1.45 }
+        if is_emoji_scalar(cp) { return 1.44 }
+        if is_wide_scalar(cp) { return 1.15 }
+        if cp == 0x2B05u32 || cp == 0x2B06u32 || cp == 0x2B07u32
+            || cp == 0x23CFu32 || cp == 0x24C2u32 { return 1.00 }
+        return 0.64
+    }
+    let base: f32 = if is_emoji_skin_tone(cp) {
+        // Standalone Fitzpatrick skin-tone swatch (when not attached to a preceding emoji base)
+        2.45
+    } else if cp == 0xFDFDu32 {
+        // Arabic ligature Bismillah `﷽`
+        3.30
+    } else if cp >= 0xFB50u32 && cp <= 0xFDFFu32 {
+        // Arabic Presentation Forms-A ligatures (e.g. U+FD6E, U+FDA9, U+FDAB)
+        2.25
+    } else if cp == 0x2031u32 {
+        // Per ten thousand sign `‱`
+        1.45
+    } else if is_emoji_scalar(cp) {
+        1.44
+    } else if (cp >= 0x01C4u32 && cp <= 0x01CCu32)
+        || (cp >= 0x01F1u32 && cp <= 0x01F3u32)
+        || cp == 0x2030u32 || cp == 0x2103u32
+        || cp == 0x2116u32 || cp == 0x2167u32 {
+        // Wide Latin digraphs (Ǆ–ǌ, Ǳ–ǳ) and wide symbols (‰, ℃, №, Ⅷ)
+        1.15
+    } else if is_wide_scalar(cp) {
+        1.06
+    } else if cp == 0x2B05u32 || cp == 0x2B06u32 || cp == 0x2B07u32
+        || cp == 0x23CFu32 || cp == 0x24C2u32 {
+        // Bare text-presentation symbols (`⬅`, `⬆`, `⬇`, `⏏`, `Ⓜ`)
+        1.00
+    } else if cp == 0x20u32 {
+        0.30
+    } else if cp == 0x09u32 {
+        0.30 * 4.0
+    } else if cp == 0x00C6u32 || cp == 0x0152u32 {
+        // Æ, Œ uppercase ligatures
+        1.10
+    } else if cp == 0x00E6u32 || cp == 0x0153u32 {
+        // æ, œ lowercase ligatures
+        0.95
+    } else if cp == 0x57u32 || cp == 0x0174u32 {
+        // W, Ŵ
+        0.96
+    } else if cp == 0x4Du32 || cp == 0x40u32 || cp == 0x25u32 {
+        0.90
+    } else if cp == 0x49u32 {
+        0.36
+    } else if cp >= 0x41u32 && cp <= 0x5Au32 {
+        0.74
+    } else if (cp >= 0x30u32 && cp <= 0x39u32)
+        || cp == 0x23u32 || cp == 0x24u32 || cp == 0x2Bu32
+        || cp == 0x3Cu32 || cp == 0x3Du32 || cp == 0x3Eu32
+        || cp == 0x5Eu32 || cp == 0x7Eu32 {
+        // Uniform conservative width across ASCII digits `0`–`9` (including `'1'`) and wide math/symbol ASCII
+        0.62
+    } else if cp == 0x26u32 {
+        0.72
+    } else if cp == 0x6Du32 {
+        0.88
+    } else if cp == 0x77u32 || cp == 0x0175u32 {
+        0.80
+    } else if cp == 0x69u32 || cp == 0x6Cu32 || cp == 0x6Au32
+        || cp == 0x2Eu32 || cp == 0x2Cu32 || cp == 0x3Au32 || cp == 0x3Bu32
+        || cp == 0x27u32 || cp == 0x21u32 || cp == 0x7Cu32 {
+        0.35
+    } else if cp == 0x66u32 || cp == 0x74u32 || cp == 0x72u32 {
+        0.42
+    } else if cp == 0x2014u32 || cp == 0x2015u32
+        || (cp >= 0x2190u32 && cp <= 0x21FFu32)
+        || (cp >= 0x2500u32 && cp <= 0x25FFu32) {
+        // Em-dash, horizontal bar, arrows, box drawing, geometric shapes
+        0.98
+    } else if cp == 0x00A9u32 || cp == 0x00AEu32
+        || (cp >= 0x00BCu32 && cp <= 0x00BEu32)
+        || cp == 0x2026u32 || cp == 0x2122u32 {
+        // ©, ®, ¼–¾, …, ™
+        0.88
+    } else if (cp >= 0x00C0u32 && cp <= 0x00DEu32 && cp != 0x00D7u32) || is_latin_ext_upper(cp) {
+        // Accented Latin capitals (Latin-1, Latin Extended-A, Latin Extended Additional)
+        0.78
+    } else if (cp >= 0x00E0u32 && cp <= 0x00FFu32 && cp != 0x00F7u32)
+        || (cp >= 0x0100u32 && cp <= 0x017Fu32)
+        || (cp >= 0x1E00u32 && cp <= 0x1EFFu32) {
+        // Accented Latin lowercase
+        0.62
+    } else if (cp >= 0x0386u32 && cp <= 0x03ABu32) || (cp >= 0x1F08u32 && cp <= 0x1FFFu32) {
+        // Greek capitals (basic + monotonic accented + extended Greek)
+        0.86
+    } else if cp == 0x0409u32 || cp == 0x040Au32 {
+        // Wide Cyrillic ligature capitals Љ, Њ
+        1.10
+    } else if cp == 0x0416u32 || cp == 0x0428u32 || cp == 0x0429u32
+        || cp == 0x042Eu32 || cp == 0x0424u32 || cp == 0x041Cu32 || cp == 0x042Bu32 {
+        // Wide Cyrillic capitals Ж, Ш, Щ, Ю, Ф, М, Ы
+        1.02
+    } else if cp >= 0x0400u32 && cp <= 0x042Fu32 {
+        // Other Cyrillic capitals
+        0.80
+    } else if cp == 0x0436u32 || cp == 0x0448u32 || cp == 0x0449u32
+        || cp == 0x044Eu32 || cp == 0x0444u32 || cp == 0x043Cu32 || cp == 0x044Bu32
+        || cp == 0x0459u32 || cp == 0x045Au32 {
+        // Wide Cyrillic lowercase ж, ш, щ, ю, ф, м, ы, љ, њ
+        0.86
+    } else if cp >= 0x0430u32 && cp <= 0x045Fu32 {
+        // Other Cyrillic lowercase
+        0.62
+    } else if cp >= 0x0080u32 {
+        // Conservative default for unclassified non-ASCII scripts
+        0.76
+    } else {
+        0.58
+    }
+    let bold_mul: f32 = if style is .SansBold { 1.07 } else { 1.0 }
+    base * bold_mul
+}
+
+/// Conservative width estimate (in logical points) for one inline text fragment during layout wrapping.
+/// Walks UTF-8 scalar codepoints (not raw bytes) with a 1.05 safety margin so wrapped prose never
+/// triggers unintended secondary wraps inside fixed-height rows.
+pub fn est_layout_text_w(text: str, font_pt: f32, style: MdTextStyle) -> f32 {
+    let n = text.len()
+    let pos: u64 = 0u64
+    let ems: f32 = 0.0
+    let emoji_em = emoji_advance_em(style)
+    let last_em: f32 = 0.0
+    let has_prev = false
+    let prev_can_take_skin_tone = false
+    while pos < n {
+        let dec = std.text.decode_char(text, pos)
+        let step = if dec.len > 0u64 { dec.len } else { 1u64 }
+        let cp: u32 = dec.c
+        if cp == 0xFE0Fu32 {
+            // VS16 emoji presentation selector upgrades the preceding base scalar to full emoji advance.
+            if has_prev && last_em < emoji_em {
+                ems += emoji_em - last_em
+                last_em = emoji_em
+            }
+        } else if is_emoji_skin_tone(cp) {
+            if prev_can_take_skin_tone {
+                // Modifier attaches to the immediately preceding emoji base scalar (zero extra advance).
+                prev_can_take_skin_tone = false
+            } else {
+                // Standalone, post-space, post-letter, or repeated skin-tone swatch renders as a wide glyph.
+                let adv = scalar_advance_em(cp, style)
+                ems += adv
+                last_em = adv
+                has_prev = true
+                prev_can_take_skin_tone = false
+            }
+        } else {
+            let adv = scalar_advance_em(cp, style)
+            ems += adv
+            if !is_zero_width_scalar(cp) {
+                last_em = adv
+                has_prev = true
+                prev_can_take_skin_tone = is_emoji_modifier_base(cp)
+            } else {
+                prev_can_take_skin_tone = false
+            }
+        }
+        pos += step
+    }
+    let safety: f32 = if style is .Mono { 1.04 } else { 1.05 }
+    ems * font_pt * safety
+}
+
+/// Horizontal padding (left = right) inside each Markdown preview table cell.
+/// Tightens from 10pt to 6pt on 5+ column tables so narrow split panes stay legible.
+pub fn md_table_cell_pad_x(col_n: u64) -> f32 {
+    if col_n >= 5u64 { 6.0 } else { 10.0 }
+}
+
+/// Exact inner wrap width for one equal-width GFM table cell inside a table of width `avail_w`.
+/// Mirrors `draw_md_table_cell` border/divider/padding geometry exactly.
+pub fn md_table_cell_wrap_w(avail_w: f32, col_n: u64) -> f32 {
+    if col_n == 0u64 { return 24.0 }
+    let borders_w = (col_n + 1u64).to_f32()
+    let cell_outer_w = if avail_w > borders_w { (avail_w - borders_w) / col_n.to_f32() } else { 24.0 }
+    let pad_x = md_table_cell_pad_x(col_n)
+    let inner_w = cell_outer_w - (pad_x * 2.0) - 2.0
+    if inner_w < 24.0 { 24.0 } else { inner_w }
+}
+
+/// Appends one fragment into a wrapped line's run list, coalescing adjacent runs with identical `(kind, href, safe)`.
+priv fn push_wrapped_run(mut line: Vec<MdRun>, move r: MdRun) {
+    if r.text.is_empty() { return }
+    let n = line.len()
+    if n > 0u64 {
+        let last = n - 1u64
+        if line[last].kind == r.kind && line[last].href == r.href && line[last].safe == r.safe {
+            line[last].text.push(r.text)
+            return
+        }
+    }
+    line.push(move r)
+}
+
+/// Breaks an overlong unbroken token (word, URL, or long inline code span) into bounded chunks that each fit in `cap_w`.
+priv fn push_long_token_chunks(
+    mut lines: Vec<Vec<MdRun>>,
+    mut cur: Vec<MdRun>,
+    mut cur_w: f32,
+    text: str,
+    kind: MdRunKind,
+    href: str,
+    safe: bool,
+    cap_w: f32,
+    font_pt: f32,
+    style: MdTextStyle,
+    pill_extra: f32,
+) {
+    let usable_w = if cap_w > pill_extra + 10.0 { cap_w - pill_extra } else { 10.0 }
+    let safety: f32 = if style is .Mono { 1.04 } else { 1.05 }
+    let scale = font_pt * safety
+    let emoji_em = emoji_advance_em(style)
+    let n = text.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        if cur_w > 0.0 {
+            lines.push(std.mem.replace(mut cur, []))
+            cur_w = 0.0
+        }
+        let e = pos
+        let acc_w: f32 = 0.0
+        let prev_e = pos
+        let prev_w: f32 = 0.0
+        let last_em: f32 = 0.0
+        let has_prev = false
+        let prev_can_take_skin_tone = false
+        let last_sep_e: u64 = 0u64
+        let last_sep_w: f32 = 0.0
+        while e < n {
+            let dec = std.text.decode_char(text, e)
+            let step = if dec.len > 0u64 { dec.len } else { 1u64 }
+            let cp: u32 = dec.c
+            let is_attaching_tone = is_emoji_skin_tone(cp) && prev_can_take_skin_tone
+            let adv_em: f32 = if cp == 0xFE0Fu32 {
+                if has_prev && last_em < emoji_em { emoji_em - last_em } else { 0.0 }
+            } else if is_attaching_tone {
+                0.0
+            } else {
+                scalar_advance_em(cp, style)
+            }
+            let sw = adv_em * scale
+            if e > pos && acc_w + sw > usable_w {
+                if cp == 0xFE0Fu32 {
+                    if prev_e > pos {
+                        // Roll back before the base scalar so `base + U+FE0F` stays atomic on the next chunk.
+                        e = prev_e
+                        acc_w = prev_w
+                        break
+                    }
+                    // Keep a leading `base + U+FE0F` cluster intact even if narrower than one emoji.
+                } else if is_attaching_tone {
+                    // Keep `base + skin_tone` atomic (zero extra advance; breaking would orphan the swatch).
+                } else {
+                    break
+                }
+            }
+            if cp == 0xFE0Fu32 {
+                if has_prev && last_em < emoji_em { last_em = emoji_em }
+            } else if is_attaching_tone {
+                prev_can_take_skin_tone = false
+            } else if !is_zero_width_scalar(cp) {
+                prev_e = e
+                prev_w = acc_w
+                last_em = adv_em
+                has_prev = true
+                prev_can_take_skin_tone = is_emoji_modifier_base(cp)
+            } else {
+                prev_can_take_skin_tone = false
+            }
+            e += step
+            acc_w += sw
+            if acc_w >= usable_w * 0.55 {
+                if cp == 0x2Fu32 || cp == 0x2Eu32 || cp == 0x5Fu32 || cp == 0x2Du32 || cp == 0x3Au32 || cp == 0x2Cu32 || cp == 0x3Bu32 {
+                    last_sep_e = e
+                    last_sep_w = acc_w
+                }
+            }
+        }
+        if e < n && last_sep_e > pos && last_sep_e <= e {
+            e = last_sep_e
+            acc_w = last_sep_w
+        }
+        if e <= pos {
+            let dec = std.text.decode_char(text, pos)
+            let step = if dec.len > 0u64 { dec.len } else { 1u64 }
+            e = if pos + step <= n { pos + step } else { n }
+            let chunk_v0: view str = text[pos..e]
+            acc_w = est_layout_text_w(chunk_v0.to_owned(), font_pt, style)
+        }
+        let chunk_v: view str = text[pos..e]
+        let chunk = chunk_v.to_owned()
+        push_wrapped_run(mut cur, move MdRun {
+            text: move chunk
+            kind
+            href: href.clone()
+            safe
+        })
+        cur_w = acc_w + pill_extra
+        pos = e
+    }
+}
+
+/// Pre-wraps ANY sequence of styled `MdRun`s (including giant single-run `.Plain` blocks and long unbroken tokens)
+/// into strictly bounded single-line `Vec<Vec<MdRun>>` rows so no `v.text` widget ever receives an unbounded string.
+pub fn wrap_md_runs_bounded(
+    runs: [MdRun],
+    max_w: f32,
+    font_pt: f32,
+    is_heading: bool,
+    min_wrap_w: f32 = 120.0,
+) -> Vec<Vec<MdRun>> {
+    let floor_w = if min_wrap_w < 16.0 { 16.0 } else { min_wrap_w }
+    let cap_w = if max_w < floor_w { floor_w } else { max_w }
+    let lines: Vec<Vec<MdRun>> = []
+    let cur: Vec<MdRun> = []
+    let cur_w: f32 = 0.0
+
+    for ri in 0u64..runs.len() {
+        if runs[ri].text.is_empty() { continue }
+        let kind = runs[ri].kind
+        let safe = runs[ri].safe
+        let is_pill = (kind is .Code) || (kind is .ImageAlt)
+        let text_style: MdTextStyle = if is_heading || (kind is .Strong) || (kind is .StrongEm) || (kind is .Link) {
+            .SansBold
+        } else {
+            .Sans
+        }
+
+        if is_pill {
+            let pill_pt = if kind is .ImageAlt {
+                11.0
+            } else if font_pt > 2.0 {
+                font_pt - 1.0
+            } else {
+                10.5
+            }
+            let pill_extra: f32 = if kind is .ImageAlt { 30.0 } else { 14.0 }
+            let pw = est_layout_text_w(runs[ri].text, pill_pt, .Mono) + pill_extra
+            if pw > cap_w {
+                push_long_token_chunks(
+                    mut lines,
+                    mut cur,
+                    mut cur_w,
+                    runs[ri].text,
+                    kind,
+                    runs[ri].href,
+                    safe,
+                    cap_w,
+                    pill_pt,
+                    .Mono,
+                    pill_extra,
+                )
+            } else {
+                if cur_w > 0.0 && cur_w + pw > cap_w {
+                    lines.push(std.mem.replace(mut cur, []))
+                    cur_w = 0.0
+                }
+                push_wrapped_run(mut cur, move MdRun {
+                    text: runs[ri].text.clone()
+                    kind
+                    href: runs[ri].href.clone()
+                    safe
+                })
+                cur_w += pw
+            }
+            continue
+        }
+
+        let link_pad_extra: f32 = if kind is .Link { 4.5 } else { 0.0 }
+        let n = runs[ri].text.len()
+        let pos: u64 = 0u64
+        let added_link_pad = false
+        while pos < n {
+            let b = runs[ri].text.byte(pos)
+            if b == '\n' {
+                lines.push(std.mem.replace(mut cur, []))
+                cur_w = 0.0
+                added_link_pad = false
+                pos += 1u64
+                continue
+            }
+            let start = pos
+            while pos < n && runs[ri].text.byte(pos) != ' ' && runs[ri].text.byte(pos) != '\n' {
+                pos += 1u64
+            }
+            while pos < n && runs[ri].text.byte(pos) == ' ' {
+                pos += 1u64
+            }
+            let safe_s = runs[ri].text.floor_char_boundary(start)
+            let safe_e = runs[ri].text.floor_char_boundary(pos)
+            if safe_e <= safe_s {
+                let dec = std.text.decode_char(runs[ri].text, pos)
+                let step = if dec.len > 0u64 { dec.len } else { 1u64 }
+                pos = if pos + step <= n { pos + step } else { n }
+                continue
+            }
+            let word_v: view str = runs[ri].text[safe_s..safe_e]
+            let word = word_v.to_owned()
+            let extra = if !added_link_pad { link_pad_extra } else { 0.0 }
+            let ww = est_layout_text_w(word, font_pt, text_style) + extra
+            if ww > cap_w {
+                let trimmed = word.trim_start()
+                if !trimmed.is_empty() {
+                    push_long_token_chunks(
+                        mut lines,
+                        mut cur,
+                        mut cur_w,
+                        trimmed,
+                        kind,
+                        runs[ri].href,
+                        safe,
+                        cap_w,
+                        font_pt,
+                        text_style,
+                        link_pad_extra,
+                    )
+                    added_link_pad = true
+                }
+            } else if cur_w > 0.0 && cur_w + ww > cap_w {
+                lines.push(std.mem.replace(mut cur, []))
+                cur_w = 0.0
+                let trimmed = word.trim_start()
+                if !trimmed.is_empty() {
+                    let tw = est_layout_text_w(trimmed, font_pt, text_style) + link_pad_extra
+                    push_wrapped_run(mut cur, move MdRun {
+                        text: move trimmed
+                        kind
+                        href: runs[ri].href.clone()
+                        safe
+                    })
+                    cur_w += tw
+                    added_link_pad = true
+                }
+            } else {
+                push_wrapped_run(mut cur, move MdRun {
+                    text: move word
+                    kind
+                    href: runs[ri].href.clone()
+                    safe
+                })
+                cur_w += ww
+                added_link_pad = true
+            }
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(move cur)
+    }
+    lines
+}
+
+priv fn line_has_inline_pill(line: [MdRun]) -> bool {
+    for i in 0u64..line.len() {
+        if (line[i].kind is .Code) || (line[i].kind is .ImageAlt) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lookup_inline_dim(dims: [MdInlineDim], dest: str) -> (u32, u32) {
+    for i in 0u64..dims.len() {
+        if dims[i].dest == dest {
+            return (dims[i].w, dims[i].h)
+        }
+    }
+    (0u32, 0u32)
+}
+
+priv fn push_visual_row(mut rows: Vec<MdVisualRow>, mut cur_y: f32, move r: MdVisualRow) {
+    r.y = cur_y
+    cur_y += r.h
+    rows.push(move r)
+}
+
+/// Flattens one `MdBlock` into fixed-height `MdVisualRow`s appended to `rows`.
+priv fn flatten_md_block(
+    mut rows: Vec<MdVisualRow>,
+    mut cur_y: f32,
+    blk: MdBlock,
+    avail_w: f32,
+    quote_depth: u8,
+    inline_dims: [MdInlineDim],
+    nest_depth: u64 = 0u64,
+) {
+    if nest_depth > MAX_FLATTEN_DEPTH { return }
+    let blk_gap: f32 = if quote_depth > 0u8 { 6.0 } else { 11.0 }
+    match blk {
+        .Heading { level, src_line, runs, .. } => {
+            let hpt: f32 = if level <= 1u64 {
+                21.0
+            } else if level == 2u64 {
+                17.0
+            } else if level == 3u64 {
+                14.5
+            } else if level == 4u64 {
+                13.5
+            } else {
+                12.5
+            }
+            let wrapped = wrap_md_runs_bounded(runs.view_of(), avail_w, hpt, true)
+            let wn = wrapped.len()
+            if wn == 0u64 { return }
+            let lvl_u8 = if level > 6u64 { 6u8 } else { level.to_u8() }
+            let rev_lines: Vec<Vec<MdRun>> = []
+            while !wrapped.is_empty() {
+                let ln = wrapped.pop() catch { NotFound => break }
+                rev_lines.push(move ln)
+            }
+            let li: u64 = 0u64
+            while !rev_lines.is_empty() {
+                let line_runs = rev_lines.pop() catch { NotFound => break }
+                let is_first = li == 0u64
+                let is_last = li + 1u64 == wn
+                let has_pill = line_has_inline_pill(line_runs.view_of())
+                let line_h = hpt * 1.38 + (if has_pill { 3.0 } else { 0.0 })
+                let pt: f32 = if is_first {
+                    if level <= 1u64 { 4.0 } else if level == 2u64 { 10.0 } else { 6.0 }
+                } else {
+                    0.0
+                }
+                let pb: f32 = if is_last {
+                    if level <= 2u64 { 7.0 + blk_gap } else { 2.0 + blk_gap }
+                } else {
+                    2.0
+                }
+                push_visual_row(mut rows, mut cur_y, move MdVisualRow {
+                    kind: .HeadingLine
+                    y: 0.0
+                    h: pt + line_h + pb
+                    src_line
+                    quote_depth
+                    level: lvl_u8
+                    is_first
+                    is_last
+                    font_pt: hpt
+                    pad_top: pt
+                    pad_bottom: pb
+                    runs: move line_runs
+                })
+                li += 1u64
+            }
+        }
+        .Paragraph { src_line, runs, .. } => {
+            let p_w = if avail_w > 4.0 { avail_w - 4.0 } else { 120.0 }
+            let wrapped = wrap_md_runs_bounded(runs.view_of(), p_w, 13.0, false)
+            let wn = wrapped.len()
+            if wn == 0u64 { return }
+            let rev_lines: Vec<Vec<MdRun>> = []
+            while !wrapped.is_empty() {
+                let ln = wrapped.pop() catch { NotFound => break }
+                rev_lines.push(move ln)
+            }
+            let li: u64 = 0u64
+            while !rev_lines.is_empty() {
+                let line_runs = rev_lines.pop() catch { NotFound => break }
+                let is_first = li == 0u64
+                let is_last = li + 1u64 == wn
+                let has_pill = line_has_inline_pill(line_runs.view_of())
+                let line_h: f32 = if has_pill { 23.0 } else { 20.0 }
+                let pt: f32 = if is_first { 1.0 } else { 0.0 }
+                let pb: f32 = if is_last { blk_gap } else { 2.0 }
+                push_visual_row(mut rows, mut cur_y, move MdVisualRow {
+                    kind: .ParagraphLine
+                    y: 0.0
+                    h: pt + line_h + pb
+                    src_line
+                    quote_depth
+                    is_first
+                    is_last
+                    font_pt: 13.0
+                    pad_top: pt
+                    pad_bottom: pb
+                    runs: move line_runs
+                })
+                li += 1u64
+            }
+        }
+        .ListItem { depth, ordered, ordinal, task, tight, runs, src_line, .. } => {
+            let indent: f32 = if depth > 1u64 { ((depth - 1u64).to_f32()) * 18.0 } else { 0.0 }
+            let item_w = if avail_w > indent + 38.0 { avail_w - indent - 38.0 } else { 120.0 }
+            let wrapped = wrap_md_runs_bounded(runs.view_of(), item_w, 13.0, false)
+            let wn = wrapped.len()
+            let d_u8 = if depth > 8u64 { 8u8 } else { depth.to_u8() }
+            if wn == 0u64 {
+                push_visual_row(mut rows, mut cur_y, move MdVisualRow {
+                    kind: .ListItemLine
+                    y: 0.0
+                    h: 22.0 + (if tight { 4.0 } else { 8.0 })
+                    src_line
+                    quote_depth
+                    level: d_u8
+                    is_first: true
+                    is_last: true
+                    ordered
+                    ordinal
+                    task
+                    font_pt: 13.0
+                    pad_top: 1.0
+                    pad_bottom: if tight { 4.0 } else { 8.0 }
+                })
+                return
+            }
+            let rev_lines: Vec<Vec<MdRun>> = []
+            while !wrapped.is_empty() {
+                let ln = wrapped.pop() catch { NotFound => break }
+                rev_lines.push(move ln)
+            }
+            let li: u64 = 0u64
+            while !rev_lines.is_empty() {
+                let line_runs = rev_lines.pop() catch { NotFound => break }
+                let is_first = li == 0u64
+                let is_last = li + 1u64 == wn
+                let has_pill = line_has_inline_pill(line_runs.view_of())
+                let line_h: f32 = if has_pill { 23.0 } else { 20.0 }
+                let pt: f32 = if is_first { 1.0 } else { 0.0 }
+                let pb: f32 = if is_last {
+                    if tight { 4.0 } else { 8.0 }
+                } else {
+                    2.0
+                }
+                push_visual_row(mut rows, mut cur_y, move MdVisualRow {
+                    kind: .ListItemLine
+                    y: 0.0
+                    h: pt + line_h + pb
+                    src_line
+                    quote_depth
+                    level: d_u8
+                    is_first
+                    is_last
+                    ordered
+                    ordinal
+                    task
+                    font_pt: 13.0
+                    pad_top: pt
+                    pad_bottom: pb
+                    runs: move line_runs
+                })
+                li += 1u64
+            }
+        }
+        .CodeBlock { lang, hl_lines, total_lines, src_line, .. } => {
+            let lim = if hl_lines.len() > 80u64 { 80u64 } else { hl_lines.len() }
+            let eff_total = if total_lines > hl_lines.len() { total_lines } else { hl_lines.len() }
+            let code_trunc = eff_total > lim
+            let show_hdr = !lang.is_empty() || code_trunc
+            if show_hdr {
+                let hdr_lang = if lang.is_empty() { "CODE" } else { lang.upper() }
+                let lns_lbl = if code_trunc { "${lim} / ${eff_total} ln" } else { "${eff_total} ln" }
+                push_visual_row(mut rows, mut cur_y, move MdVisualRow {
+                    kind: .CodeHeader
+                    y: 0.0
+                    h: 27.0
+                    src_line
+                    quote_depth
+                    is_first: true
+                    is_last: lim == 0u64 && !code_trunc
+                    has_header: true
+                    has_footer: code_trunc
+                    text: move hdr_lang
+                    aux: move lns_lbl
+                })
+            }
+            let emit_lim = if lim == 0u64 { 1u64 } else { lim }
+            for li in 0u64..emit_lim {
+                let is_first = li == 0u64
+                let is_last = li + 1u64 == emit_lim
+                let pt: f32 = if is_first { 8.0 } else { 0.0 }
+                let inner_pb: f32 = if is_last { 8.0 } else { 0.0 }
+                let outer_pb: f32 = if is_last && !code_trunc { blk_gap } else { 0.0 }
+                let line_txt = if li < hl_lines.len() {
+                    let raw = hl_lines[li].text.clone()
+                    if raw.len() > MAX_PREVIEW_CODE_LINE_BYTES {
+                        let cut = raw.floor_char_boundary(MAX_PREVIEW_CODE_LINE_BYTES)
+                        let sv: view str = raw[0u64..cut]
+                        "${sv.to_owned()}…"
+                    } else {
+                        move raw
+                    }
+                } else {
+                    ""
+                }
+                let spans: Vec<bloodpad.textmate.TokenSpan> = if li < hl_lines.len() {
+                    hl_lines[li].spans.clone()
+                } else {
+                    []
+                }
+                push_visual_row(mut rows, mut cur_y, move MdVisualRow {
+                    kind: .CodeLine
+                    y: 0.0
+                    h: pt + 19.0 + inner_pb + outer_pb
+                    src_line: src_line + li
+                    quote_depth
+                    is_first
+                    is_last
+                    has_header: show_hdr
+                    has_footer: code_trunc
+                    pad_top: pt
+                    pad_bottom: outer_pb
+                    text: move line_txt
+                    code_spans: move spans
+                })
+            }
+            if code_trunc {
+                push_visual_row(mut rows, mut cur_y, move MdVisualRow {
+                    kind: .CodeTruncated
+                    y: 0.0
+                    h: 25.0 + blk_gap
+                    src_line: src_line + lim
+                    quote_depth
+                    is_last: true
+                    has_header: show_hdr
+                    has_footer: true
+                    pad_bottom: blk_gap
+                    text: "… ${eff_total - lim} more line(s) truncated in preview"
+                })
+            }
+        }
+        .BlockQuote { blocks, .. } => {
+            let next_d: u8 = if quote_depth >= 4u8 { 4u8 } else { quote_depth + 1u8 }
+            // Match `draw_md_visual_row` blockquote horizontal overhead:
+            // level 1 adds 3.5pt accent bar + 10pt gap + 12pt right pad (~26pt);
+            // each nested level adds one 3.0pt bar + 10pt gap (13pt).
+            let inset_delta: f32 = if quote_depth == 0u8 { 26.0 } else { 13.0 }
+            let inner_w = if avail_w > inset_delta + 120.0 { avail_w - inset_delta } else { 120.0 }
+            let start_idx = rows.len()
+            if nest_depth < MAX_FLATTEN_DEPTH {
+                for bi in 0u64..blocks.len() {
+                    flatten_md_block(mut rows, mut cur_y, blocks[bi], inner_w, next_d, inline_dims, nest_depth + 1u64)
+                }
+            }
+            let end_idx = rows.len()
+            if quote_depth == 0u8 && end_idx > start_idx {
+                // Apply top/bottom card border + padding ONCE at the outermost blockquote boundary
+                // (prevents nested blockquotes from double-counting top/bottom padding height).
+                rows[start_idx].quote_first = true
+                rows[start_idx].h += 9.0
+                let last_i = end_idx - 1u64
+                rows[last_i].quote_last = true
+                rows[last_i].h += 12.0
+                let acc_y = rows[start_idx].y
+                for ri in start_idx..end_idx {
+                    rows[ri].y = acc_y
+                    acc_y += rows[ri].h
+                }
+                cur_y = acc_y
+            }
+        }
+        .Table { headers, aligns, rows: trows, total_rows, src_line, .. } => {
+            let col_n = headers.len()
+            if col_n == 0u64 { return }
+            let wrap_w = md_table_cell_wrap_w(avail_w, col_n)
+            let row_lim = if trows.len() > 64u64 { 64u64 } else { trows.len() }
+            let eff_rows = if total_rows > trows.len() { total_rows } else { trows.len() }
+            let has_trunc = eff_rows > row_lim
+
+            // Header row
+            let hcells: Vec<MdVisualTableCell> = Vec.with_capacity(col_n)
+            let h_max_h: f32 = 19.0
+            for ci in 0u64..col_n {
+                let wl = wrap_md_runs_bounded(headers[ci].runs.view_of(), wrap_w, 12.0, true, 24.0)
+                let cell_h: f32 = 0.0
+                for li in 0u64..wl.len() {
+                    if li > 0u64 { cell_h += 2.0 }
+                    cell_h += if line_has_inline_pill(wl[li].view_of()) { 22.0 } else { 19.0 }
+                }
+                if cell_h > h_max_h { h_max_h = cell_h }
+                hcells.push(MdVisualTableCell { lines: move wl })
+            }
+            let h_is_only = row_lim == 0u64 && !has_trunc
+            let hdr_pb: f32 = if h_is_only { blk_gap } else { 0.0 }
+            let hdr_h = h_max_h + 18.0 + hdr_pb
+            push_visual_row(mut rows, mut cur_y, move MdVisualRow {
+                kind: .TableHeader
+                y: 0.0
+                h: hdr_h
+                src_line
+                quote_depth
+                is_first: true
+                is_last: h_is_only
+                has_footer: has_trunc
+                pad_bottom: hdr_pb
+                table_cells: move hcells
+                table_aligns: aligns.clone()
+            })
+
+            // Body rows
+            for ri in 0u64..row_lim {
+                let bcells: Vec<MdVisualTableCell> = Vec.with_capacity(col_n)
+                let r_max_h: f32 = 19.0
+                for ci in 0u64..col_n {
+                    if ci < trows[ri].len() {
+                        let wl = wrap_md_runs_bounded(trows[ri][ci].runs.view_of(), wrap_w, 12.0, false, 24.0)
+                        let cell_h: f32 = 0.0
+                        for li in 0u64..wl.len() {
+                            if li > 0u64 { cell_h += 2.0 }
+                            cell_h += if line_has_inline_pill(wl[li].view_of()) { 22.0 } else { 19.0 }
+                        }
+                        if cell_h > r_max_h { r_max_h = cell_h }
+                        bcells.push(MdVisualTableCell { lines: move wl })
+                    } else {
+                        bcells.push(MdVisualTableCell { lines: [] })
+                    }
+                }
+                let is_last = ri + 1u64 == row_lim
+                let r_pb: f32 = if is_last && !has_trunc { blk_gap } else { 0.0 }
+                let row_h = r_max_h + 16.0 + r_pb
+                push_visual_row(mut rows, mut cur_y, move MdVisualRow {
+                    kind: .TableRow
+                    y: 0.0
+                    h: row_h
+                    src_line: src_line + 2u64 + ri
+                    quote_depth
+                    is_first: ri == 0u64
+                    is_last
+                    zebra: (ri % 2u64) == 1u64
+                    has_footer: has_trunc
+                    pad_bottom: r_pb
+                    table_cells: move bcells
+                    table_aligns: aligns.clone()
+                })
+            }
+
+            if has_trunc {
+                push_visual_row(mut rows, mut cur_y, move MdVisualRow {
+                    kind: .TableTruncated
+                    y: 0.0
+                    h: 26.0 + blk_gap
+                    src_line: src_line + 2u64 + row_lim
+                    quote_depth
+                    is_last: true
+                    has_footer: true
+                    pad_bottom: blk_gap
+                    text: "Showing first ${row_lim} of ${eff_rows} rows in preview"
+                })
+            }
+        }
+        .HorizontalRule { src_line, .. } => {
+            push_visual_row(mut rows, mut cur_y, move MdVisualRow {
+                kind: .HorizontalRule
+                y: 0.0
+                h: 13.0 + blk_gap
+                src_line
+                quote_depth
+                pad_bottom: blk_gap
+            })
+        }
+        .ImageBlock { alt, dest, title, src_line, .. } => {
+            let cap_lbl = if !alt.is_empty() {
+                alt.clone()
+            } else if !title.is_empty() {
+                title.clone()
+            } else {
+                dest.clone()
+            }
+            let is_local = is_safe_relative_local_image(dest)
+            let img_w: f32 = 0.0
+            let img_h: f32 = 0.0
+            if is_local {
+                let (iw, ih) = lookup_inline_dim(inline_dims, dest)
+                if iw > 0u32 && ih > 0u32 {
+                    let max_iw = if avail_w > 48.0 { avail_w - 36.0 } else { 220.0 }
+                    let max_ih: f32 = 340.0
+                    let sw = iw.to_f32()
+                    let sh = ih.to_f32()
+                    let sc_w = if sw > max_iw { max_iw / sw } else { 1.0 }
+                    let sc_h = if sh > max_ih { max_ih / sh } else { 1.0 }
+                    let sc = if sc_w < sc_h { sc_w } else { sc_h }
+                    img_w = sw * sc
+                    img_h = sh * sc
+                }
+            }
+            let body_h: f32 = if img_h > 0.0 { img_h } else { 22.0 }
+            let cap_h: f32 = if !cap_lbl.is_empty() { 22.0 } else { 0.0 }
+            let total_card_h = 24.0 + body_h + cap_h + blk_gap
+            push_visual_row(mut rows, mut cur_y, move MdVisualRow {
+                kind: .ImageCard
+                y: 0.0
+                h: total_card_h
+                src_line
+                quote_depth
+                pad_bottom: blk_gap
+                text: dest.clone()
+                aux: move cap_lbl
+                img_w
+                img_h
+                img_local: is_local
+            })
+        }
+        .RawHtmlNotice { preview, src_line, .. } => {
+            push_visual_row(mut rows, mut cur_y, move MdVisualRow {
+                kind: .RawHtmlNotice
+                y: 0.0
+                h: 28.0 + blk_gap
+                src_line
+                quote_depth
+                pad_bottom: blk_gap
+                text: preview.clone()
+            })
+        }
+    }
+}
+
+/// Builds a flat, fixed-height `MdLayoutCache` from a parsed `MdDoc` at width `content_w`.
+pub fn build_md_layout(
+    doc: MdDoc,
+    content_w: f32,
+    width_bucket: u64,
+    inline_sig: u64,
+    inline_dims: [MdInlineDim],
+    prev_builds: u64,
+) -> MdLayoutCache {
+    let eff_w = if content_w < 160.0 { 160.0 } else { content_w }
+    let rows: Vec<MdVisualRow> = Vec.with_capacity(doc.blocks.len() * 2u64 + 4u64)
+    let cur_y: f32 = 0.0
+
+    // Top reading margin
+    push_visual_row(mut rows, mut cur_y, move MdVisualRow {
+        kind: .Spacer
+        y: 0.0
+        h: 18.0
+        src_line: 0u64
+    })
+
+    let lim = if doc.blocks.len() > MAX_PREVIEW_MD_BLOCKS { MAX_PREVIEW_MD_BLOCKS } else { doc.blocks.len() }
+    for bi in 0u64..lim {
+        flatten_md_block(mut rows, mut cur_y, doc.blocks[bi], eff_w, 0u8, inline_dims)
+    }
+
+    if doc.blocks.len() > lim {
+        let last_ln = if rows.len() > 0u64 { rows[rows.len() - 1u64].src_line } else { 0u64 }
+        push_visual_row(mut rows, mut cur_y, move MdVisualRow {
+            kind: .BlocksTruncated
+            y: 0.0
+            h: 44.0
+            src_line: last_ln
+            pad_bottom: 10.0
+            text: "Showing first ${lim} of ${doc.blocks.len()} blocks in preview"
+        })
+    }
+
+    // Bottom reading margin
+    let end_ln = if rows.len() > 0u64 { rows[rows.len() - 1u64].src_line } else { 0u64 }
+    push_visual_row(mut rows, mut cur_y, move MdVisualRow {
+        kind: .Spacer
+        y: 0.0
+        h: 24.0
+        src_line: end_ln
+    })
+
+    MdLayoutCache {
+        valid: true
+        doc_rev: doc.rev
+        width_bucket
+        content_w: eff_w
+        inline_sig
+        doc_truncated: doc.truncated
+        doc_empty: doc.blocks.is_empty()
+        total_h: cur_y
+        build_count: prev_builds + 1u64
+        rows: move rows
     }
 }
