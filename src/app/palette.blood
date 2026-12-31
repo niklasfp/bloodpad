@@ -96,6 +96,9 @@ pub fn filter_palette_commands(
     push_pal(mut all, "File", "Open File…", "${mk}O", false, .RequestOpenFile)
     push_pal(mut all, "File", "Quick Open File…", "${mk}P", false, .OpenQuickOpen)
     push_pal(mut all, "File", "Open Folder as Workspace…", "", false, .RequestOpenWorkspaceFolder)
+    if !s.workspace.root_path.is_empty() {
+        push_pal(mut all, "File", "Workspace: Close Folder", "", false, .CloseWorkspace)
+    }
     if has_doc {
         if can_save { push_pal(mut all, "File", "Save", "${mk}S", false, .RequestSave) }
         if is_text_doc { push_pal(mut all, "File", "Save As…", "${sh_k}${mk}S", false, .RequestSaveAs) }
@@ -242,7 +245,6 @@ pub fn filter_palette_commands(
         push_pal(mut all, "View", "Workspace: Refresh Folder Tree", "", false, .RequestRefreshWorkspace)
         push_pal(mut all, "View", "Workspace: Collapse All Folders", "", false, .WorkspaceCollapseAll)
         push_pal(mut all, "View", "Workspace: Search in Workspace Folder", "", false, .WorkspaceSearchInFolder)
-        push_pal(mut all, "View", "Workspace: Close Folder", "", false, .CloseWorkspace)
     }
     if s.macro_recording || can_edit_mem {
         push_pal(mut all, "Macro", if s.macro_recording { "Stop Recording Macro (Lua)" } else { "Start Recording Macro (Lua)" }, "${sh_k}${mk}R", s.macro_recording, .ToggleMacroRecording)

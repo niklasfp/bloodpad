@@ -367,6 +367,7 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     bp_add_item(file_menu, "Open\xe2\x80\xa6", "o", BP_MOD_COMMAND, 11u);
     bp_add_item(file_menu, "Quick Open\xe2\x80\xa6", "p", BP_MOD_COMMAND, 182u);
     bp_add_item(file_menu, "Open Folder as Workspace\xe2\x80\xa6", "", 0UL, 171u);
+    bp_add_item(file_menu, "Close Workspace", "", 0UL, 181u);
     id recent_menu = bp_make_menu("Open Recent");
     g_recent_menu = recent_menu;
     {
@@ -509,7 +510,6 @@ uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
     bp_add_sep(view_menu);
     bp_add_item(view_menu, "Workspace Sidebar", "b", BP_MOD_COMMAND, 180u);
     bp_add_item(view_menu, "Symbol Outline", "o", BP_MOD_COMMAND | BP_MOD_SHIFT, 179u);
-    bp_add_item(view_menu, "Close Workspace", "", 0UL, 181u);
     bp_add_sep(view_menu);
     bp_add_item(view_menu, "Word Wrap", "z", BP_MOD_OPTION, 80u);
     bp_add_item(view_menu, "Show Whitespace & EOL", "", 0UL, 81u);

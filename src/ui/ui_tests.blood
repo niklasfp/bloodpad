@@ -291,7 +291,18 @@ test "Menu context enablement (Home 0-tab, untitled, file-backed, Read-Only, fol
     assert bloodpad.gui.is_menu_tag_enabled(home_st, 100u32) // Theme
     assert bloodpad.gui.is_menu_tag_enabled(home_st, 148u32) // Find in Files
     assert bloodpad.gui.is_menu_tag_enabled(home_st, 171u32) // Open Folder as Workspace
+    assert !bloodpad.gui.is_menu_tag_enabled(home_st, 181u32) // Close Workspace disabled without workspace
     assert bloodpad.gui.is_menu_tag_enabled(home_st, 180u32) // Workspace Sidebar
+    assert bloodpad.state.filter_palette_commands(home_st, "Workspace: Close Folder").is_empty()
+
+    let ws_st = bloodpad.state.initial_state()
+    ws_st.workspace.open = true
+    ws_st.workspace.root_path = "/tmp/sample-ws"
+    assert bloodpad.gui.is_menu_tag_enabled(ws_st, 181u32) // Close Workspace enabled with workspace
+    assert bloodpad.gui.map_macos_menu_cmd(181u32, ws_st) is .Some(.CloseWorkspace)
+    let ws_close_pal = bloodpad.state.filter_palette_commands(ws_st, "Workspace: Close Folder")
+    assert ws_close_pal.len() == 1u64
+    assert ws_close_pal[0].category == "File"
     assert bloodpad.gui.is_menu_tag_enabled(home_st, 182u32) // Quick Open (works on 0-tab Home)
     assert bloodpad.gui.map_macos_menu_cmd(182u32, home_st) is .Some(.OpenQuickOpen)
     assert !bloodpad.gui.is_menu_tag_enabled(home_st, 13u32) // Save disabled
