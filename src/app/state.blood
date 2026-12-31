@@ -410,7 +410,7 @@ pub fn editor_max_scroll_line(s: bloodpad.model.EditorState, idx: u64) -> u64 {
 
 /// Computes the target Markdown preview `scroll_y` for a given editor top `sln`, combining
 /// exact source-line alignment throughout the document body with a smooth monotonic bottom-tail
-/// ramp whenever the final viewport of source lines expands taller than `viewport_h` in preview.
+/// ramp when `scroll_past_end` is disabled and the final viewport expands taller than `viewport_h`.
 pub fn md_preview_y_for_editor_scroll(
     s: bloodpad.model.EditorState,
     idx: u64,
@@ -424,7 +424,7 @@ pub fn md_preview_y_for_editor_scroll(
     let raw_y = s.tabs[idx].preview.md_layout.y_for_source_line(sln)
     let max_ed = editor_max_scroll_line(s, idx)
     let target_y = raw_y
-    if max_ed > 0u64 {
+    if !s.settings.scroll_past_end && max_ed > 0u64 {
         let y_at_max = s.tabs[idx].preview.md_layout.y_for_source_line(max_ed)
         if y_at_max < max_y {
             let vp_rows = if s.viewport_rows > 0u64 { s.viewport_rows } else { 1u64 }
@@ -464,9 +464,9 @@ pub fn sync_editor_scroll_from_md_preview(
     let max_ed = editor_max_scroll_line(s, idx)
     let target_ln: u64 = if max_ed == 0u64 || y <= 0.0 {
         0u64
-    } else if max_y > 0.0 && y >= max_y - 0.5 {
+    } else if !s.settings.scroll_past_end && max_y > 0.0 && y >= max_y - 0.5 {
         max_ed
-    } else {
+    } else if !s.settings.scroll_past_end {
         let y_at_max = s.tabs[idx].preview.md_layout.y_for_source_line(max_ed)
         let vp_rows = if s.viewport_rows > 0u64 { s.viewport_rows } else { 1u64 }
         let tail_lines = if max_ed < vp_rows { max_ed } else { vp_rows }
@@ -489,6 +489,9 @@ pub fn sync_editor_scroll_from_md_preview(
             let mapped = s.tabs[idx].preview.md_layout.source_line_for_y(y)
             if mapped > max_ed { max_ed } else { mapped }
         }
+    } else {
+        let mapped = s.tabs[idx].preview.md_layout.source_line_for_y(y)
+        if mapped > max_ed { max_ed } else { mapped }
     }
 
     if !s.tabs[idx].fold_hidden.is_empty() && bloodpad.folding.is_line_hidden(target_ln, s.tabs[idx].fold_hidden.view_of()) {

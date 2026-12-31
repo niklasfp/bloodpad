@@ -804,3 +804,51 @@ test "emoji and VS16 width estimator conservatively sizes SMP, BMP emoji, skin t
     }
     assert rebuilt_non_base.to_str()? == non_base_tone_tok
 }
+
+test "200 KiB multi-chunk Markdown with 100 KiB single line and bookmark replay keeps exact src_line mapping" {
+    // Reproduces a ~200 KiB, ~200-line AGENTS.md with both a >64 KiB forward-ref bookmark replay
+    // AND a giant single-line paragraph (>100 KiB) crossing multiple 64 KiB streaming chunks.
+    let src = std.bytes.Bytes.with_capacity(220_000u64)
+    src.push_str("# Top Heading\n\nSee [late ref][final-link] for details.\n\n")
+    // Line 4..63: 30 short sections before the 64 KiB boundary
+    for i in 0u64..30u64 {
+        src.push_str("## Pre Section ${i}\n- Bullet item ${i} with normal prose text.\n")
+    }
+    // Line 64: giant ~200 KiB single line (crosses 3+ chunk boundaries with zero newlines)
+    src.push_str("- **Mega line:** ")
+    for _ in 0u64..3500u64 {
+        src.push_str("alpha beta gamma delta epsilon zeta eta theta iota kappa ")
+    }
+    src.push_str("\n\n")
+    // Line 66: exact heading right after the giant ~200 KiB line
+    let target_heading_line: u64 = 66u64
+    src.push_str("## After Giant Line\n\n- First bullet after giant line.\n\n")
+    // More sections up to ~200 lines
+    for i in 0u64..60u64 {
+        src.push_str("## Post Section ${i}\n- Post bullet ${i} with details.\n")
+    }
+    src.push_str("\n[final-link]: https://example.com/final\n")
+
+    let full = src.to_str()?
+    assert full.len() > 200_000u64
+    let buf = bloodpad.buffer.TextBuffer.from_str(full)
+    let gs = bloodpad.textmate.builtin_grammars()
+    let doc = bloodpad.preview.parse_markdown_doc(buf, gs.view_of())
+    assert doc.used_bookmark_index
+    assert !doc.truncated
+
+    // Verify exact 0-indexed line for "## After Giant Line"
+    let found_line: Option<u64> = bloodpad.preview.find_heading_line_for_anchor(doc, "#after-giant-line")
+    assert found_line is .Some(ln) && ln == target_heading_line
+
+    // Verify layout y_for_source_line and source_line_for_y round-trip accurately AFTER the 100 KiB line!
+    let empty_dims: Vec<bloodpad.preview.MdInlineDim> = []
+    let layout = bloodpad.preview.build_md_layout(doc, 520.0, 130u64, 0u64, empty_dims.view_of(), 0u64)
+    assert layout.valid
+    let y_after = layout.y_for_source_line(target_heading_line)
+    let y_before = layout.y_for_source_line(64u64)
+    assert y_after > y_before + 10_000.0
+    assert layout.source_line_for_y(y_after) == target_heading_line
+    let y_post_50 = layout.y_for_source_line(target_heading_line + 4u64 + 100u64)
+    assert layout.source_line_for_y(y_post_50) == target_heading_line + 4u64 + 100u64
+}

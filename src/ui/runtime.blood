@@ -1928,6 +1928,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
                         last_md_parse_ns = now_md_ns
                         if bloodpad.state.refresh_markdown_preview_if_needed(mut state.tabs[act_i], state.grammars.view_of()) {
                             let _ = bloodpad.state.ensure_active_md_layout(mut state)
+                            bloodpad.state.sync_md_preview_live_state(mut state)
                             scene.invalidate()
                         }
                     }
