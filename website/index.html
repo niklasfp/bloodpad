@@ -5,18 +5,18 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
   <title>BloodPad — The Native GPU Code Editor Built for 100 MiB Files</title>
-  <meta name="description" content="Notepad++-inspired speed and power tools, written in 100% pure Blood. 4.66 MiB single binary. 91 ms cold start. 371 FPS Retina Metal GPU. Zero Electron.">
+  <meta name="description" content="Notepad++-inspired speed and power tools, written in 100% pure Blood. 8.6 MiB single binary. 77 ms cold start. 100 MiB files in 16.6 MiB RAM. 322 FPS Retina Metal GPU. Zero Electron.">
   <link rel="icon" type="image/svg+xml" href="../assets/brand/icon-adaptive.svg">
 
   <!-- Open Graph / Twitter Card -->
   <meta property="og:type" content="website">
   <meta property="og:title" content="BloodPad — The Native GPU Code Editor Built for 100 MiB Files">
-  <meta property="og:description" content="Notepad++-inspired speed and power tools, written in 100% pure Blood. 4.66 MiB single binary, 27.6 MiB RAM on 100 MiB files, 13 matte &amp; GPU-animated themes, sandboxed Lua 5.1 macros.">
+  <meta property="og:description" content="Notepad++-inspired speed and power tools, written in 100% pure Blood. 8.6 MiB single binary, 16.6 MiB RAM on 100 MiB files, in-editor Git diffs &amp; Markdown/SVG/Image previews, 13 matte &amp; GPU themes, Lua 5.1 macros.">
   <meta property="og:image" content="../assets/social-preview.png">
   <meta property="og:url" content="https://github.com/niklasfp/bloodpad">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="BloodPad — Native GPU Code Editor in Pure Blood">
-  <meta name="twitter:description" content="4.66 MiB single binary. 91 ms cold start. 371 FPS Retina GPU. 27.6 MiB RAM for 100 MiB files. Zero Electron.">
+  <meta name="twitter:description" content="8.6 MiB single binary. 77 ms cold start. 322 FPS Retina GPU. 16.6 MiB RAM for 100 MiB files. Zero Electron.">
   <meta name="twitter:image" content="../assets/social-preview.png">
 
   <link rel="stylesheet" href="styles.css">
@@ -69,7 +69,7 @@
           <h1>The native GPU code editor built for <span class="hero-accent">100 MiB files.</span></h1>
           <p class="lead">
             Notepad++-inspired speed and power tools, written in 100% pure Blood.
-            4.7 MiB single binary. Zero Electron.
+            8.6 MiB single binary. 77 ms cold start. Zero Electron.
           </p>
 
           <div class="btn-row hero-actions">
@@ -81,9 +81,9 @@
           <div class="hero-subnote">
             <span>macOS &amp; Linux Prebuilt</span>
             <span>·</span>
-            <span>Ed25519 Signed Updates</span>
+            <span>Git Diff &amp; Live Previews</span>
             <span>·</span>
-            <span>Piece Table + 64K Paged LRU</span>
+            <span>Ed25519 Signed Updates</span>
             <span>·</span>
             <span>Sandboxed Lua 5.1 Macros</span>
           </div>
@@ -111,19 +111,19 @@
       <div class="container">
         <div class="telemetry-grid">
           <div class="telemetry-card">
-            <div class="telemetry-value">91 ms</div>
+            <div class="telemetry-value">77 ms</div>
             <div class="telemetry-label">Cold Start TTFR</div>
           </div>
           <div class="telemetry-card">
-            <div class="telemetry-value">371 FPS</div>
+            <div class="telemetry-value">322 FPS</div>
             <div class="telemetry-label">Retina Metal GPU</div>
           </div>
           <div class="telemetry-card">
-            <div class="telemetry-value">27.6 MiB</div>
+            <div class="telemetry-value">16.6 MiB</div>
             <div class="telemetry-label">RAM for 100 MiB Files</div>
           </div>
           <div class="telemetry-card">
-            <div class="telemetry-value">4.66 MiB</div>
+            <div class="telemetry-value">8.64 MiB</div>
             <div class="telemetry-label">Single Binary</div>
           </div>
           <div class="telemetry-card">
@@ -131,7 +131,7 @@
             <div class="telemetry-label">Matte &amp; GPU Themes</div>
           </div>
           <div class="telemetry-card">
-            <div class="telemetry-value">53/53</div>
+            <div class="telemetry-value">122/122</div>
             <div class="telemetry-label">Verified Tests</div>
           </div>
         </div>
@@ -199,7 +199,7 @@
               <img src="../assets/gui-obsidian-blood.png" alt="BloodPad Obsidian Dark matte theme with unified titlebar and Blood syntax highlighting" loading="lazy">
               <figcaption class="stage-caption">
                 <span><strong>Obsidian Dark (Default Matte)</strong> — Unified titlebar, Blood syntax (<code>source.blood</code>), and 0% idle GPU wakeups.</span>
-                <span class="badge-mono">371 FPS · --theme obsidian-dark</span>
+                <span class="badge-mono">322 FPS · --theme obsidian-dark</span>
               </figcaption>
             </figure>
 
@@ -215,15 +215,15 @@
               <img src="../assets/gui-boreal-aurora.png" alt="BloodPad Boreal Aurora hardware-accelerated flowing Northern Lights GPU theme" loading="lazy">
               <figcaption class="stage-caption">
                 <span><strong>Boreal Aurora (GPU Animated)</strong> — Flowing glacial Northern Lights over Arctic midnight via Gouraud vertex meshes.</span>
-                <span class="badge-mono badge-blue">158 FPS · --theme boreal-aurora</span>
+                <span class="badge-mono badge-blue">205 FPS · --theme boreal-aurora</span>
               </figcaption>
             </figure>
 
             <figure class="window-frame showcase-panel panel-plastic" style="margin:0;">
               <img src="../assets/gui-plastic-blood.png" alt="BloodPad Plastic Blood glossy sculpted liquid crimson GPU animated theme" loading="lazy">
               <figcaption class="stage-caption">
-                <span><strong>Plastic Blood (GPU Animated)</strong> — Signature glossy sculpted liquid crimson lacquer at 120 Hz+ frame pacing.</span>
-                <span class="badge-mono badge-crimson">166 FPS · --theme plastic-blood</span>
+                <span><strong>Plastic Blood (GPU Animated)</strong> — Signature glossy sculpted liquid crimson lacquer at 200+ FPS frame pacing.</span>
+                <span class="badge-mono badge-crimson">207 FPS · --theme plastic-blood</span>
               </figcaption>
             </figure>
 
@@ -254,8 +254,8 @@
             <figure class="window-frame showcase-panel panel-large-50mb" style="margin:0;">
               <img src="../assets/gui-monokai-large-50mb.png" alt="BloodPad Monokai Pro opening a real 50 MiB 406,006-line file in PAGED 64K mode jumped to line 250,000" loading="lazy">
               <figcaption class="stage-caption">
-                <span><strong>50 MiB File (406,006 lines) in <code>PAGED 64K</code> Mode</strong> — Instant jump to line 250,000 with 248 FPS Retina scroll and bounded 2 MiB LRU page cache.</span>
-                <span class="badge-mono badge-crimson">26.3 MiB RAM · 248 FPS</span>
+                <span><strong>50 MiB File (406,007 lines) in <code>PAGED 64K</code> Mode</strong> — Instant jump to line 250,000 with 305 FPS Retina scroll and bounded 2 MiB LRU page cache.</span>
+                <span class="badge-mono badge-crimson">16.5 MiB RAM · 305 FPS</span>
               </figcaption>
             </figure>
           </div>
@@ -277,15 +277,15 @@
         <div class="bento-grid">
           <article class="bento-card span-7">
             <div class="bento-icon">64K</div>
-            <h3>Piece Table + 64 KiB Paged Large-File Engine</h3>
+            <h3>Opens 100 MiB Logs Like a 10 KB Note</h3>
             <p>
               O(1) Piece Table edits coalesce sequential typing at <strong>37 ns/op</strong> with byte-accurate undo/redo.
               Files above 4 MiB stream lazily via <code>pread</code> through a bounded <strong>32 × 64 KiB (2 MiB) LRU cache</strong>
-              and sparse 512-line checkpoints — holding 100 MiB logs at a flat <strong>27.6 MiB</strong> footprint with streaming atomic saves and linear-time regex search.
+              and sparse 512-line checkpoints — holding 100 MiB logs at a flat <strong>16.6 MiB</strong> footprint while scrolling at <strong>305 FPS</strong>.
             </p>
             <div class="bento-meta">
-              <span class="badge-mono badge-crimson">27.6 MiB @ 100 MiB</span>
-              <span class="badge-mono">37 ns/op typing</span>
+              <span class="badge-mono badge-crimson">16.6 MiB @ 100 MiB</span>
+              <span class="badge-mono">305 FPS Scroll</span>
               <span class="badge-mono">Atomic Save</span>
             </div>
           </article>
@@ -294,13 +294,41 @@
             <div class="bento-icon blue">{ }</div>
             <h3>18 Built-in + 679 Linguist Grammars</h3>
             <p>
-              Linear-time SIMD/DFA <code>pkg/regex</code> Syntax Highlighter with <strong>0 skipped rules</strong> across 18 built-in languages.
+              Linear-time SIMD/DFA <code>pkg/regex</code> Syntax Highlighter at <strong>345K lines/s</strong> with <strong>0 skipped rules</strong> across 18 built-in languages.
               Sync and install <strong>679+</strong> community grammars on demand from GitHub Linguist or drop custom grammars into <code>~/.config/bloodpad/grammars/</code>.
             </p>
             <div class="bento-meta">
-              <span class="badge-mono badge-blue">315K lines/s</span>
+              <span class="badge-mono badge-blue">345K lines/s</span>
               <span class="badge-mono">Scope Inspector</span>
               <span class="badge-mono">CLI + UI Install</span>
+            </div>
+          </article>
+
+          <article class="bento-card span-7">
+            <div class="bento-icon">±</div>
+            <h3>In-Editor Diff View &amp; Pure-Blood Git</h3>
+            <p>
+              Inspect side-by-side or unified diffs against Git HEAD or between open tabs — backed by pure-Blood <code>pkg/diff</code> and <code>pkg/git</code>
+              with instant horizontal scrolling on long lines, gutter change markers, and zero external git subprocess clutter.
+            </p>
+            <div class="bento-meta">
+              <span class="badge-mono badge-crimson">Side-by-Side &amp; Unified</span>
+              <span class="badge-mono">Pure-Blood Git</span>
+              <span class="badge-mono">Zero Subprocess Lag</span>
+            </div>
+          </article>
+
+          <article class="bento-card span-5">
+            <div class="bento-icon blue">◫</div>
+            <h3>Live Markdown, SVG &amp; Image Previews</h3>
+            <p>
+              Split-view <strong>virtualized Markdown live preview</strong> with responsive toolbars alongside native GPU-rendered
+              <strong>SVG</strong> and <strong>raster image</strong> preview tabs — all powered by pure-Blood <code>pkg/md</code>, <code>pkg/svg</code>, and <code>pkg/image</code>.
+            </p>
+            <div class="bento-meta">
+              <span class="badge-mono badge-blue">Split Markdown</span>
+              <span class="badge-mono">Native SVG &amp; Images</span>
+              <span class="badge-mono">Virtualized Layout</span>
             </div>
           </article>
 
@@ -320,16 +348,16 @@
 
           <article class="bento-card span-7">
             <div class="bento-icon blue">⌘K</div>
-            <h3>Platform-Native Chrome &amp; Command Palette</h3>
+            <h3>Native Chrome, Frosted Glass &amp; Fuzzy Palette</h3>
             <p>
               <strong>macOS:</strong> native AppKit <code>NSApp.mainMenu</code>, persistent Open Recent, Finder drag-and-drop, and a single-row unified titlebar.
               <strong>Linux &amp; Windows:</strong> classic in-window menu bar with OS-native <code>Ctrl</code> bindings.
-              Every menu, context menu, and the fuzzy <kbd>⌘K</kbd>/<kbd>Ctrl+K</kbd> Command Palette is strictly context-aware.
+              Scored <code>pkg/fuzzy</code> Command Palette &amp; Quick Open, per-quad GPU frosted glass (<code>QuadFrost</code>), and context-aware menus.
             </p>
             <div class="bento-meta">
+              <span class="badge-mono">Scored Fuzzy ⌘K</span>
+              <span class="badge-mono">QuadFrost GPU Glass</span>
               <span class="badge-mono">AppKit Native Menu</span>
-              <span class="badge-mono">Fuzzy ⌘K + :line</span>
-              <span class="badge-mono">Tab &amp; Editor Context Menus</span>
             </div>
           </article>
 
@@ -339,15 +367,15 @@
             <p>
               Brace &amp; indentation <strong>Code Folding</strong> with O(log F) line mapping, side-by-side <strong>2-Pane Split View</strong> with Sync V+H scroll,
               <strong>Multi-Cursor &amp; Column Selection</strong> (<kbd>⌘D</kbd>, <kbd>⌥+Click</kbd>, <kbd>⌥+Drag</kbd>),
-              <strong>Find in Files</strong> with collapsible drawer, <strong>5-Pen Highlighters</strong> (<kbd>⌘1</kbd>–<kbd>⌘5</kbd>),
-              encodings (UTF-8/16/Win-1252), <strong>Folder as Workspace</strong>, <strong>Symbol Outline</strong>, and <strong>Live Tail (<code>tail -f</code>)</strong>.
+              <code>.gitignore</code>-aware <strong>Find in Files</strong> (<code>pkg/walk</code>), <strong>OS-native File Watching</strong> (<code>pkg/watch</code>) &amp; <strong>Live Tail</strong>,
+              <strong>5-Pen Highlighters</strong> (<kbd>⌘1</kbd>–<kbd>⌘5</kbd>), encodings (UTF-8/16/Win-1252), <strong>Folder as Workspace</strong>, and <strong>Symbol Outline</strong>.
             </p>
             <div class="bento-meta">
               <span class="badge-mono">Folding</span>
               <span class="badge-mono">Split View</span>
-              <span class="badge-mono">Find in Files</span>
+              <span class="badge-mono">.gitignore Walk</span>
+              <span class="badge-mono">OS Watch &amp; Tail</span>
               <span class="badge-mono">5-Pen Markers</span>
-              <span class="badge-mono">Live Tail</span>
             </div>
           </article>
 
@@ -361,7 +389,7 @@
             <div class="bento-meta">
               <span class="badge-mono badge-blue">780-State pkg/verify</span>
               <span class="badge-mono">0 Lint Findings</span>
-              <span class="badge-mono">53/53 Passing</span>
+              <span class="badge-mono">122/122 Passing</span>
             </div>
           </article>
 
@@ -419,20 +447,20 @@
               <span class="bench-bar-unit">Physical Footprint</span>
             </div>
             <div class="bar-row">
-              <div class="bar-row-label"><span>Idle Startup (Pre-GPU)</span><strong>1.68 MiB</strong></div>
-              <div class="bar-track"><div class="bar-fill green" style="width:6%;"></div></div>
+              <div class="bar-row-label"><span>Idle Startup (Pre-GPU)</span><strong>1.70 MiB</strong></div>
+              <div class="bar-track"><div class="bar-fill green" style="width:10%;"></div></div>
             </div>
             <div class="bar-row">
-              <div class="bar-row-label"><span>10 MiB File (Paged 64K)</span><strong>19.07 MiB</strong></div>
-              <div class="bar-track"><div class="bar-fill blue" style="width:64%;"></div></div>
+              <div class="bar-row-label"><span>10 MiB File (Paged 64K)</span><strong>15.35 MiB</strong></div>
+              <div class="bar-track"><div class="bar-fill blue" style="width:86%;"></div></div>
             </div>
             <div class="bar-row">
-              <div class="bar-row-label"><span>50 MiB File (406K lines)</span><strong>26.28 MiB</strong></div>
-              <div class="bar-track"><div class="bar-fill" style="width:88%;"></div></div>
-            </div>
-            <div class="bar-row">
-              <div class="bar-row-label"><span>100 MiB File (810K lines)</span><strong>27.56 MiB</strong></div>
+              <div class="bar-row-label"><span>50 MiB File (406K lines)</span><strong>16.51 MiB</strong></div>
               <div class="bar-track"><div class="bar-fill" style="width:92%;"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-row-label"><span>100 MiB File (810K lines)</span><strong>16.56 MiB</strong></div>
+              <div class="bar-track"><div class="bar-fill" style="width:93%;"></div></div>
             </div>
           </div>
 
@@ -442,20 +470,20 @@
               <span class="bench-bar-unit">2760×1720 px</span>
             </div>
             <div class="bar-row">
-              <div class="bar-row-label"><span>Obsidian Dark (Matte)</span><strong>371 FPS (2.69 ms)</strong></div>
+              <div class="bar-row-label"><span>Obsidian Dark (Matte)</span><strong>322 FPS (3.10 ms)</strong></div>
               <div class="bar-track"><div class="bar-fill green" style="width:100%;"></div></div>
             </div>
             <div class="bar-row">
-              <div class="bar-row-label"><span>50 MiB Paged 60-Frame Scroll</span><strong>248 FPS (4.01 ms)</strong></div>
-              <div class="bar-track"><div class="bar-fill blue" style="width:67%;"></div></div>
+              <div class="bar-row-label"><span>50 MiB Paged 60-Frame Scroll</span><strong>305 FPS (3.27 ms)</strong></div>
+              <div class="bar-track"><div class="bar-fill blue" style="width:95%;"></div></div>
             </div>
             <div class="bar-row">
-              <div class="bar-row-label"><span>Plastic Blood (GPU FX)</span><strong>166 FPS (6.00 ms)</strong></div>
-              <div class="bar-track"><div class="bar-fill" style="width:45%;"></div></div>
+              <div class="bar-row-label"><span>Plastic Blood (GPU FX)</span><strong>207 FPS (4.82 ms)</strong></div>
+              <div class="bar-track"><div class="bar-fill" style="width:64%;"></div></div>
             </div>
             <div class="bar-row">
-              <div class="bar-row-label"><span>Boreal Aurora (GPU FX)</span><strong>158 FPS (6.31 ms)</strong></div>
-              <div class="bar-track"><div class="bar-fill" style="width:43%;"></div></div>
+              <div class="bar-row-label"><span>Boreal Aurora (GPU FX)</span><strong>205 FPS (4.87 ms)</strong></div>
+              <div class="bar-track"><div class="bar-fill" style="width:64%;"></div></div>
             </div>
           </div>
 
@@ -465,20 +493,20 @@
               <span class="bench-bar-unit">Pure Blood</span>
             </div>
             <div class="bar-row">
-              <div class="bar-row-label"><span>Warm Window → 1st Frame</span><strong>19.92 ms</strong></div>
-              <div class="bar-track"><div class="bar-fill green" style="width:22%;"></div></div>
+              <div class="bar-row-label"><span>Warm Window → 1st Frame</span><strong>14.48 ms</strong></div>
+              <div class="bar-track"><div class="bar-fill green" style="width:19%;"></div></div>
             </div>
             <div class="bar-row">
-              <div class="bar-row-label"><span>Cold Start → 1st Retina Frame</span><strong>91.39 ms</strong></div>
-              <div class="bar-track"><div class="bar-fill blue" style="width:68%;"></div></div>
+              <div class="bar-row-label"><span>Cold Start → 1st Retina Frame</span><strong>76.76 ms</strong></div>
+              <div class="bar-track"><div class="bar-fill blue" style="width:62%;"></div></div>
             </div>
             <div class="bar-row">
-              <div class="bar-row-label"><span><code>blood check</code> / <code>blood lint</code></span><strong>0.33 s / 0.64 s</strong></div>
-              <div class="bar-track"><div class="bar-fill" style="width:46%;"></div></div>
+              <div class="bar-row-label"><span><code>blood check</code> / <code>blood lint</code> (warm)</span><strong>0.09 s / 0.08 s</strong></div>
+              <div class="bar-track"><div class="bar-fill" style="width:12%;"></div></div>
             </div>
             <div class="bar-row">
-              <div class="bar-row-label"><span><code>blood build --release</code></span><strong>1.37 s · 4.66 MiB</strong></div>
-              <div class="bar-track"><div class="bar-fill" style="width:90%;"></div></div>
+              <div class="bar-row-label"><span><code>blood build --release</code></span><strong>2.27 s · 8.64 MiB</strong></div>
+              <div class="bar-track"><div class="bar-fill" style="width:88%;"></div></div>
             </div>
           </div>
         </div>
@@ -495,38 +523,38 @@
             <tbody>
               <tr>
                 <td><strong>Cold Time to First Render (TTFR)</strong></td>
-                <td class="mono-strong">91.39 ms</td>
-                <td>5.92 ms grammars + 10.58 ms Metal init + 5.04 ms CPU + 69.82 ms present (1.32 ms GPU kernel)</td>
+                <td class="mono-strong">76.76 ms</td>
+                <td>5.20 ms grammars + 9.65 ms Metal init + 5.43 ms CPU + 56.46 ms present (0.71 ms GPU kernel)</td>
               </tr>
               <tr>
                 <td><strong>Warm Window → 1st Frame</strong></td>
-                <td class="mono-strong">19.92 ms</td>
-                <td><span class="delta-good">−0.8%</span> vs baseline · 0.85 ms GPU kernel</td>
+                <td class="mono-strong">14.48 ms</td>
+                <td><span class="delta-good">−27.9%</span> vs baseline · 0.37 ms GPU kernel</td>
               </tr>
               <tr>
                 <td><strong>100 MiB File Memory Footprint</strong></td>
-                <td class="mono-strong">27.56 MiB</td>
-                <td>810,298 lines · 31.84 MiB RSS · only +1.28 MiB growth from 50 MiB to 100 MiB</td>
+                <td class="mono-strong">16.56 MiB</td>
+                <td>810,298 lines · 21.50 MiB RSS · only +48 KiB growth from 50 MiB to 100 MiB</td>
               </tr>
               <tr>
                 <td><strong>Syntax Highlighter Throughput</strong></td>
-                <td class="mono-strong">315,408 lines/s</td>
-                <td>10.91 MiB/s across Blood, TypeScript &amp; Log grammars (linear-time <code>pkg/regex</code>)</td>
+                <td class="mono-strong">345,703 lines/s</td>
+                <td>11.96 MiB/s across Blood, TypeScript &amp; Log grammars (linear-time <code>pkg/regex</code>)</td>
               </tr>
               <tr>
                 <td><strong>Piece Table Typing &amp; Undo/Redo</strong></td>
                 <td class="mono-strong">37 ns/op</td>
-                <td>10,000 sequential inserts coalesce into 2 pieces · 2,543 ns/op undo/redo</td>
+                <td>10,000 sequential inserts coalesce into 2 pieces · 2,259 ns/op undo/redo</td>
               </tr>
               <tr>
-                <td><strong>Release Binary Size (incl. Lua VM)</strong></td>
-                <td class="mono-strong">4.66 MiB</td>
-                <td>4,891,386 bytes single native binary · zero bundled browser runtime</td>
+                <td><strong>Release Binary Size (Full Stack)</strong></td>
+                <td class="mono-strong">8.64 MiB</td>
+                <td>9,068,381 bytes single native binary (Lua 5.1, Git, Diff, Watch, Walk, MD/SVG/Image) · zero browser runtime</td>
               </tr>
               <tr>
                 <td><strong>Verification Suite</strong></td>
-                <td class="mono-strong">53 / 53 Passed</td>
-                <td>0 lint findings · 780-state <code>pkg/verify</code> BFS model check · fold bijection · Ed25519/SHA-256 vectors · headless UI E2E tests</td>
+                <td class="mono-strong">122 / 122 Passed</td>
+                <td>0 lint findings · 780-state <code>pkg/verify</code> BFS model check · fold bijection · Diff/Git &amp; Preview suites · Ed25519/SHA-256 vectors · headless UI E2E</td>
               </tr>
             </tbody>
           </table>
