@@ -458,13 +458,19 @@ test "MdLayoutCache wraps 27 KB lines into bounded visual rows with O(log N) vis
     let (fb, eb) = layout.visible_range(bot_y, layout.total_h + 100.0)
     assert fb > fm && eb == layout.rows.len()
 
-    // Verify source-line mapping progresses monotonically
+    // Verify source-line mapping progresses monotonically and round-trips cleanly via `source_line_for_y`
     let y_top = layout.y_for_source_line(0u64)
     let y_mid = layout.y_for_source_line(4u64)
     let y_end = layout.y_for_source_line(20u64)
     assert y_top == 0.0
     assert y_mid > y_top
     assert y_end >= y_mid
+    assert layout.source_line_for_y(0.0) == 0u64
+    let ln_mid = layout.source_line_for_y(y_mid)
+    let ln_end = layout.source_line_for_y(y_end)
+    assert ln_mid > 0u64 && ln_mid <= 4u64
+    assert ln_end >= ln_mid
+    assert layout.source_line_for_y(layout.total_h + 100.0) >= ln_end
 }
 
 test "per-scalar width estimator handles ALL-CAPS, CJK, empty pills, and narrow 6-column table cells" {

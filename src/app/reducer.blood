@@ -4759,8 +4759,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
             let speed = (s.settings.scroll_speed_pct.to_f32()) / 100.0
             let next_y = s.tabs[idx].preview.preview_scroll_y + (dy * speed)
             s.tabs[idx].preview.preview_scroll_y = if next_y < 0.0 { 0.0 } else if next_y > max_y { max_y } else { next_y }
-            // Keep sync baseline pinned to current source line so manual preview scrolling isn't snapped back.
-            s.tabs[idx].preview.md_last_sync_line = s.tabs[idx].scroll_line
+            sync_editor_scroll_from_md_preview(mut s, idx, vh)
         }
         .PreviewScrollToY { y, viewport_h } => {
             if s.active_tab >= s.tabs.len() { return }
@@ -4773,7 +4772,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
             let total_h = s.tabs[idx].preview.md_layout.total_h
             let max_y = if total_h > vh { total_h - vh } else { 0.0 }
             s.tabs[idx].preview.preview_scroll_y = if y < 0.0 { 0.0 } else if y > max_y { max_y } else { y }
-            s.tabs[idx].preview.md_last_sync_line = s.tabs[idx].scroll_line
+            sync_editor_scroll_from_md_preview(mut s, idx, vh)
         }
         .PreviewScrollLines { delta, viewport_h } => {
             if s.active_tab >= s.tabs.len() { return }
@@ -4793,7 +4792,7 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
                 s.tabs[idx].preview.preview_scroll_y + (delta.to_f32() * 28.0)
             }
             s.tabs[idx].preview.preview_scroll_y = if next_y < 0.0 { 0.0 } else if next_y > max_y { max_y } else { next_y }
-            s.tabs[idx].preview.md_last_sync_line = s.tabs[idx].scroll_line
+            sync_editor_scroll_from_md_preview(mut s, idx, vh)
         }
         .PreviewJumpToSourceLine { line } => {
             if s.active_tab >= s.tabs.len() { return }
@@ -5110,6 +5109,10 @@ pub fn advance_smooth_scroll(mut s: bloodpad.model.EditorState, dt_s: f64) -> bo
                 changed = true
             }
         }
+    }
+
+    if changed {
+        sync_md_preview_live_state(mut s)
     }
 
     changed

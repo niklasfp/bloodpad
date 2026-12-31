@@ -386,6 +386,137 @@ pub fn ensure_active_md_layout(mut s: bloodpad.model.EditorState) -> bool {
     ensure_tab_md_layout(mut s.tabs[idx], content_w, width_bucket, viewport_h)
 }
 
+/// Returns the maximum logical `scroll_line` reachable by the editor for tab `idx`.
+pub fn editor_max_scroll_line(s: bloodpad.model.EditorState, idx: u64) -> u64 {
+    if idx >= s.tabs.len() { return 0u64 }
+    let total = s.tabs[idx].buf.total_lines
+    let has_folds = !s.tabs[idx].fold_hidden.is_empty()
+    let vis_total = if has_folds {
+        bloodpad.folding.visible_line_count(total, s.tabs[idx].fold_hidden.view_of())
+    } else {
+        total
+    }
+    let max_v = if s.settings.scroll_past_end {
+        if vis_total > 1u64 { vis_total - 1u64 } else { 0u64 }
+    } else {
+        if vis_total > s.viewport_rows { vis_total - s.viewport_rows } else { 0u64 }
+    }
+    if has_folds {
+        bloodpad.folding.visible_to_logical(max_v, total, s.tabs[idx].fold_hidden.view_of())
+    } else {
+        max_v
+    }
+}
+
+/// Computes the target Markdown preview `scroll_y` for a given editor top `sln`, combining
+/// exact source-line alignment throughout the document body with a smooth monotonic bottom-tail
+/// ramp whenever the final viewport of source lines expands taller than `viewport_h` in preview.
+pub fn md_preview_y_for_editor_scroll(
+    s: bloodpad.model.EditorState,
+    idx: u64,
+    sln: u64,
+    viewport_h: f32,
+) -> f32 {
+    if idx >= s.tabs.len() || !s.tabs[idx].preview.md_layout.valid { return 0.0 }
+    let total_h = s.tabs[idx].preview.md_layout.total_h
+    let max_y = if total_h > viewport_h { total_h - viewport_h } else { 0.0 }
+    if max_y <= 0.0 || sln == 0u64 { return 0.0 }
+    let raw_y = s.tabs[idx].preview.md_layout.y_for_source_line(sln)
+    let max_ed = editor_max_scroll_line(s, idx)
+    let target_y = raw_y
+    if max_ed > 0u64 {
+        let y_at_max = s.tabs[idx].preview.md_layout.y_for_source_line(max_ed)
+        if y_at_max < max_y {
+            let vp_rows = if s.viewport_rows > 0u64 { s.viewport_rows } else { 1u64 }
+            let tail_lines = if max_ed < vp_rows { max_ed } else { vp_rows }
+            let tail_start = max_ed - tail_lines
+            if sln > tail_start {
+                let eff_sln = if sln > max_ed { max_ed } else { sln }
+                let t = (eff_sln - tail_start).to_f64() / tail_lines.to_f64()
+                target_y = raw_y + ((max_y - y_at_max).to_f64() * t).to_f32()
+            }
+        }
+    }
+    if target_y < 0.0 {
+        0.0
+    } else if target_y > max_y {
+        max_y
+    } else {
+        target_y
+    }
+}
+
+/// Bidirectional inverse of `md_preview_y_for_editor_scroll`: syncs the source editor's
+/// `scroll_line` when the user scrolls the Markdown Split Preview pane while `Sync` is enabled.
+pub fn sync_editor_scroll_from_md_preview(
+    mut s: bloodpad.model.EditorState,
+    idx: u64,
+    viewport_h: f32,
+) {
+    if idx >= s.tabs.len() { return }
+    if !(s.tabs[idx].preview.preview_layout is .Split) || !s.tabs[idx].preview.preview_sync_scroll || !s.tabs[idx].preview.md_layout.valid {
+        s.tabs[idx].preview.md_last_sync_line = s.tabs[idx].scroll_line
+        return
+    }
+    let total_h = s.tabs[idx].preview.md_layout.total_h
+    let max_y = if total_h > viewport_h { total_h - viewport_h } else { 0.0 }
+    let y = s.tabs[idx].preview.preview_scroll_y
+    let max_ed = editor_max_scroll_line(s, idx)
+    let target_ln: u64 = if max_ed == 0u64 || y <= 0.0 {
+        0u64
+    } else if max_y > 0.0 && y >= max_y - 0.5 {
+        max_ed
+    } else {
+        let y_at_max = s.tabs[idx].preview.md_layout.y_for_source_line(max_ed)
+        let vp_rows = if s.viewport_rows > 0u64 { s.viewport_rows } else { 1u64 }
+        let tail_lines = if max_ed < vp_rows { max_ed } else { vp_rows }
+        let tail_start = max_ed - tail_lines
+        let y_tail_start = s.tabs[idx].preview.md_layout.y_for_source_line(tail_start)
+        if y_at_max < max_y && y > y_tail_start {
+            // Exact monotonic inverse on the bottom-tail ramp `[tail_start, max_ed]`.
+            let lo = tail_start
+            let hi = max_ed
+            while lo < hi {
+                let mid = lo + (hi - lo + 1u64) / 2u64
+                if md_preview_y_for_editor_scroll(s, idx, mid, viewport_h) <= y + 0.5 {
+                    lo = mid
+                } else {
+                    hi = mid - 1u64
+                }
+            }
+            lo
+        } else {
+            let mapped = s.tabs[idx].preview.md_layout.source_line_for_y(y)
+            if mapped > max_ed { max_ed } else { mapped }
+        }
+    }
+
+    if !s.tabs[idx].fold_hidden.is_empty() && bloodpad.folding.is_line_hidden(target_ln, s.tabs[idx].fold_hidden.view_of()) {
+        let vis = bloodpad.folding.logical_to_visible(target_ln, s.tabs[idx].fold_hidden.view_of())
+        target_ln = bloodpad.folding.visible_to_logical(vis, s.tabs[idx].buf.total_lines, s.tabs[idx].fold_hidden.view_of())
+    }
+    if target_ln > max_ed { target_ln = max_ed }
+
+    s.editor_wheel_ease = .None
+    s.tabs[idx].scroll_px_acc = 0.0
+    if target_ln != s.tabs[idx].scroll_line {
+        s.tabs[idx].scroll_line = target_ln
+        if s.split_open && s.split_sync_v {
+            s.split_scroll_line = target_ln
+        }
+        if s.tabs[idx].tail_mode {
+            s.tabs[idx].tail_pinned = target_ln + s.viewport_rows >= s.tabs[idx].buf.total_lines
+        }
+        if s.tabs[idx].buf.is_paged() {
+            s.tabs[idx].needs_prefetch = true
+        } else {
+            refresh_active_highlights(mut s)
+        }
+    }
+    // Pin sync baseline so `sync_md_preview_live_state` keeps the exact pixel preview offset.
+    s.tabs[idx].preview.md_last_sync_line = s.tabs[idx].scroll_line
+}
+
 /// Syncs Markdown Split Preview's `preview_scroll_y` to the active tab's source `scroll_line`
 /// whenever Split Sync Scroll is enabled and `scroll_line` changed.
 pub fn sync_md_preview_live_state(mut s: bloodpad.model.EditorState) {
@@ -400,19 +531,7 @@ pub fn sync_md_preview_live_state(mut s: bloodpad.model.EditorState) {
         let sln = s.tabs[idx].scroll_line
         if sln != s.tabs[idx].preview.md_last_sync_line {
             s.tabs[idx].preview.md_last_sync_line = sln
-            let target_y = s.tabs[idx].preview.md_layout.y_for_source_line(sln)
-            let max_y = if s.tabs[idx].preview.md_layout.total_h > viewport_h {
-                s.tabs[idx].preview.md_layout.total_h - viewport_h
-            } else {
-                0.0
-            }
-            s.tabs[idx].preview.preview_scroll_y = if target_y < 0.0 {
-                0.0
-            } else if target_y > max_y {
-                max_y
-            } else {
-                target_y
-            }
+            s.tabs[idx].preview.preview_scroll_y = md_preview_y_for_editor_scroll(s, idx, sln, viewport_h)
         }
     }
 }
