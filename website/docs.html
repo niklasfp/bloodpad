@@ -123,7 +123,7 @@
 curl -fsSL https://raw.githubusercontent.com/niklasfp/bloodpad/main/packaging/macos/install.sh | sh
 
 # Select a prerelease tag (current alpha):
-curl -fsSL https://raw.githubusercontent.com/niklasfp/bloodpad/main/packaging/macos/install.sh | BLOODPAD_VERSION=v0.1.0-alpha.2 sh</code></pre>
+curl -fsSL https://raw.githubusercontent.com/niklasfp/bloodpad/main/packaging/macos/install.sh | BLOODPAD_VERSION=v0.1.0-alpha.3 sh</code></pre>
           <p>
             If you download <code>bloodpad-&lt;tag&gt;-aarch64-apple-darwin.zip</code> in a browser instead, macOS 15+ quarantines the ad-hoc signed bundle (<code>Right-click → Open</code> no longer bypasses Gatekeeper on macOS 15+). After moving <code>BloodPad.app</code> to <code>/Applications</code>, either open it, dismiss the warning, and choose <strong>Open Anyway</strong> in <strong>System Settings → Privacy &amp; Security</strong>, or clear the flag once in a terminal:
           </p>
@@ -137,8 +137,8 @@ open -n -a BloodPad --args /path/to/file.blood</code></pre>
             This installs into <code>~/.local/lib/bloodpad</code>, symlinks <code>~/.local/bin/bloodpad</code>, registers the XDG desktop entry &amp; icons, and enables atomic <code>.tar.zst</code> in-app self-updates:
           </p>
           <pre><code>sha256sum -c --ignore-missing SHA256SUMS.txt
-tar -xzf bloodpad-v0.1.0-alpha.2-x86_64-unknown-linux-gnu.tar.gz
-./bloodpad-v0.1.0-alpha.2-x86_64-unknown-linux-gnu/bloodpad --install-linux
+tar -xzf bloodpad-v0.1.0-alpha.3-x86_64-unknown-linux-gnu.tar.gz
+./bloodpad-v0.1.0-alpha.3-x86_64-unknown-linux-gnu/bloodpad --install-linux
 
 # Remove cleanly anytime:
 bloodpad --uninstall-linux</code></pre>
@@ -225,7 +225,7 @@ blood run
 # Launch with specific files and a theme override
 blood run -- /path/to/app.ts /path/to/cluster-50mb.log --theme github-black
 
-# Build an optimized release binary (~4.66 MiB)
+# Build an optimized release binary (~8.6 MiB)
 blood build --release -o /tmp/bloodpad-release</code></pre>
 
           <div class="callout blue">
@@ -302,12 +302,20 @@ blood build --release -o /tmp/bloodpad-release</code></pre>
               <p>Mark 5 simultaneous tokens (<kbd>⌘1</kbd>–<kbd>⌘5</kbd>) in Amber/Coral/Sky/Mint/Violet, gutter bookmarks with Copy/Cut/Remove Bookmarked or Unmarked Lines, plus Case, Sort, Dedup, Join, and Reverse line transforms.</p>
             </div>
             <div class="doc-mini-card">
-              <h4>Encodings, Watch &amp; Live Tail</h4>
-              <p>UTF-8, UTF-8 BOM, UTF-16 LE/BE, Windows-1252, and ISO-8859-1 conversion; Document Summary; Read-Only lock; external change detection (~1 s); and 250 ms Live Tail (<code>tail -f</code>).</p>
+              <h4>In-Editor Diff View &amp; Pure-Blood Git</h4>
+              <p>Side-by-side and unified diffs backed by <code>pkg/diff</code> and <code>pkg/git</code>, with smooth horizontal scrolling on long lines and inline change markers.</p>
             </div>
             <div class="doc-mini-card">
-              <h4>Command Palette &amp; DevTools Window</h4>
-              <p>Autofocused fuzzy <kbd>⌘K</kbd>/<kbd>Ctrl+K</kbd> palette with <code>:line</code> jumps, themes, languages, and saved Lua macros — plus a separate OS DevTools side window (<kbd>⌥⌘I</kbd>) with live FPS sparkline and TTFR.</p>
+              <h4>Live Markdown, SVG &amp; Image Previews</h4>
+              <p>Split-view virtualized Markdown live preview with responsive toolbars plus native GPU-rendered SVG and raster image preview tabs.</p>
+            </div>
+            <div class="doc-mini-card">
+              <h4>Encodings, OS Watch &amp; Live Tail</h4>
+              <p>UTF-8, UTF-8 BOM, UTF-16 LE/BE, Windows-1252, and ISO-8859-1 conversion; Document Summary; Read-Only lock; OS-native file watching (<code>pkg/watch</code>); and 250 ms Live Tail (<code>tail -f</code>).</p>
+            </div>
+            <div class="doc-mini-card">
+              <h4>Fuzzy Palette, QuadFrost &amp; DevTools</h4>
+              <p>Scored <code>pkg/fuzzy</code> <kbd>⌘K</kbd>/<kbd>Ctrl+K</kbd> Command Palette &amp; Quick Open with <code>:line</code> jumps, per-quad GPU frosted glass overlays (<code>QuadFrost</code>), and an optional OS DevTools side window (<kbd>⌥⌘I</kbd>).</p>
             </div>
           </div>
         </article>
@@ -492,11 +500,14 @@ editor.toast("Bookmarked " .. tostring(hits) .. " TODO(s)")</code></pre>
 
           <pre><code>src/
 ├── main.blood      # CLI parser, headless --snap/--audit/--perf-report &amp; desktop entry
-├── editor/         # Piece Table + 64K paged LRU, encoding, folding, multicursor, ops, search, watch
+├── editor/         # Piece Table + 64K paged LRU, encoding, folding, multicursor, ops, search, watch, diff/git
 ├── syntax/         # Linear-time Syntax Highlighter, 18 grammars, Linguist catalog, symbol outline
-├── app/            # Model, pure reducer, Command Palette, config/session, workspace tree, Lua VM host
-├── ui/             # 13 themes, 60 FPS GPU FX, DevTools window, chrome, editor canvas, modals, scenes
+├── preview/        # Virtualized Markdown split preview and native SVG / raster image tabs
+├── app/            # Model, pure reducer, fuzzy Command Palette, config/session, workspace tree, Lua VM host
+├── ui/             # 13 themes, 200+ FPS GPU FX, QuadFrost glass, DevTools window, chrome, editor canvas, modals, scenes
+├── updates/        # Ed25519-signed latest.json manifest verifier, OS-TLS fetcher, anti-rollback &amp; Linux self-updater
 ├── perf/           # Pure-Blood HTML performance report &amp; hardware-isolated history tracker
+├── sync/           # Pure-Blood Blood toolchain &amp; API drift checker
 └── native/         # Thin macOS AppKit FFI shim (macos_menu.c)</code></pre>
 
           <h3>Verification Gate &amp; Formal Proofs</h3>
