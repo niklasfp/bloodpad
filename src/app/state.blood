@@ -1046,19 +1046,209 @@ pub fn diff_is_active(s: bloodpad.model.EditorState) -> bool {
     s.diff_open && s.active_tab < s.tabs.len() && s.tabs[s.active_tab].id == s.diff_tab_id
 }
 
+/// Computes the horizontal visible character column capacity of one Diff View code pane
+/// from the current viewport width, open sidebars, gutter widths, layout, and font advance.
+pub fn diff_pane_vis_cols(s: bloodpad.model.EditorState) -> u64 {
+    let ws_w: f32 = if s.workspace.open && !s.workspace.root_path.is_empty() { s.workspace_w + 5.0 } else { 0.0 }
+    let out_w: f32 = if s.outline_open { s.outline_w + 5.0 } else { 0.0 }
+    let body_w: f32 = if s.viewport_w > ws_w + out_w + 160.0 { s.viewport_w - ws_w - out_w } else { 280.0 }
+    let sb_w: f32 = if std.os.macos() { 10.0 } else { 12.0 }
+    let surf_w: f32 = if body_w > sb_w + 40.0 { body_w - sb_w } else { 240.0 }
+    let tab_lines = if s.active_tab < s.tabs.len() { s.tabs[s.active_tab].buf.total_lines } else { 0u64 }
+    let row_count = s.diff_doc.rows.len()
+    let total_lines_est = if tab_lines > row_count { tab_lines } else { row_count }
+    let digits: u64 = if total_lines_est >= 100_000u64 { 6u64 } else if total_lines_est >= 10_000u64 { 5u64 } else if total_lines_est >= 1_000u64 { 4u64 } else { 3u64 }
+    let r = if s.code_char_w_ratio >= 0.45 && s.code_char_w_ratio <= 0.85 { s.code_char_w_ratio } else { 0.61 }
+    let raw_cw = s.font_pt * r
+    let char_w = if raw_cw > 0.5 { raw_cw } else { 13.5 * 0.61 }
+    let code_w: f32 = match s.diff_layout {
+        .SideBySide => {
+            let sbs_num_w = (digits.to_f32() * (s.font_pt * 0.61)) + 30.0
+            ((surf_w - 3.5) * 0.5) - sbs_num_w - 15.0
+        }
+        .Inline => {
+            let inline_num_w = (digits.to_f32() * (s.font_pt * 0.61)) * 2.0 + 58.0
+            surf_w - 2.5 - inline_num_w - 15.0
+        }
+    }
+    let cols = if code_w > char_w { (code_w / char_w).to_u64() } else { 16u64 }
+    if cols < 16u64 { 16u64 } else { cols }
+}
+
+/// Computes the maximum horizontal scroll column for the open Diff View from `s.diff_doc.max_line_cols`.
+pub fn max_diff_scroll_col(s: bloodpad.model.EditorState) -> u64 {
+    let vis = diff_pane_vis_cols(s)
+    let max_c = s.diff_doc.max_line_cols
+    if max_c > vis { max_c - vis + 4u64 } else { 0u64 }
+}
+
+/// Tokenizes one `DiffDisplayRow` into cached old/new `TokenSpan` vectors according to `layout`.
+priv fn tokenize_diff_row(
+    grammar: bloodpad.textmate.TmGrammar,
+    row: bloodpad.diff_git.DiffDisplayRow,
+    row_idx: u64,
+    layout: bloodpad.diff_git.DiffLayout,
+) -> bloodpad.model.CachedDiffRowSpans {
+    if row.kind is .HunkSeparator {
+        return bloodpad.model.CachedDiffRowSpans { row_idx, old_spans: [], new_spans: [] }
+    }
+    match layout {
+        .SideBySide => {
+            let old_spans: Vec<bloodpad.textmate.TokenSpan> = if row.old_line.is_some() && !row.old_text.is_empty() {
+                let (sp, _) = bloodpad.textmate.tokenize_line(grammar, row.old_text, bloodpad.textmate.LineState.initial())
+                move sp
+            } else {
+                []
+            }
+            let new_spans: Vec<bloodpad.textmate.TokenSpan> = if row.new_line.is_some() && !row.new_text.is_empty() {
+                if (row.kind is .Equal) && row.old_line.is_some() && row.old_text == row.new_text {
+                    old_spans.clone()
+                } else {
+                    let (sp, _) = bloodpad.textmate.tokenize_line(grammar, row.new_text, bloodpad.textmate.LineState.initial())
+                    move sp
+                }
+            } else {
+                []
+            }
+            bloodpad.model.CachedDiffRowSpans { row_idx, old_spans: move old_spans, new_spans: move new_spans }
+        }
+        .Inline => {
+            if row.kind is .Deleted {
+                let old_spans: Vec<bloodpad.textmate.TokenSpan> = if !row.old_text.is_empty() {
+                    let (sp, _) = bloodpad.textmate.tokenize_line(grammar, row.old_text, bloodpad.textmate.LineState.initial())
+                    move sp
+                } else {
+                    []
+                }
+                bloodpad.model.CachedDiffRowSpans { row_idx, old_spans: move old_spans, new_spans: [] }
+            } else {
+                let new_spans: Vec<bloodpad.textmate.TokenSpan> = if !row.new_text.is_empty() {
+                    let (sp, _) = bloodpad.textmate.tokenize_line(grammar, row.new_text, bloodpad.textmate.LineState.initial())
+                    move sp
+                } else {
+                    []
+                }
+                bloodpad.model.CachedDiffRowSpans { row_idx, old_spans: [], new_spans: move new_spans }
+            }
+        }
+    }
+}
+
+/// Maintains a sliding-window syntax-token cache (`s.diff_hl_rows`) for the visible Diff View rows.
+/// Reuses overlapping cached rows on vertical scroll, performs zero tokenization on horizontal scroll,
+/// and clears cached rows when the Diff View is closed.
+pub fn refresh_diff_highlights(mut s: bloodpad.model.EditorState) {
+    if !diff_is_active(s) || s.grammars.is_empty() || s.diff_doc.is_binary || s.diff_doc.too_large || s.diff_doc.rows.is_empty() {
+        if !s.diff_hl_rows.is_empty() || s.diff_hl_start != 0u64 || s.diff_hl_end != 0u64 {
+            s.diff_hl_rows.clear()
+            s.diff_hl_start = 0u64
+            s.diff_hl_end = 0u64
+        }
+        return
+    }
+    let total = s.diff_doc.rows.len()
+    let vis_rows = if s.viewport_rows > 2u64 { s.viewport_rows - 1u64 } else { 12u64 }
+    let start = if s.diff_scroll_row < total { s.diff_scroll_row } else { total }
+    let want_end = start + vis_rows + 4u64
+    let end = if want_end < total { want_end } else { total }
+    let tab_g = s.tabs[s.active_tab].grammar_idx
+    let g_idx = if tab_g < s.grammars.len() { tab_g } else { 0u64 }
+
+    // Fast path: cached window already covers `[start..end)` for the current doc version and grammar.
+    if s.diff_hl_doc_ver == s.diff_doc_ver &&
+        s.diff_hl_grammar == g_idx &&
+        s.diff_hl_grammars_rev == s.grammars_rev &&
+        s.diff_hl_end >= s.diff_hl_start &&
+        s.diff_hl_start <= start &&
+        s.diff_hl_end >= end &&
+        s.diff_hl_rows.len() == (s.diff_hl_end - s.diff_hl_start) {
+        return
+    }
+
+    let need_n = if end > start { end - start } else { 0u64 }
+    let old_start = s.diff_hl_start
+    let old_end = s.diff_hl_end
+    let can_reuse = s.diff_hl_doc_ver == s.diff_doc_ver &&
+        s.diff_hl_grammar == g_idx &&
+        s.diff_hl_grammars_rev == s.grammars_rev &&
+        !s.diff_hl_rows.is_empty() &&
+        old_end >= old_start &&
+        s.diff_hl_rows.len() == (old_end - old_start) &&
+        start < old_end &&
+        end > old_start
+
+    let next_rows: Vec<bloodpad.model.CachedDiffRowSpans> = Vec.with_capacity(need_n)
+    if can_reuse {
+        let old_rows = std.mem.take(mut s.diff_hl_rows)
+        if start < old_start {
+            for ri in start..old_start {
+                next_rows.push(tokenize_diff_row(s.grammars[g_idx], s.diff_doc.rows[ri], ri, s.diff_layout))
+            }
+        }
+        let ov_lo = if start > old_start { start } else { old_start }
+        let ov_hi = if end < old_end { end } else { old_end }
+        for ri in ov_lo..ov_hi {
+            let oi = ri - old_start
+            let osp = std.mem.take(mut old_rows[oi].old_spans)
+            let nsp = std.mem.take(mut old_rows[oi].new_spans)
+            next_rows.push(bloodpad.model.CachedDiffRowSpans {
+                row_idx: ri
+                old_spans: move osp
+                new_spans: move nsp
+            })
+        }
+        if end > old_end {
+            for ri in old_end..end {
+                next_rows.push(tokenize_diff_row(s.grammars[g_idx], s.diff_doc.rows[ri], ri, s.diff_layout))
+            }
+        }
+    } else {
+        for ri in start..end {
+            next_rows.push(tokenize_diff_row(s.grammars[g_idx], s.diff_doc.rows[ri], ri, s.diff_layout))
+        }
+    }
+    s.diff_hl_rows = move next_rows
+    s.diff_hl_doc_ver = s.diff_doc_ver
+    s.diff_hl_grammar = g_idx
+    s.diff_hl_grammars_rev = s.grammars_rev
+    s.diff_hl_start = start
+    s.diff_hl_end = end
+}
+
 /// Enforces Diff View tab ownership and automatically rebuilds `diff_doc` whenever the active
-/// tab's buffer revision diverges from `diff_buf_rev`.
+/// tab's buffer revision diverges from `diff_buf_rev`, keeping horizontal scroll clamped and
+/// `diff_hl_rows` synchronized.
 pub fn sync_diff_live_state(mut s: bloodpad.model.EditorState) {
-    if !s.diff_open { return }
+    if !s.diff_open {
+        if !s.diff_hl_rows.is_empty() || s.diff_hl_start != 0u64 || s.diff_hl_end != 0u64 {
+            s.diff_hl_rows.clear()
+            s.diff_hl_start = 0u64
+            s.diff_hl_end = 0u64
+        }
+        if s.diff_scroll_x_px_acc != 0.0 {
+            s.diff_scroll_x_px_acc = 0.0
+        }
+        return
+    }
     if !diff_is_active(s) {
         s.diff_open = false
         s.diff_tab_id = 0u64
         s.diff_buf_rev = 18446744073709551615u64
+        s.diff_scroll_x_px_acc = 0.0
+        s.diff_hl_rows.clear()
+        s.diff_hl_start = 0u64
+        s.diff_hl_end = 0u64
         return
     }
     if s.tabs[s.active_tab].buf.rev != s.diff_buf_rev {
         rebuild_active_diff_doc(mut s)
     }
+    let max_dc = max_diff_scroll_col(s)
+    if s.diff_scroll_col > max_dc {
+        s.diff_scroll_col = max_dc
+        s.diff_scroll_x_px_acc = 0.0
+    }
+    refresh_diff_highlights(mut s)
 }
 
 /// Applies post-save state updates for `idx` (clearing `dirty`, invalidating gutter rev,
@@ -1102,11 +1292,11 @@ priv fn apply_tab_saved(mut s: bloodpad.model.EditorState, idx: u64, path: str, 
 /// Recomputes `s.diff_doc` purely in memory from the retained `base_bytes` and current buffer bytes.
 priv fn rebuild_active_diff_doc(mut s: bloodpad.model.EditorState) {
     if !diff_is_active(s) { return }
-    let tab = s.tabs[s.active_tab]
-    let cur = if tab.buf.is_paged() || tab.buf.total_bytes > bloodpad.diff_git.DIFF_MAX_BYTES {
+    let idx = s.active_tab
+    let cur = if s.tabs[idx].buf.is_paged() || s.tabs[idx].buf.total_bytes > bloodpad.diff_git.DIFF_MAX_BYTES {
         []
     } else {
-        tab.buf.read_range_cached(0u64, tab.buf.total_bytes)
+        s.tabs[idx].buf.read_range_cached(0u64, s.tabs[idx].buf.total_bytes)
     }
     let old_hunk = s.diff_doc.active_hunk
     let doc = bloodpad.diff_git.build_diff_document(
@@ -1114,7 +1304,7 @@ priv fn rebuild_active_diff_doc(mut s: bloodpad.model.EditorState) {
         cur.view_of(),
         s.diff_doc.target,
         s.diff_doc.base_label,
-        tab.title,
+        s.tabs[idx].title,
         bloodpad.diff_git.DiffViewOptions {
             layout: s.diff_layout
             ignore_ws: s.diff_ignore_ws
@@ -1131,8 +1321,15 @@ priv fn rebuild_active_diff_doc(mut s: bloodpad.model.EditorState) {
     if s.diff_scroll_row > max_row {
         s.diff_scroll_row = max_row
     }
-    s.diff_buf_rev = tab.buf.rev
+    s.diff_buf_rev = s.tabs[idx].buf.rev
     s.diff_doc = move doc
+    s.diff_doc_ver += 1u64
+    s.diff_scroll_x_px_acc = 0.0
+    let max_c = max_diff_scroll_col(s)
+    if s.diff_scroll_col > max_c {
+        s.diff_scroll_col = max_c
+    }
+    refresh_diff_highlights(mut s)
 }
 
 /// Recomputes cached TextMate highlighted lines for the active tab's visible viewport if stale.

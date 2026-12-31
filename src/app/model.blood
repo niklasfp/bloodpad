@@ -297,6 +297,13 @@ pub struct CachedHighlightLine {
     pub spans: Vec<bloodpad.textmate.TokenSpan>
 }
 
+/// One pre-tokenized Diff View row cached for 60–120 FPS vertical & horizontal scrolling.
+pub struct CachedDiffRowSpans {
+    pub row_idx: u64
+    pub old_spans: Vec<bloodpad.textmate.TokenSpan>
+    pub new_spans: Vec<bloodpad.textmate.TokenSpan>
+}
+
 /// One open editor tab holding a Piece Table buffer, cursor/selection, bookmarks, find state,
 /// and cached TextMate viewport highlights.
 pub struct TabDoc {
@@ -528,7 +535,16 @@ pub struct EditorState {
     pub diff_scroll_row: u64 = 0u64
     pub diff_scroll_px_acc: f32 = 0.0
     pub diff_scroll_col: u64 = 0u64
+    pub diff_scroll_x_px_acc: f32 = 0.0
     pub diff_doc: bloodpad.diff_git.DiffDocument = bloodpad.diff_git.DiffDocument.empty()
+    pub diff_doc_ver: u64 = 0u64
+    pub grammars_rev: u64 = 0u64
+    pub diff_hl_rows: Vec<CachedDiffRowSpans> = []
+    pub diff_hl_doc_ver: u64 = 0u64
+    pub diff_hl_grammar: u64 = 18446744073709551615u64
+    pub diff_hl_grammars_rev: u64 = 0u64
+    pub diff_hl_start: u64 = 0u64
+    pub diff_hl_end: u64 = 0u64
     // Deferred GPU texture release queue (freed post-present to prevent stale-frame UAF)
     pub stale_gpu_images: Vec<ui.ImageId> = []
 }
@@ -933,6 +949,7 @@ pub enum Msg {
     ToggleDiffChangesOnly
     DiffScrollWheel { dx: f32, dy: f32, row_h: f32, char_w: f32, precise: bool }
     DiffScrollToRow { row: u64 }
+    DiffScrollToCol { col: u64 }
     DiffScrollLines { delta: i64 }
     NextDiffHunk
     PrevDiffHunk

@@ -6,7 +6,7 @@ namespace bloodpad.gui
 // =============================================================================
 
 pub fn list_scenes() -> str {
-    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\nfind-in-files\ncode-folding\nsplit-view\nsummary-modal\ntier3-sidebars\nmacro-modal\nhome-page\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\ncommand-palette\nquick-open-modal\nquick-open-empty\ncontext-menu-editor\ncontext-menu-tab\nhover-tooltip\nsettings-modal\nsettings-typography\nsettings-updates\nsettings-updates-available\nsettings-updates-staged\nabout-modal\nabout-update-available\nupdate-restart-modal\nfile-menu\nnarrow-1024\ndiff-side-by-side\ndiff-inline\ngit-gutter-status\nmarkdown-preview-split\nmarkdown-preview-full\nmarkdown-preview-light\nsvg-preview-tab\nsvg-preview-split\nimage-preview-tab\nimage-preview-16bit\nmarkdown-preview-narrow\n"
+    "obsidian-blood\nblood-crimson\nboreal-aurora\nplastic-blood\nbioluminescent-abyss\nvolcanic-forge\nsakura-twilight\nsynthwave-horizon\nsolar-silk\nclassic-light-ts\nfind-replace-regex\nsearch-results-drawer\nfind-in-files\ncode-folding\nsplit-view\nsummary-modal\ntier3-sidebars\nmacro-modal\nhome-page\nmonokai-large-50mb\nsolarized-scope-modal\ngoto-line-modal\ncommand-palette\nquick-open-modal\nquick-open-empty\ncontext-menu-editor\ncontext-menu-tab\nhover-tooltip\nsettings-modal\nsettings-typography\nsettings-updates\nsettings-updates-available\nsettings-updates-staged\nabout-modal\nabout-update-available\nupdate-restart-modal\nfile-menu\nnarrow-1024\ndiff-side-by-side\ndiff-inline\ndiff-long-line-sbs\ndiff-long-line-inline\ngit-gutter-status\nmarkdown-preview-split\nmarkdown-preview-full\nmarkdown-preview-light\nsvg-preview-tab\nsvg-preview-split\nimage-preview-tab\nimage-preview-16bit\nmarkdown-preview-narrow\n"
 }
 
 /// Deterministic fixture base text for `diff-side-by-side`, `diff-inline`, and `git-gutter-status` scenes.
@@ -26,6 +26,32 @@ priv fn git_gutter_scene_base() -> str {
 
 priv fn git_gutter_scene_current() -> str {
     "/// BloodPad Piece Table Engine\nnamespace bloodpad.buffer\n\npub const PAGE_SIZE: u64 = 65_536u64\npub const MAX_CACHED_PAGES: u64 = 32u64\npub const CHECKPOINT_STRIDE: u64 = 256u64\n\npub struct Piece {\n    pub source: PieceSource\n    pub start: u64\n    pub len: u64\n    pub newlines: u64\n}\n\npub fn open_file(path: str) -> TextBuffer needs { std.sys.Fs } {\n    let thresh: u64 = 4_194_304u64\n    open_file_with_threshold(path, thresh)\n}\npub fn is_large_paged(buf: TextBuffer) -> bool {\n    buf.is_paged() && buf.total_bytes > 4_194_304u64\n}\n"
+}
+
+/// Builds deterministic multi-KB single-line fixture texts `(base, current)` for horizontal-scroll Diff View audits.
+priv fn diff_long_line_fixture_pair() -> (str, str) {
+    let base_b = std.bytes.Bytes.with_capacity(4800u64)
+    let cur_b = std.bytes.Bytes.with_capacity(4800u64)
+    let hdr = "/// BloodPad Long-Line Diff Audit (multi-KB single-line config)\nnamespace bloodpad.config\n\n"
+    base_b.push_str(hdr)
+    cur_b.push_str(hdr)
+    base_b.push_str("pub const PAYLOAD_SPEC: str = \"")
+    cur_b.push_str("pub const PAYLOAD_SPEC: str = \"")
+    for i in 0u64..120u64 {
+        if i == 56u64 {
+            base_b.push_str("segment_056:max_bytes=32768|")
+            cur_b.push_str("segment_056:max_bytes=65536|")
+        } else {
+            base_b.push_str("segment_${i}:chunk_limit=4096|")
+            cur_b.push_str("segment_${i}:chunk_limit=4096|")
+        }
+    }
+    base_b.push_str("\"\n\npub fn payload_version() -> u64 { 1u64 }\n")
+    cur_b.push_str("\"\n\npub fn payload_version() -> u64 { 2u64 }\n")
+    (
+        bloodpad.buffer.bytes_to_utf8_lossy(base_b.view_of()),
+        bloodpad.buffer.bytes_to_utf8_lossy(cur_b.view_of()),
+    )
 }
 
 priv fn setup_diff_fixture(
@@ -585,6 +611,17 @@ pub fn render_single_scene(
     } else if scene_name == "diff-inline" {
         bloodpad.state.reduce(mut state, .SetTheme { id: .ClassicLight })
         setup_diff_fixture(mut state, diff_scene_base_blood(), diff_scene_current_blood(), true, true)
+    } else if scene_name == "diff-long-line-sbs" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
+        let (lb, lc) = diff_long_line_fixture_pair()
+        setup_diff_fixture(mut state, lb, lc, true, false)
+        // Scroll horizontally directly to the intra-line change around col ~1,600 on the ~3.5 KB line
+        bloodpad.state.reduce(mut state, .DiffScrollToCol { col: 1580u64 })
+    } else if scene_name == "diff-long-line-inline" {
+        bloodpad.state.reduce(mut state, .SetTheme { id: .ClassicLight })
+        let (lb, lc) = diff_long_line_fixture_pair()
+        setup_diff_fixture(mut state, lb, lc, true, true)
+        bloodpad.state.reduce(mut state, .DiffScrollToCol { col: 1570u64 })
     } else if scene_name == "git-gutter-status" {
         bloodpad.state.reduce(mut state, .SetTheme { id: .ObsidianDark })
         setup_diff_fixture(mut state, git_gutter_scene_base(), git_gutter_scene_current(), false, false)

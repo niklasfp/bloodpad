@@ -340,6 +340,8 @@ priv fn load_grammar_file_into(mut s: bloodpad.model.EditorState, file_path: str
                 .Some(gi) => { s.grammars[gi] = move g }
                 .None => { s.grammars.push(move g) }
             }
+            s.grammars_rev += 1u64
+            s.diff_hl_grammar = 18446744073709551615u64
             true
         }
         .Err(_) => false
@@ -456,6 +458,7 @@ pub fn load_grammars_from_dir(mut s: bloodpad.model.EditorState, dir_path: str) 
             s.status_toast = "Ready · ${s.grammars.len()} languages loaded"
         }
         bloodpad.state.refresh_active_highlights(mut s)
+        bloodpad.state.refresh_diff_highlights(mut s)
     }
     loaded
 }
@@ -553,7 +556,10 @@ pub fn remove_installed_grammar(mut s: bloodpad.model.EditorState, scope_name: s
             }
         }
     }
+    s.grammars_rev += 1u64
+    s.diff_hl_grammar = 18446744073709551615u64
     bloodpad.state.refresh_active_highlights(mut s)
+    bloodpad.state.refresh_diff_highlights(mut s)
     Result.Ok("Removed $target_name ($scope_name)")
 }
 

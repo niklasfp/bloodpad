@@ -64,6 +64,10 @@ pub struct DiffDisplayRow {
     pub old_diff_hi: u64
     pub new_diff_lo: u64
     pub new_diff_hi: u64
+    pub old_diff_lo_col: u64 = 0u64
+    pub old_diff_hi_col: u64 = 0u64
+    pub new_diff_lo_col: u64 = 0u64
+    pub new_diff_hi_col: u64 = 0u64
     pub hunk_idx: Option<u64>
     pub separator_text: str = ""
 }
@@ -84,6 +88,7 @@ pub struct DiffDocument {
     pub base_bytes: Vec<u8> = []
     pub stats: diff.Stats = diff.Stats { added: 0u64, deleted: 0u64, equal: 0u64 }
     pub rows: Vec<DiffDisplayRow> = []
+    pub max_line_cols: u64 = 0u64
     pub hunk_row_starts: Vec<u64> = []
     pub total_hunks: u64 = 0u64
     pub active_hunk: u64 = 0u64
@@ -199,28 +204,254 @@ pub fn intraline_diff_bounds(old_s: str, new_s: str) -> (u64, u64, u64, u64) {
     (pref, old_hi, pref, new_hi)
 }
 
-/// Converts a UTF-8 byte offset in `text` to its visual monospace display column,
-/// expanding each `\t` to `tab_w` cells (matching Diff View tab expansion) and counting
-/// each Unicode scalar as one cell.
-pub fn display_col_for_byte(text: str, byte_off: u64, tab_w: u64 = 4u64) -> u64 {
+/// Returns `true` when Unicode scalar `cp` is a zero-width combining mark, variation selector,
+/// emoji modifier/tag, or zero-width joiner/format character that occupies 0 monospace display columns.
+priv fn is_zero_width_combining(cp: u32) -> bool {
+    if cp < 0x0300u32 { return false }
+    (cp >= 0x0300u32 && cp <= 0x036Fu32) ||
+        (cp >= 0x0483u32 && cp <= 0x0489u32) ||
+        (cp >= 0x0591u32 && cp <= 0x05BDu32) || cp == 0x05BFu32 ||
+        cp == 0x05C1u32 || cp == 0x05C2u32 || cp == 0x05C4u32 || cp == 0x05C5u32 || cp == 0x05C7u32 ||
+        (cp >= 0x0610u32 && cp <= 0x061Au32) || (cp >= 0x064Bu32 && cp <= 0x065Fu32) || cp == 0x0670u32 ||
+        (cp >= 0x06D6u32 && cp <= 0x06DCu32) || (cp >= 0x06DFu32 && cp <= 0x06E4u32) ||
+        cp == 0x06E7u32 || cp == 0x06E8u32 || (cp >= 0x06EAu32 && cp <= 0x06EDu32) ||
+        (cp >= 0x0900u32 && cp <= 0x0902u32) || cp == 0x093Au32 || cp == 0x093Cu32 ||
+        (cp >= 0x0941u32 && cp <= 0x0948u32) || cp == 0x094Du32 ||
+        (cp >= 0x0951u32 && cp <= 0x0957u32) || cp == 0x0962u32 || cp == 0x0963u32 ||
+        cp == 0x0E31u32 || (cp >= 0x0E34u32 && cp <= 0x0E3Au32) || (cp >= 0x0E47u32 && cp <= 0x0E4Eu32) ||
+        cp == 0x0EB1u32 || (cp >= 0x0EB4u32 && cp <= 0x0EBCu32) || (cp >= 0x0EC8u32 && cp <= 0x0ECDu32) ||
+        (cp >= 0x1AB0u32 && cp <= 0x1AFFu32) ||
+        (cp >= 0x1DC0u32 && cp <= 0x1DFFu32) ||
+        (cp >= 0x200Bu32 && cp <= 0x200Fu32) || cp == 0x2060u32 || cp == 0xFEFFu32 ||
+        (cp >= 0x20D0u32 && cp <= 0x20FFu32) ||
+        (cp >= 0xFE00u32 && cp <= 0xFE0Fu32) ||
+        (cp >= 0xFE20u32 && cp <= 0xFE2Fu32) ||
+        (cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32) ||
+        (cp >= 0xE0020u32 && cp <= 0xE007Fu32) ||
+        (cp >= 0xE0100u32 && cp <= 0xE01EFu32)
+}
+
+/// Returns `true` when Unicode scalar `cp` is an SMP emoji (`0x1F000..=0x1FFFF`, excluding
+/// zero-width skin-tone modifiers `0x1F3FB..=0x1F3FF` and 1-cell Symbols for Legacy Computing
+/// `0x1FB00..=0x1FBFF`). Code fonts render color SMP emoji at ~2.27 cells, so budgeting 3 display
+/// columns guarantees horizontal scroll reachability to the end of emoji-heavy lines.
+priv fn is_smp_emoji_scalar(cp: u32) -> bool {
+    cp >= 0x1F000u32 && cp <= 0x1FFFFu32 &&
+        !(cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32) &&
+        !(cp >= 0x1FB00u32 && cp <= 0x1FBFFu32)
+}
+
+/// Returns `true` when Unicode scalar `cp` is an East Asian Wide/Fullwidth character or
+/// true BMP emoji-presentation symbol that renders ~2 monospace cells wide.
+priv fn is_wide_display_scalar(cp: u32) -> bool {
+    if cp < 0x1100u32 { return false }
+    (cp >= 0x1100u32 && cp <= 0x115Fu32) ||
+        cp == 0x231Au32 || cp == 0x231Bu32 ||
+        (cp >= 0x23E9u32 && cp <= 0x23F3u32) ||
+        (cp >= 0x23F8u32 && cp <= 0x23FAu32) ||
+        cp == 0x25FDu32 || cp == 0x25FEu32 ||
+        cp == 0x2614u32 || cp == 0x2615u32 ||
+        (cp >= 0x2648u32 && cp <= 0x2653u32) ||
+        cp == 0x267Fu32 || cp == 0x2693u32 || cp == 0x26A1u32 ||
+        cp == 0x26AAu32 || cp == 0x26ABu32 ||
+        cp == 0x26BDu32 || cp == 0x26BEu32 ||
+        cp == 0x26C4u32 || cp == 0x26C5u32 ||
+        cp == 0x26CEu32 || cp == 0x26D4u32 || cp == 0x26EAu32 ||
+        cp == 0x26F2u32 || cp == 0x26F3u32 || cp == 0x26F5u32 || cp == 0x26FAu32 || cp == 0x26FDu32 ||
+        cp == 0x2705u32 || cp == 0x270Au32 || cp == 0x270Bu32 || cp == 0x2728u32 ||
+        cp == 0x274Cu32 || cp == 0x274Eu32 ||
+        (cp >= 0x2753u32 && cp <= 0x2755u32) || cp == 0x2757u32 ||
+        (cp >= 0x2795u32 && cp <= 0x2797u32) || cp == 0x27B0u32 || cp == 0x27BFu32 ||
+        cp == 0x2B1Bu32 || cp == 0x2B1Cu32 || cp == 0x2B50u32 || cp == 0x2B55u32 ||
+        (cp >= 0x2E80u32 && cp <= 0x303Eu32) ||
+        (cp >= 0x3041u32 && cp <= 0x33FFu32) ||
+        (cp >= 0x3400u32 && cp <= 0x4DBFu32) ||
+        (cp >= 0x4E00u32 && cp <= 0xA4CFu32) ||
+        (cp >= 0xA960u32 && cp <= 0xA97Fu32) ||
+        (cp >= 0xAC00u32 && cp <= 0xD7A3u32) ||
+        (cp >= 0xF900u32 && cp <= 0xFAFFu32) ||
+        (cp >= 0xFE10u32 && cp <= 0xFE19u32) ||
+        (cp >= 0xFE30u32 && cp <= 0xFE6Fu32) ||
+        (cp >= 0xFF01u32 && cp <= 0xFF60u32) ||
+        (cp >= 0xFFE0u32 && cp <= 0xFFE6u32) ||
+        (cp >= 0x16FE0u32 && cp <= 0x1B2FFu32) ||
+        (cp >= 0x20000u32 && cp <= 0x3FFFDu32)
+}
+
+/// Returns the monospace display column width (`0`, `1`, `2`, or `3`) of a non-ASCII Unicode scalar.
+priv fn scalar_display_width(cp: u32) -> u64 {
+    if is_zero_width_combining(cp) {
+        0u64
+    } else if is_smp_emoji_scalar(cp) {
+        3u64
+    } else if is_wide_display_scalar(cp) {
+        2u64
+    } else {
+        1u64
+    }
+}
+
+/// Steps backward from `byte_off` to the start byte of the preceding base (non-zero-width)
+/// Unicode scalar (skipping any intervening zero-width combining marks), or `0` if none exists.
+pub fn prev_base_char_boundary(text: str, byte_off: u64) -> u64 {
     let n = text.len()
-    let lim = if byte_off < n { byte_off } else { n }
+    let pos = text.floor_char_boundary(if byte_off < n { byte_off } else { n })
+    while pos > 0u64 {
+        let prev = text.floor_char_boundary(pos - 1u64)
+        let b = text.byte(prev)
+        if b < 0x80u8 {
+            return prev
+        }
+        let d = std.text.decode_char(text, prev)
+        pos = prev
+        if !is_zero_width_combining(d.c) {
+            return pos
+        }
+    }
+    0u64
+}
+
+/// Widens an intra-line byte diff start `diff_lo` backward onto its base scalar whenever `diff_lo`
+/// points at a zero-width combining mark (e.g., `e◌́` -> `e◌̀` or skin-tone modifier edits), so
+/// measured intra-line highlights cover the full grapheme cluster cleanly.
+pub fn widen_combining_diff_start(text: str, diff_lo: u64, diff_hi: u64) -> u64 {
+    let n = text.len()
+    if diff_hi <= diff_lo || diff_lo == 0u64 || diff_lo >= n { return diff_lo }
+    let lo = text.floor_char_boundary(diff_lo)
+    if lo >= n || text.byte(lo) < 0x80u8 { return lo }
+    let d = std.text.decode_char(text, lo)
+    if is_zero_width_combining(d.c) {
+        prev_base_char_boundary(text, lo)
+    } else {
+        lo
+    }
+}
+
+/// Widens a zero-column intra-line diff range (e.g., combining-mark-only edit `e◌́` -> `e◌̀`)
+/// to cover its base character column so the intra-line tint stays visible.
+priv fn widen_zero_width_diff_cols(lo_byte: u64, hi_byte: u64, lo_col: u64, hi_col: u64) -> (u64, u64) {
+    if hi_byte > lo_byte && lo_col == hi_col {
+        if lo_col > 0u64 {
+            (lo_col - 1u64, lo_col)
+        } else {
+            (0u64, 1u64)
+        }
+    } else {
+        (lo_col, hi_col)
+    }
+}
+
+/// Decodes one display cluster starting at `pos` (up to `limit`, with optional `max_scalars`
+/// backstop when `max_scalars > 0`), returning `(next_pos, width, scalars_consumed)`.
+/// - `\t` expands to `tw` cells (matching Diff View tab expansion).
+/// - A leading orphan zero-width combining mark at `pos` consumes 1 scalar with width `0`.
+/// - Any base scalar (ASCII or non-ASCII) absorbs all immediately following zero-width marks
+///   (`is_zero_width_combining`, including VS16 `0xFE0F` and keycap `0x20E3`); if any trailing
+///   mark is `0xFE0F` or `0x20E3` and `width < 3`, upgrades `width` to `3` cells so color emoji
+///   variation/keycap sequences (`⚠️`, `❤️`, `✔️`, `1️⃣`) budget identically to SMP emoji.
+priv fn next_cluster_step(
+    text: str,
+    pos: u64,
+    limit: u64,
+    tw: u64,
+    max_scalars: u64,
+) -> (u64, u64, u64) {
+    if pos >= limit { return (pos, 0u64, 0u64) }
+    let b = text.byte(pos)
+    let i = pos
+    let w: u64 = 0u64
+    let consumed: u64 = 1u64
+    if b < 0x80u8 {
+        i += 1u64
+        if b == '\t' {
+            return (i, tw, 1u64)
+        }
+        w = 1u64
+    } else if text.is_char_boundary(i) {
+        let d = std.text.decode_char(text, i)
+        i += d.len
+        w = scalar_display_width(d.c)
+        if w == 0u64 {
+            return (i, 0u64, 1u64)
+        }
+    } else {
+        return (i + 1u64, 0u64, 1u64)
+    }
+    while i < limit && (max_scalars == 0u64 || consumed < max_scalars) && text.byte(i) >= 0x80u8 && text.is_char_boundary(i) {
+        let dc = std.text.decode_char(text, i)
+        if !is_zero_width_combining(dc.c) { break }
+        if (dc.c == 0xFE0Fu32 || dc.c == 0x20E3u32) && w < 3u64 {
+            w = 3u64
+        }
+        i += dc.len
+        consumed += 1u64
+    }
+    (i, w, consumed)
+}
+
+/// Converts a UTF-8 byte range `[start_byte..end_byte)` in `text` to its visual monospace
+/// display column delta, expanding each `\t` to `tab_w` cells, counting zero-width combining
+/// marks as 0 cells, CJK/Fullwidth as 2 cells, and SMP/VS16 emoji as 3 cells.
+priv fn display_col_advance_bytes(text: str, start_byte: u64, end_byte: u64, tab_w: u64 = 4u64) -> u64 {
+    let n = text.len()
+    let lo = if start_byte < n { start_byte } else { n }
+    let hi = if end_byte < n { end_byte } else { n }
+    if hi <= lo { return 0u64 }
     let tw = if tab_w == 0u64 { 4u64 } else { tab_w }
     let col: u64 = 0u64
-    for i in 0u64..lim {
-        let b = text.byte(i)
-        if b == '\t' {
-            col += tw
-        } else if (b & 0xC0u8) != 0x80u8 {
-            col += 1u64
-        }
+    let i = text.floor_char_boundary(lo)
+    while i < hi {
+        let (next_i, w, _) = next_cluster_step(text, i, n, tw, 0u64)
+        col += w
+        i = next_i
     }
     col
 }
 
+/// Converts a UTF-8 byte offset in `text` to its visual monospace display column,
+/// expanding each `\t` to `tab_w` cells (matching Diff View tab expansion), counting
+/// zero-width combining marks as 0 cells, CJK/Fullwidth as 2 cells, and SMP/VS16 emoji as 3 cells.
+pub fn display_col_for_byte(text: str, byte_off: u64, tab_w: u64 = 4u64) -> u64 {
+    display_col_advance_bytes(text, 0u64, byte_off, tab_w)
+}
+
+/// Advances at most `cols` monospace display columns from `start_byte` (`O(cols)`),
+/// skipping zero-width combining marks (and keeping trailing combining marks attached to
+/// the final base character, bounded to `cols * 4 + 64` scalars), counting CJK/Fullwidth as
+/// 2 cells and SMP/VS16 emoji as 3 cells, always returning a valid UTF-8 char boundary `<= text.len()`.
+pub fn byte_off_advance_cols(text: str, start_byte: u64, cols: u64, tab_w: u64 = 4u64) -> u64 {
+    let n = text.len()
+    if start_byte >= n { return n }
+    let i = text.floor_char_boundary(start_byte)
+    if cols == 0u64 { return i }
+    let tw = if tab_w == 0u64 { 4u64 } else { tab_w }
+    let max_scalars = cols * 4u64 + 64u64
+    let scalars: u64 = 0u64
+    let used: u64 = 0u64
+    while i < n && used < cols && scalars < max_scalars {
+        let (next_i, w, step_scalars) = next_cluster_step(text, i, n, tw, max_scalars - scalars)
+        if w > 0u64 && used + w > cols { break }
+        used += w
+        i = next_i
+        scalars += step_scalars
+    }
+    i
+}
+
+/// Updates `max_cols` with the monospace display width of `text` (using an O(1) upper-bound skip).
+priv fn update_max_line_cols(mut max_cols: u64, text: str) {
+    let n = text.len()
+    if n == 0u64 || n * 4u64 <= max_cols { return }
+    let c = display_col_for_byte(text, n, 4u64)
+    if c > max_cols {
+        max_cols = c
+    }
+}
+
 /// Maps a visual monospace display column `target_col` to `(byte_off, lead_spaces)` in `text`.
 /// `byte_off` is always a valid UTF-8 char boundary; `lead_spaces` is non-zero when `target_col`
-/// lands partway through an expanded `\t` character.
+/// lands partway through an expanded `\t` character or a wide (2- or 3-cell) glyph/cluster.
+/// Zero-width combining marks do not advance the display column and stay attached to their base character.
 pub fn byte_off_for_display_col(text: str, target_col: u64, tab_w: u64 = 4u64) -> (u64, u64) {
     if target_col == 0u64 { return (0u64, 0u64) }
     let n = text.len()
@@ -231,19 +462,13 @@ pub fn byte_off_for_display_col(text: str, target_col: u64, tab_w: u64 = 4u64) -
         if col >= target_col {
             return (i, 0u64)
         }
-        let b = text.byte(i)
-        if b == '\t' {
-            if col + tw > target_col {
-                return (i + 1u64, col + tw - target_col)
+        let (next_i, w, _) = next_cluster_step(text, i, n, tw, 0u64)
+        i = next_i
+        if w > 0u64 {
+            if col + w > target_col {
+                return (i, col + w - target_col)
             }
-            col += tw
-            i += 1u64
-        } else {
-            col += 1u64
-            i += 1u64
-            while i < n && (text.byte(i) & 0xC0u8) == 0x80u8 {
-                i += 1u64
-            }
+            col += w
         }
     }
     (n, 0u64)
@@ -409,6 +634,7 @@ priv fn emit_edits_into_rows(
     mut rows: Vec<DiffDisplayRow>,
     mut hunk_row_starts: Vec<u64>,
     mut total_hunks: u64,
+    mut max_line_cols: u64,
 ) -> bool {
     let ei: u64 = 0u64
     let en = edits.len
@@ -428,6 +654,10 @@ priv fn emit_edits_into_rows(
                     // Always populate `new_text` from `current` so Inline layout displays live
                     // buffer text even when Ignore Whitespace treats differing spaces as Equal.
                     let txt_b = line_text_at(current, right_starts, bl)
+                    if layout is .SideBySide {
+                        update_max_line_cols(mut max_line_cols, txt_a)
+                    }
+                    update_max_line_cols(mut max_line_cols, txt_b)
                     rows.push(DiffDisplayRow {
                         kind: .Equal
                         old_line: .Some(al)
@@ -467,6 +697,24 @@ priv fn emit_edits_into_rows(
                                 let ot = line_text_at(base, left_starts, al)
                                 let nt = line_text_at(current, right_starts, bl)
                                 let (olo, ohi, nlo, nhi) = intraline_diff_bounds(ot, nt)
+                                let raw_olo_col = if ohi > olo { display_col_for_byte(ot, olo, 4u64) } else { 0u64 }
+                                let raw_ohi_col = if ohi > olo { raw_olo_col + display_col_advance_bytes(ot, olo, ohi, 4u64) } else { 0u64 }
+                                let raw_nlo_col = if nhi > nlo { display_col_for_byte(nt, nlo, 4u64) } else { 0u64 }
+                                let raw_nhi_col = if nhi > nlo { raw_nlo_col + display_col_advance_bytes(nt, nlo, nhi, 4u64) } else { 0u64 }
+                                if ohi > olo && ot.len() * 4u64 > max_line_cols {
+                                    let oc = raw_ohi_col + display_col_advance_bytes(ot, ohi, ot.len(), 4u64)
+                                    if oc > max_line_cols { max_line_cols = oc }
+                                } else {
+                                    update_max_line_cols(mut max_line_cols, ot)
+                                }
+                                if nhi > nlo && nt.len() * 4u64 > max_line_cols {
+                                    let nc = raw_nhi_col + display_col_advance_bytes(nt, nhi, nt.len(), 4u64)
+                                    if nc > max_line_cols { max_line_cols = nc }
+                                } else {
+                                    update_max_line_cols(mut max_line_cols, nt)
+                                }
+                                let (olo_col, ohi_col) = widen_zero_width_diff_cols(olo, ohi, raw_olo_col, raw_ohi_col)
+                                let (nlo_col, nhi_col) = widen_zero_width_diff_cols(nlo, nhi, raw_nlo_col, raw_nhi_col)
                                 rows.push(DiffDisplayRow {
                                     kind: .Modified
                                     old_line: .Some(al)
@@ -477,6 +725,10 @@ priv fn emit_edits_into_rows(
                                     old_diff_hi: ohi
                                     new_diff_lo: nlo
                                     new_diff_hi: nhi
+                                    old_diff_lo_col: olo_col
+                                    old_diff_hi_col: ohi_col
+                                    new_diff_lo_col: nlo_col
+                                    new_diff_hi_col: nhi_col
                                     hunk_idx: .Some(hunk_i)
                                 })
                             }
@@ -487,6 +739,7 @@ priv fn emit_edits_into_rows(
                                 }
                                 let al = ed.a_start + k
                                 let ot = line_text_at(base, left_starts, al)
+                                update_max_line_cols(mut max_line_cols, ot)
                                 rows.push(DiffDisplayRow {
                                     kind: .Deleted
                                     old_line: .Some(al)
@@ -507,6 +760,7 @@ priv fn emit_edits_into_rows(
                                 }
                                 let bl = ins.b_start + k
                                 let nt = line_text_at(current, right_starts, bl)
+                                update_max_line_cols(mut max_line_cols, nt)
                                 rows.push(DiffDisplayRow {
                                     kind: .Added
                                     old_line: .None
@@ -536,6 +790,15 @@ priv fn emit_edits_into_rows(
                                 } else {
                                     (0u64, 0u64)
                                 }
+                                let raw_olo_col = if ohi > olo { display_col_for_byte(ot, olo, 4u64) } else { 0u64 }
+                                let raw_ohi_col = if ohi > olo { raw_olo_col + display_col_advance_bytes(ot, olo, ohi, 4u64) } else { 0u64 }
+                                if ohi > olo && ot.len() * 4u64 > max_line_cols {
+                                    let oc = raw_ohi_col + display_col_advance_bytes(ot, ohi, ot.len(), 4u64)
+                                    if oc > max_line_cols { max_line_cols = oc }
+                                } else {
+                                    update_max_line_cols(mut max_line_cols, ot)
+                                }
+                                let (olo_col, ohi_col) = widen_zero_width_diff_cols(olo, ohi, raw_olo_col, raw_ohi_col)
                                 rows.push(DiffDisplayRow {
                                     kind: .Deleted
                                     old_line: .Some(al)
@@ -546,6 +809,8 @@ priv fn emit_edits_into_rows(
                                     old_diff_hi: ohi
                                     new_diff_lo: 0u64
                                     new_diff_hi: 0u64
+                                    old_diff_lo_col: olo_col
+                                    old_diff_hi_col: ohi_col
                                     hunk_idx: .Some(hunk_i)
                                 })
                             }
@@ -563,6 +828,15 @@ priv fn emit_edits_into_rows(
                                 } else {
                                     (0u64, 0u64)
                                 }
+                                let raw_nlo_col = if nhi > nlo { display_col_for_byte(nt, nlo, 4u64) } else { 0u64 }
+                                let raw_nhi_col = if nhi > nlo { raw_nlo_col + display_col_advance_bytes(nt, nlo, nhi, 4u64) } else { 0u64 }
+                                if nhi > nlo && nt.len() * 4u64 > max_line_cols {
+                                    let nc = raw_nhi_col + display_col_advance_bytes(nt, nhi, nt.len(), 4u64)
+                                    if nc > max_line_cols { max_line_cols = nc }
+                                } else {
+                                    update_max_line_cols(mut max_line_cols, nt)
+                                }
+                                let (nlo_col, nhi_col) = widen_zero_width_diff_cols(nlo, nhi, raw_nlo_col, raw_nhi_col)
                                 rows.push(DiffDisplayRow {
                                     kind: .Added
                                     old_line: .None
@@ -573,6 +847,8 @@ priv fn emit_edits_into_rows(
                                     old_diff_hi: 0u64
                                     new_diff_lo: nlo
                                     new_diff_hi: nhi
+                                    new_diff_lo_col: nlo_col
+                                    new_diff_hi_col: nhi_col
                                     hunk_idx: .Some(hunk_i)
                                 })
                             }
@@ -587,6 +863,7 @@ priv fn emit_edits_into_rows(
                         }
                         let al = ed.a_start + k
                         let ot = line_text_at(base, left_starts, al)
+                        update_max_line_cols(mut max_line_cols, ot)
                         rows.push(DiffDisplayRow {
                             kind: .Deleted
                             old_line: .Some(al)
@@ -618,6 +895,7 @@ priv fn emit_edits_into_rows(
                     }
                     let bl = ed.b_start + k
                     let nt = line_text_at(current, right_starts, bl)
+                    update_max_line_cols(mut max_line_cols, nt)
                     rows.push(DiffDisplayRow {
                         kind: .Added
                         old_line: .None
@@ -683,6 +961,7 @@ pub fn build_diff_document(
     let rows: Vec<DiffDisplayRow> = []
     let hunk_row_starts: Vec<u64> = []
     let total_hunks: u64 = 0u64
+    let max_line_cols: u64 = 0u64
     let truncated = false
 
     if view_opts.changes_only {
@@ -717,6 +996,7 @@ pub fn build_diff_document(
                 mut rows,
                 mut hunk_row_starts,
                 mut total_hunks,
+                mut max_line_cols,
             ) {
                 truncated = true
             }
@@ -732,6 +1012,7 @@ pub fn build_diff_document(
             mut rows,
             mut hunk_row_starts,
             mut total_hunks,
+            mut max_line_cols,
         )
     }
 
@@ -742,6 +1023,7 @@ pub fn build_diff_document(
         base_bytes: move saved_base
         stats: st
         rows: move rows
+        max_line_cols
         hunk_row_starts: move hunk_row_starts
         total_hunks
         active_hunk: 0u64
