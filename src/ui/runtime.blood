@@ -51,7 +51,76 @@ pub struct IdlePollContext {
     pub has_failed_watch_dirs: bool = false
 }
 
+/// Active non-blocking native macOS alert sheet (`ui.Window.show_alert`) awaiting `ui.EV_ALERT`.
+@derive(Copy, Eq)
+pub enum PendingNativeAlert {
+    None
+    UpdateRestart { alert_id: i32 }
+    ReloadDirtyTab { alert_id: i32, tab_idx: u64 }
+}
+
+/// Builds a native destructive `ui.Alert` asking the user before discarding unsaved edits on disk reload.
+pub fn build_dirty_reload_alert(title: str) -> ui.Alert {
+    let name = if title.is_empty() { "this document" } else { title }
+    ui.Alert {
+        title: "Discard Unsaved Changes?"
+        message: "Reloading \"$name\" from disk will discard your unsaved edits."
+        confirm: "Discard & Reload"
+        cancel: .Some("Cancel")
+        style: .Warning
+        action: .Destructive
+        replace: false
+    }
+}
+
+/// Builds a native confirmation `ui.Alert` asking to save dirty tabs before restarting into a staged update.
+pub fn build_update_restart_alert(version: str, dirty_count: u64) -> ui.Alert {
+    let ver = if version.is_empty() { "the new version" } else { "BloodPad v$version" }
+    let noun = if dirty_count == 1u64 { "1 unsaved tab" } else { "$dirty_count unsaved tabs" }
+    ui.Alert {
+        title: "Save Changes & Restart?"
+        message: "You have $noun. Save all modified files and restart into $ver?"
+        confirm: "Save & Restart"
+        cancel: .Some("Cancel")
+        style: .Warning
+        action: .Default
+        replace: false
+    }
+}
+
+/// Matches a `ui.EV_ALERT` completion event (`ev_a = AlertId.raw()`, `ev_b = ALERT_CONFIRM | ALERT_CANCEL`)
+/// against `pending`, clearing `pending` and returning the follow-up reducer message if matched.
+pub fn resolve_native_alert_event(
+    mut pending: PendingNativeAlert,
+    ev_a: i32,
+    ev_b: i32,
+) -> Option<bloodpad.model.Msg> {
+    let confirmed = ev_b == ui.ALERT_CONFIRM
+    match pending {
+        .None => .None
+        .UpdateRestart { alert_id } => {
+            if ev_a != alert_id { return .None }
+            pending = .None
+            if confirmed {
+                .Some(.ConfirmRestartToUpdate { save_dirty_first: true })
+            } else {
+                .Some(.SetToast { text: "Update restart cancelled" })
+            }
+        }
+        .ReloadDirtyTab { alert_id, tab_idx } => {
+            if ev_a != alert_id { return .None }
+            pending = .None
+            if confirmed {
+                .Some(.ConfirmReloadTab { idx: tab_idx })
+            } else {
+                .Some(.SetToast { text: "Reload cancelled — unsaved edits kept" })
+            }
+        }
+    }
+}
+
 /// Computes the main event-loop `poll_window` wait duration (ms):
+/// - `8 ms` while a smooth discrete mouse-wheel ease (`motion.WheelEase`) is animating (~120 Hz).
 /// - `16 ms` for animated GPU themes (60 FPS shaders).
 /// - `40 ms` while a hover tooltip timer or background update check/staging is active.
 /// - `125 ms` while any file-backed `tail_mode` tab requires the targeted `250 ms` open-fd `lstat`
@@ -63,6 +132,9 @@ pub fn compute_idle_poll_wait_ms(
     state: bloodpad.model.EditorState,
     ctx: IdlePollContext,
 ) -> u64 {
+    if bloodpad.state.has_active_wheel_ease(state) {
+        return 8u64
+    }
     if state.theme.is_gpu_fancy() {
         return 16u64
     }
@@ -354,6 +426,7 @@ priv fn process_pending_io(
     mut scene: ui.Scene<bloodpad.model.Msg>,
     job_ch: std.sync.Channel<UpdateBgJob>,
     mut svg_ctx: svg.Context,
+    mut pending_alert: PendingNativeAlert,
 )
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, walk.DarwinBulkSys, ui.WindowHost, ui.desktop.Host }
 {
@@ -390,7 +463,7 @@ priv fn process_pending_io(
             let existing_path = s.tabs[s.active_tab].path.clone()
             if existing_path.is_empty() {
                 s.pending_io = .SaveActiveTabAs
-                process_pending_io(mut s, mut sh, mut scene, job_ch, mut svg_ctx)
+                process_pending_io(mut s, mut sh, mut scene, job_ch, mut svg_ctx, mut pending_alert)
                 return
             }
             if s.settings.trim_trailing_on_save && !s.tabs[s.active_tab].buf.is_paged() {
@@ -428,15 +501,39 @@ priv fn process_pending_io(
         }
         .ReloadActiveTab => {
             if s.active_tab >= s.tabs.len() { return }
-            let tp = s.tabs[s.active_tab].path.clone()
+            let idx = s.active_tab
+            let tp = s.tabs[idx].path.clone()
             if tp.is_empty() {
                 bloodpad.state.reduce(mut s, .SetToast { text: "Tab is not backed by a file on disk" })
                 return
+            }
+            if s.tabs[idx].buf.dirty && (pending_alert is .None) {
+                if sh.show_alert(build_dirty_reload_alert(s.tabs[idx].title)) is .Some(aid) {
+                    pending_alert = .ReloadDirtyTab { alert_id: aid.raw(), tab_idx: idx }
+                    return
+                }
             }
             let threshold = s.settings.paged_threshold_mb * 1_048_576u64
             let _ = open_path_into_state(mut s, tp, threshold, true)
         }
         .ReloadTabAt { idx } => {
+            if idx >= s.tabs.len() { return }
+            bloodpad.state.reduce(mut s, .SelectTab { idx })
+            let tp = s.tabs[idx].path.clone()
+            if tp.is_empty() {
+                bloodpad.state.reduce(mut s, .SetToast { text: "Tab is not backed by a file on disk" })
+                return
+            }
+            if s.tabs[idx].buf.dirty && (pending_alert is .None) {
+                if sh.show_alert(build_dirty_reload_alert(s.tabs[idx].title)) is .Some(aid) {
+                    pending_alert = .ReloadDirtyTab { alert_id: aid.raw(), tab_idx: idx }
+                    return
+                }
+            }
+            let threshold = s.settings.paged_threshold_mb * 1_048_576u64
+            let _ = open_path_into_state(mut s, tp, threshold, true)
+        }
+        .ForceReloadTabAt { idx } => {
             if idx >= s.tabs.len() { return }
             bloodpad.state.reduce(mut s, .SelectTab { idx })
             let tp = s.tabs[idx].path.clone()
@@ -1184,6 +1281,7 @@ priv fn apply_live_msg(
     mut pending_focus: Option<ui.Id>,
     job_ch: std.sync.Channel<UpdateBgJob>,
     mut svg_ctx: svg.Context,
+    mut pending_alert: PendingNativeAlert,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, walk.DarwinBulkSys, ui.WindowHost, ui.desktop.Host, MacMenuSys } {
     let sink = ui.dispatch_prepare(mut scene)
     let prev_theme = state.theme
@@ -1292,7 +1390,7 @@ priv fn apply_live_msg(
             let bfk = scene.step_host_with(state, mut sh) { st, mut v => draw(st, mut v) }
             let _ = sh.present(mut scene, bfk, true)
         }
-        process_pending_io(mut state, mut sh, mut scene, job_ch, mut svg_ctx)
+        process_pending_io(mut state, mut sh, mut scene, job_ch, mut svg_ctx, mut pending_alert)
         state.busy_status = ""
     }
     if state.grammars.len() != prev_grammars_n {
@@ -1339,6 +1437,24 @@ priv fn apply_live_msg(
         md_scroll_id
     } else {
         code_id
+    }
+    if !(state.modal == prev_modal) {
+        // Prefer a native macOS window-attached alert sheet for UpdateRestartConfirm when supported;
+        // falls back transparently to the in-window modal on Linux, Windows, and headless runs.
+        if (state.modal is .UpdateRestartConfirm) && (pending_alert is .None) {
+            let dirty_n: u64 = 0u64
+            for ti in 0u64..state.tabs.len() {
+                if state.tabs[ti].buf.dirty { dirty_n += 1u64 }
+            }
+            let staged_ver = match state.update_status {
+                .StagedReady { staged } => staged.version.clone()
+                _ => ""
+            }
+            if sh.show_alert(build_update_restart_alert(staged_ver, dirty_n)) is .Some(aid) {
+                state.modal = .None
+                pending_alert = .UpdateRestart { alert_id: aid.raw() }
+            }
+        }
     }
     if !(state.modal == prev_modal) {
         if state.modal is .Settings && state.system_fonts.is_empty() {
@@ -1600,6 +1716,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
     let quick_open_input_id = modal_id.child("quick_open_card").child("qo_hdr").child("quick_open_input")
     let find_input_id = ui.key("root").child("shell").child("find_dock").child("find_card").child("find_row1").child("find_input")
     let pending_focus: Option<ui.Id> = .Some(initial_focus_widget_id(state))
+    let pending_alert: PendingNativeAlert = .None
 
     let dev_win: Option<ui.Window> = .None
     let dev_scene = ui.Scene.new<bloodpad.model.Msg>(376.0, 680.0)
@@ -1631,7 +1748,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
         is_headless: false
         is_ci: bloodpad.updates.is_ci_environment()
     }) {
-        apply_live_msg(mut state, mut sh, mut scene, .RequestUpdateCheck, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch, mut svg_ctx)
+        apply_live_msg(mut state, mut sh, mut scene, .RequestUpdateCheck, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch, mut svg_ctx, mut pending_alert)
     }
 
     let ev_buf = Vec.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
@@ -1644,6 +1761,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
     let tip_cfg = ui.kit.TooltipConfig { open_delay_ms: 320u32, cooldown_ms: 400u32, max_width: 340.0, side: .Bottom }
     let anim_start_ns = std.perf.now_ns()
     let last_anim_ns = anim_start_ns
+    let last_wheel_tick_ns: u64 = 0u64
     let last_tip_ns = anim_start_ns
     let fps_win_ns = anim_start_ns
     let fps_win_frames: u64 = 0u64
@@ -1701,6 +1819,20 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
                 state.anim_time_s = 4.2 + ((now_anim_ns - anim_start_ns).to_f64() / 1_000_000_000.0).to_f32()
                 scene.invalidate()
             }
+        }
+        if bloodpad.state.has_active_wheel_ease(state) {
+            let now_w_ns = std.perf.now_ns()
+            let dt_s: f64 = if last_wheel_tick_ns > 0u64 && now_w_ns > last_wheel_tick_ns {
+                (now_w_ns - last_wheel_tick_ns).to_f64() / 1_000_000_000.0
+            } else {
+                0.008
+            }
+            last_wheel_tick_ns = now_w_ns
+            if bloodpad.state.advance_smooth_scroll(mut state, dt_s) {
+                scene.invalidate()
+            }
+        } else {
+            last_wheel_tick_ns = 0u64
         }
         if std.os.macos() {
             let cm = MacMenuSys.chrome_metrics()
@@ -1796,6 +1928,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
                         last_md_parse_ns = now_md_ns
                         if bloodpad.state.refresh_markdown_preview_if_needed(mut state.tabs[act_i], state.grammars.view_of()) {
                             let _ = bloodpad.state.ensure_active_md_layout(mut state)
+                            bloodpad.state.sync_md_preview_live_state(mut state)
                             scene.invalidate()
                         }
                     }
@@ -1804,7 +1937,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
                 if md_ready && state.tabs[act_i].preview.md_inline_loaded_rev != state.tabs[act_i].buf.rev && (state.pending_io is .None) {
                     bloodpad.state.sync_active_markdown_preview(mut state)
                     if !(state.pending_io is .None) {
-                        process_pending_io(mut state, mut sh, mut scene, job_ch, mut svg_ctx)
+                        process_pending_io(mut state, mut sh, mut scene, job_ch, mut svg_ctx, mut pending_alert)
                         scene.invalidate()
                     }
                 }
@@ -1821,7 +1954,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
                         let now_gif_ns = std.perf.now_ns()
                         if now_gif_ns > last_gif_tick_ns && (now_gif_ns - last_gif_tick_ns) >= d_ms * 1_000_000u64 {
                             last_gif_tick_ns = now_gif_ns
-                            apply_live_msg(mut state, mut sh, mut scene, .GifStepFrame { delta: 1 }, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch, mut svg_ctx)
+                            apply_live_msg(mut state, mut sh, mut scene, .GifStepFrame { delta: 1 }, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch, mut svg_ctx, mut pending_alert)
                         }
                     }
                 }
@@ -2003,6 +2136,17 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
             if ev.kind == WATCH_WAKE_EVENT_KIND {
                 continue
             }
+            if ev.kind == ui.EV_ALERT {
+                if resolve_native_alert_event(mut pending_alert, ev.a, ev.b) is .Some(alert_msg) {
+                    apply_live_msg(mut state, mut sh, mut scene, move alert_msg, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch, mut svg_ctx, mut pending_alert)
+                }
+                continue
+            }
+            if ev.kind == ui.engine.EV_SCROLL {
+                state.wheel_event_notch = ui.engine.wheel_notch(ev.mods)
+                state.wheel_event_page = ui.engine.wheel_page(ev.mods)
+                state.wheel_event_ns = ev.t_ns
+            }
             if ev.kind == 3u32 || ev.kind == 4u32 || ev.kind == 5u32 {
                 ptr_x = ev.a.to_f32() / 16.0
                 ptr_y = ev.b.to_f32() / 16.0
@@ -2039,7 +2183,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
                         pump = move next_p
                     }
                     .On { msg } => {
-                        apply_live_msg(mut state, mut sh, mut scene, move msg, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch, mut svg_ctx)
+                        apply_live_msg(mut state, mut sh, mut scene, move msg, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch, mut svg_ctx, mut pending_alert)
                         pump = rd.after_on(mut scene)
                     }
                 }
@@ -2103,7 +2247,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
                 if cmd == 0u32 { break }
                 if is_menu_tag_enabled(state, cmd) {
                     if map_macos_menu_cmd(cmd, state) is .Some(m) {
-                        apply_live_msg(mut state, mut sh, mut scene, move m, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch, mut svg_ctx)
+                        apply_live_msg(mut state, mut sh, mut scene, move m, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch, mut svg_ctx, mut pending_alert)
                     }
                 }
             }
@@ -2152,7 +2296,7 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
                         }
                         .On { msg } => {
                             let is_force = msg is .DevForceRepaint
-                            apply_live_msg(mut state, mut sh, mut scene, move msg, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch, mut svg_ctx)
+                            apply_live_msg(mut state, mut sh, mut scene, move msg, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch, mut svg_ctx, mut pending_alert)
                             if is_force { scene.invalidate() }
                             dev_scene.invalidate()
                             dpump = drd.after_on(mut dev_scene)
@@ -2178,11 +2322,11 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
         loop {
             match evt_ch.try_recv() {
                 .Ok(.CheckDone { gen, channel, outcome }) => {
-                    apply_live_msg(mut state, mut sh, mut scene, .ApplyUpdateCheckResult { gen, channel, outcome }, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch, mut svg_ctx)
+                    apply_live_msg(mut state, mut sh, mut scene, .ApplyUpdateCheckResult { gen, channel, outcome }, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch, mut svg_ctx, mut pending_alert)
                     scene.invalidate()
                 }
                 .Ok(.StageDone { gen, res }) => {
-                    apply_live_msg(mut state, mut sh, mut scene, .ApplyUpdateStageResult { gen, res }, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch, mut svg_ctx)
+                    apply_live_msg(mut state, mut sh, mut scene, .ApplyUpdateStageResult { gen, res }, code_id, modal_id, goto_input_id, palette_input_id, quick_open_input_id, find_input_id, mut pending_focus, job_ch, mut svg_ctx, mut pending_alert)
                     scene.invalidate()
                 }
                 .Err(_) => break

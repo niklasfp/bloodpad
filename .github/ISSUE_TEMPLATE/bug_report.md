@@ -9,7 +9,7 @@ labels: ["bug"]
 
 - **BloodPad version / commit:** <!-- run `blood run -- --version` -->
 - **OS & architecture:** <!-- e.g., macOS 15 (Apple Silicon), Ubuntu 24.04 (x86_64), Windows 11 -->
-- **Blood toolchain:** <!-- e.g., `blood 0.0.26` -->
+- **Blood toolchain:** <!-- e.g., `blood 0.0.28` -->
 - **Theme:** <!-- e.g., Obsidian Dark, Boreal Aurora (GPU), Classic Light -->
 - **File mode (if applicable):** <!-- In-Memory or PAGED 64K -->
 

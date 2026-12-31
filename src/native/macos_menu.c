@@ -13,6 +13,26 @@
 #include <objc/runtime.h>
 #include <objc/message.h>
 
+// Embedded Info.plist metadata for unbundled macOS launches (e.g. `blood run --release`
+// or `./bloodpad`). Without `CFBundleName`, macOS uses the raw executable filename as
+// the bold Application menu title; `blood run` executes a ~104-character hashed cache
+// binary, which overflows the left side of notched MacBook menu bars and pushes
+// `File | Edit | Selection | Search | View | Language | Window` past the notch.
+// Packaged `BloodPad.app` bundles read `Contents/Info.plist` first.
+static const char bp_embedded_info_plist[] __attribute__((used, section("__TEXT,__info_plist"))) =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+    "<plist version=\"1.0\">\n"
+    "<dict>\n"
+    "\t<key>CFBundleName</key>\n"
+    "\t<string>BloodPad</string>\n"
+    "\t<key>CFBundleDisplayName</key>\n"
+    "\t<string>BloodPad</string>\n"
+    "\t<key>NSHighResolutionCapable</key>\n"
+    "\t<true/>\n"
+    "</dict>\n"
+    "</plist>\n";
+
 #define BP_CMD_RING_CAP 64u
 #define BP_CMD_RING_MASK (BP_CMD_RING_CAP - 1u)
 #define BP_MAX_MENU_TAG 560u

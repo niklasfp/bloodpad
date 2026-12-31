@@ -6,7 +6,7 @@ namespace bloodpad.model
 /// stamp prerelease versions and the commit SHA into these constants before `blood build --release`.
 pub const APP_VERSION: str = "0.1.0"
 pub const BUILD_GIT_SHA: str = "dev"
-pub const BUILD_TOOLCHAIN: str = "blood 0.0.26"
+pub const BUILD_TOOLCHAIN: str = "blood 0.0.28"
 /// Comma-separated Ed25519 trust root (`key_id:base64_32b,...`) injected at release build time
 /// from `BLOODPAD_UPDATE_PUBLIC_KEYS`. Empty in local dev/source builds (suppressing auto-checks).
 pub const EMBEDDED_UPDATE_PUBLIC_KEYS: str = ""
@@ -242,6 +242,7 @@ pub enum PendingIo {
     SaveAllTabs
     ReloadActiveTab
     ReloadTabAt { idx: u64 }
+    ForceReloadTabAt { idx: u64 }
     RevealActiveFile
     RevealPath { path: str }
     LoadGrammarDialog
@@ -547,6 +548,17 @@ pub struct EditorState {
     pub diff_hl_end: u64 = 0u64
     // Deferred GPU texture release queue (freed post-present to prevent stale-frame UAF)
     pub stale_gpu_images: Vec<ui.ImageId> = []
+    // Smooth discrete mouse-wheel scrolling (`motion.WheelEase` / `motion.WheelDeltaKind`, Blood 0.0.28)
+    pub wheel_event_notch: bool = false
+    pub wheel_event_page: bool = false
+    pub wheel_event_ns: u64 = 0u64
+    pub wheel_delta_kind: motion.WheelDeltaKind = motion.WheelDeltaKind.Idle
+    pub editor_wheel_ease: Option<motion.WheelEase> = .None
+    pub editor_wheel_row_h: f32 = 20.0
+    pub split_wheel_ease: Option<motion.WheelEase> = .None
+    pub split_wheel_row_h: f32 = 20.0
+    pub diff_wheel_ease: Option<motion.WheelEase> = .None
+    pub diff_wheel_row_h: f32 = 20.0
 }
 
 /// One searchable entry in the cross-platform Command Palette (`Cmd+K` / `Ctrl+K`).
@@ -635,6 +647,7 @@ pub enum Msg {
     RequestSaveAll
     RequestReload
     RequestReloadTab { idx: u64 }
+    ConfirmReloadTab { idx: u64 }
     RequestRevealInFinder
     RequestRevealTab { idx: u64 }
     RequestCopyTabPath { idx: u64 }

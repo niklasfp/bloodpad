@@ -3,7 +3,7 @@
 Package {
     name: "bloodpad"
     version: "0.1.0"
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     src: "src"
     entry: "bloodpad.main"
     ffi: Ffi {
@@ -14,6 +14,8 @@ Package {
     }
     deps: [
         Dep { name: "regex", source: .Blood }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "ui.doc", source: .Blood }
         Dep { name: "ui.tokens", source: .Blood }
         Dep {
             name: "ui"

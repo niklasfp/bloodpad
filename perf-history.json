@@ -100,6 +100,44 @@
           "aurora_frame_us": 5414,
           "syntax_lps": 296522,
           "piece_seq_ns": 39
+        },
+        {
+          "label": "v0.0.26 Features Complete",
+          "timestamp": "2026-12-31 10:16 UTC",
+          "git_sha": "5a4c404",
+          "toolchain": "blood 0.0.26",
+          "is_baseline": false,
+          "cold_ttfr_us": 75053,
+          "warm_ttfr_us": 14975,
+          "startup_fp_bytes": 1786192,
+          "mem_100mb_fp_bytes": 17269096,
+          "gpu_session_fp_bytes": 74482432,
+          "exe_bytes": 9102525,
+          "src_bytes": 2739376,
+          "code_frame_us": 3384,
+          "scroll_50mb_us": 3356,
+          "aurora_frame_us": 4878,
+          "syntax_lps": 341759,
+          "piece_seq_ns": 36
+        },
+        {
+          "label": "Blood 0.0.28",
+          "timestamp": "2026-12-31 10:16 UTC",
+          "git_sha": "d7e7c4d",
+          "toolchain": "blood 0.0.28",
+          "is_baseline": false,
+          "cold_ttfr_us": 76763,
+          "warm_ttfr_us": 14481,
+          "startup_fp_bytes": 1786192,
+          "mem_100mb_fp_bytes": 17367424,
+          "gpu_session_fp_bytes": 75547392,
+          "exe_bytes": 9068381,
+          "src_bytes": 2763187,
+          "code_frame_us": 3105,
+          "scroll_50mb_us": 3274,
+          "aurora_frame_us": 4874,
+          "syntax_lps": 345703,
+          "piece_seq_ns": 37
         }
       ]
     }

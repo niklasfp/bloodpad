@@ -1221,8 +1221,64 @@ pub fn MdLayoutCache.y_for_source_line(cache: MdLayoutCache, line: u64) -> f32 {
     }
     let prev_y = cache.rows[prev_i].y
     if cur_ln <= prev_ln { return prev_y }
+    // A blank separator line right after a heading or horizontal rule belongs after that
+    // block rather than slicing the heading text in half.
+    let prev_last = cache.rows[lo - 1u64].kind
+    if (prev_last is .HeadingLine) || (prev_last is .HorizontalRule) {
+        return cur_y
+    }
     let frac = ((line - prev_ln).to_f64() / (cur_ln - prev_ln).to_f64()).to_f32()
     prev_y + (cur_y - prev_y) * frac
+}
+
+/// Inverse of `y_for_source_line`: maps a visual scroll `y` offset back to a 0-indexed source line
+/// in O(log N) time for bidirectional Markdown Split Preview scroll sync.
+pub fn MdLayoutCache.source_line_for_y(cache: MdLayoutCache, y: f32) -> u64 {
+    let n = cache.rows.len()
+    if n == 0u64 || y <= 0.0 { return 0u64 }
+    if y >= cache.total_h {
+        return cache.rows[n - 1u64].src_line
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if cache.rows[mid].y + cache.rows[mid].h <= y {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let idx = if lo < n { lo } else { n - 1u64 }
+    let cur_ln = cache.rows[idx].src_line
+    let run_start = idx
+    while run_start > 0u64 && cache.rows[run_start - 1u64].src_line == cur_ln {
+        run_start -= 1u64
+    }
+    let run_end = idx + 1u64
+    while run_end < n && cache.rows[run_end].src_line == cur_ln {
+        run_end += 1u64
+    }
+    if run_end >= n {
+        return cur_ln
+    }
+    let next_ln = cache.rows[run_end].src_line
+    if next_ln <= cur_ln + 1u64 {
+        return cur_ln
+    }
+    let last_kind = cache.rows[run_end - 1u64].kind
+    if (last_kind is .HeadingLine) || (last_kind is .HorizontalRule) {
+        return cur_ln
+    }
+    let y0 = cache.rows[run_start].y
+    let y1 = cache.rows[run_end].y
+    if y1 <= y0 || y <= y0 {
+        return cur_ln
+    }
+    let frac = ((y - y0).to_f64() / (y1 - y0).to_f64())
+    let clamped = if frac < 0.0 { 0.0 } else if frac > 0.9999 { 0.9999 } else { frac }
+    let delta = (clamped * (next_ln - cur_ln).to_f64()).to_u64()
+    cur_ln + delta
 }
 
 /// Returns `true` for zero-width Unicode combining marks and format characters.
