@@ -1759,3 +1759,783 @@ test "Markdown preview renders emoji-dense README prose, lists, and blockquotes 
         assert saw_status_row && saw_stars_row && saw_list_emoji && saw_quote_emoji
     }
 }
+
+test "UI: 30,000-byte single-line diff scrolls past col 512 smoothly without wrapping or re-tokenizing" {
+    let base_b = std.bytes.Bytes.with_capacity(30_004u64)
+    let cur_b = std.bytes.Bytes.with_capacity(30_005u64)
+    for i in 0u64..30_000u64 {
+        let ch: u8 = if (i % 16u64) == 0u64 { 'w' } else { 'a' }
+        base_b.push_byte(ch)
+        if i == 15_000u64 {
+            cur_b.push_byte(' ')
+        }
+        cur_b.push_byte(ch)
+    }
+    base_b.push_byte('\n')
+    cur_b.push_byte('\n')
+    let cur_s = bloodpad.buffer.bytes_to_utf8_lossy(cur_b.view_of())
+
+    let st = bloodpad.state.state_with_tab("AGENTS.md", "/repo/AGENTS.md", bloodpad.buffer.TextBuffer.from_str(cur_s))
+    bloodpad.state.reduce(mut st, .SetViewportSize { w: 1280.0, h: 800.0 })
+    bloodpad.state.reduce(mut st, .ApplyDiffBaseLoaded {
+        tab_idx: 0u64
+        target: .Saved
+        base_label: "Saved on Disk"
+        base_bytes: std.bytes.Bytes.into_vec(move base_b)
+        error: ""
+    })
+    assert bloodpad.state.diff_is_active(st)
+    assert st.diff_doc.max_line_cols == 30_001u64
+    assert st.diff_hl_rows.len() == 1u64
+    assert st.diff_hl_start == 0u64 && st.diff_hl_end == 1u64
+    assert st.diff_hl_doc_ver == st.diff_doc_ver
+
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1280.0, 800.0)
+    scene.invalidate()
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+
+    // 1. Horizontal scrollbar is present for long lines
+    let diff_id = ui.key("root").child("shell").child("editor_body").child("diff_view")
+    assert scene.rect_of(diff_id.child("diff_h_scrollbar")).is_some()
+    assert scene.rect_of(diff_id.child("diff_h_scrollbar").child("diff_h_thumb")).is_some()
+
+    // 2. At col 0, off-screen intra-line highlight at col 15,000 is culled and row text does not wrap
+    let row0 = diff_id.child("diff_body_row").child("diff_surface").index(0u64)
+    let r_code = row0.child("dr").child("drc")
+    assert scene.rect_of(r_code.child("drc_whw").child("drc_whr")).is_none()
+    let r_row_rect = scene.rect_of(row0)
+    let r_toks_rect = scene.rect_of(r_code.child("drc_toks"))
+    assert r_row_rect.is_some() && r_toks_rect.is_some()
+
+    // 3. Smooth fractional trackpad horizontal accumulator (`diff_scroll_x_px_acc`) & edge zeroing
+    bloodpad.state.reduce(mut st, .DiffScrollWheel { dx: -3.0, dy: 0.0, row_h: 20.0, char_w: 8.2, precise: true })
+    assert st.diff_scroll_col == 0u64 && st.diff_scroll_x_px_acc == 0.0
+    bloodpad.state.reduce(mut st, .DiffScrollWheel { dx: 3.0, dy: 0.0, row_h: 20.0, char_w: 8.2, precise: true })
+    assert st.diff_scroll_col == 0u64 && st.diff_scroll_x_px_acc > 2.5
+    bloodpad.state.reduce(mut st, .DiffScrollWheel { dx: 3.0, dy: 0.0, row_h: 20.0, char_w: 8.2, precise: true })
+    assert st.diff_scroll_col == 0u64 && st.diff_scroll_x_px_acc > 5.5
+    bloodpad.state.reduce(mut st, .DiffScrollWheel { dx: 3.0, dy: 0.0, row_h: 20.0, char_w: 8.2, precise: true })
+    assert st.diff_scroll_col == 1u64 && st.diff_scroll_x_px_acc > 0.0 && st.diff_scroll_x_px_acc < 2.0
+
+    // 4. Horizontal scroll past old 512 cap all the way to col 15,000 + ZERO re-tokenization proof!
+    let sentinel = bloodpad.textmate.TokenSpan { start: 0u64, end: 30_001u64, scope: "sentinel.cache", role: .Keyword }
+    st.diff_hl_rows[0].new_spans = [move sentinel]
+    bloodpad.state.reduce(mut st, .DiffScrollToCol { col: 15_000u64 })
+    assert st.diff_scroll_col == 15_000u64
+    assert st.diff_scroll_x_px_acc == 0.0
+    assert st.diff_hl_rows[0].new_spans.len() == 1u64
+    assert st.diff_hl_rows[0].new_spans[0].scope == "sentinel.cache"
+
+    // Restore authentic spans and simulate 60 horizontal scroll frames across col 14,960..15,020
+    st.diff_hl_doc_ver = 0u64
+    bloodpad.state.refresh_diff_highlights(mut st)
+    let expected_row_h: f32 = match r_row_rect {
+        .Some(rr) => rr.h
+        .None => 22.0
+    }
+    for fi in 0u64..60u64 {
+        bloodpad.state.reduce(mut st, .DiffScrollToCol { col: 14_960u64 + fi })
+        scene.invalidate()
+        let _ = scene.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+        // Check rendered trailing text span height stays strictly single-line (no vertical wrapping!)
+        let last_si = if st.diff_hl_rows[0].new_spans.len() > 0u64 { st.diff_hl_rows[0].new_spans.len() - 1u64 } else { 0u64 }
+        let tok_rect = scene.rect_of(r_code.child("drc_toks").child("drc_t_$last_si"))
+        assert tok_rect.is_some()
+        if tok_rect is .Some(tr) {
+            assert tr.h > 4.0 && tr.h <= expected_row_h + 2.0
+        }
+        if fi == 30u64 {
+            // At col 14,990, the 1-space edit at col 15,000 is visible with intra-line highlight!
+            let whr = scene.rect_of(r_code.child("drc_whw").child("drc_whr"))
+            assert whr.is_some()
+            if whr is .Some(hr) {
+                assert hr.w >= 6.0 && hr.w < 40.0
+            }
+            // Horizontal scrollbar thumb sits near ~50% of the track at col 14,990 / 30,001
+            let hsb_r = scene.rect_of(diff_id.child("diff_h_scrollbar"))
+            let hth_r = scene.rect_of(diff_id.child("diff_h_scrollbar").child("diff_h_thumb"))
+            assert hsb_r.is_some() && hth_r.is_some()
+            if hsb_r is .Some(sr) && hth_r is .Some(tr) {
+                assert tr.x > sr.x + sr.w * 0.40 && tr.x < sr.x + sr.w * 0.60
+            }
+        }
+    }
+
+    // 5. Inline layout also renders cleanly at col 14,990 with horizontal scrollbar and single-line text
+    bloodpad.state.reduce(mut st, .ToggleDiffLayout)
+    bloodpad.state.reduce(mut st, .DiffScrollToCol { col: 14_990u64 })
+    scene.invalidate()
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    assert scene.rect_of(diff_id.child("diff_h_scrollbar")).is_some()
+    let inl_row1 = diff_id.child("diff_body_row").child("diff_surface").index(1u64)
+    assert scene.rect_of(inl_row1.child("dic").child("dic_whw").child("dic_whr")).is_some()
+
+    // 6. Multi-row sliding-window `diff_hl_rows` cache reuse on vertical scroll
+    let mb = std.bytes.Bytes.with_capacity(2048u64)
+    let mc = std.bytes.Bytes.with_capacity(2048u64)
+    for li in 0u64..80u64 {
+        mb.push_str("let line_$li = $li\n")
+        if li == 0u64 {
+            mc.push_str("let line_0 = 999\n")
+        } else {
+            mc.push_str("let line_$li = $li\n")
+        }
+    }
+    let st2 = bloodpad.state.state_with_tab("multi.blood", "/repo/multi.blood", bloodpad.buffer.TextBuffer.from_str(bloodpad.buffer.bytes_to_utf8_lossy(mc.view_of())))
+    bloodpad.state.reduce(mut st2, .SetViewportRows { rows: 20u64 })
+    bloodpad.state.reduce(mut st2, .ApplyDiffBaseLoaded {
+        tab_idx: 0u64
+        target: .Saved
+        base_label: "Saved on Disk"
+        base_bytes: std.bytes.Bytes.into_vec(move mb)
+        error: ""
+    })
+    assert st2.diff_hl_start == 0u64 && st2.diff_hl_end > 15u64
+    let reuse_sentinel = bloodpad.textmate.TokenSpan { start: 0u64, end: 5u64, scope: "sentinel.reuse", role: .Keyword }
+    st2.diff_hl_rows[10].new_spans = [move reuse_sentinel]
+    bloodpad.state.reduce(mut st2, .DiffScrollLines { delta: 3 })
+    assert st2.diff_hl_start == 3u64
+    assert st2.diff_hl_rows[7].row_idx == 10u64
+    assert st2.diff_hl_rows[7].new_spans.len() == 1u64
+    assert st2.diff_hl_rows[7].new_spans[0].scope == "sentinel.reuse"
+
+    // 7. Closing Diff View clears `diff_hl_rows` and zeroes `diff_scroll_x_px_acc`
+    bloodpad.state.reduce(mut st2, .CloseDiffView)
+    assert !st2.diff_open
+    assert st2.diff_hl_rows.is_empty()
+    assert st2.diff_scroll_x_px_acc == 0.0
+}
+
+test "UI: Diff View NFD combining-mark lines fill pane width, grammar replacement refreshes spans, and ZoomOut clamps scroll_col" {
+    // 1. NFD combining-mark 600-scalar (300-base-char) line fills the full visible pane width without wrapping
+    let nfd_base = std.bytes.Bytes.with_capacity(910u64)
+    let nfd_cur = std.bytes.Bytes.with_capacity(910u64)
+    for i in 0u64..300u64 {
+        nfd_base.push_byte('e')
+        nfd_base.push_byte(0xCCu8)
+        nfd_base.push_byte(0x81u8)
+        nfd_cur.push_byte(if i == 250u64 { 'a' } else { 'e' })
+        nfd_cur.push_byte(0xCCu8)
+        nfd_cur.push_byte(0x81u8)
+    }
+    nfd_base.push_byte('\n')
+    nfd_cur.push_byte('\n')
+    let nfd_cur_s = bloodpad.buffer.bytes_to_utf8_lossy(nfd_cur.view_of())
+
+    let st = bloodpad.state.state_with_tab("notes.txt", "/repo/notes.txt", bloodpad.buffer.TextBuffer.from_str(nfd_cur_s))
+    bloodpad.state.reduce(mut st, .SetViewportSize { w: 1280.0, h: 800.0 })
+    bloodpad.state.reduce(mut st, .ApplyDiffBaseLoaded {
+        tab_idx: 0u64
+        target: .Saved
+        base_label: "Saved on Disk"
+        base_bytes: std.bytes.Bytes.into_vec(move nfd_base)
+        error: ""
+    })
+    assert st.diff_doc.max_line_cols == 300u64
+
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1280.0, 800.0)
+    scene.invalidate()
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    let diff_id = ui.key("root").child("shell").child("editor_body").child("diff_view")
+    let row0 = diff_id.child("diff_body_row").child("diff_surface").index(0u64)
+    let r_code = row0.child("dr").child("drc")
+    let pane_rect = scene.rect_of(r_code)
+    let pl_rect: Option<ui.Rect> = match scene.rect_of(r_code.child("drc_toks").child("drc_t_0")) {
+        .Some(r) => .Some(r)
+        .None => scene.rect_of(r_code.child("drc_toks").child("drc_pl"))
+    }
+    let row_rect = scene.rect_of(row0)
+    assert pane_rect.is_some() && pl_rect.is_some() && row_rect.is_some()
+    if pane_rect is .Some(pr) && pl_rect is .Some(tr) && row_rect is .Some(rr) {
+        // Rendered text must span at least the full visible code pane width (never truncated at ~62%)
+        assert tr.w >= pr.w
+        // Strictly single-line (no vertical wrapping)
+        assert tr.h > 4.0 && tr.h <= rr.h + 2.0
+    }
+
+    // 2. ZoomOut at max horizontal scroll clamps diff_scroll_col immediately
+    let long_b = std.bytes.Bytes.with_capacity(260u64)
+    let long_c = std.bytes.Bytes.with_capacity(260u64)
+    for i in 0u64..240u64 {
+        long_b.push_byte('a')
+        long_c.push_byte(if i == 200u64 { 'z' } else { 'a' })
+    }
+    long_b.push_byte('\n')
+    long_c.push_byte('\n')
+    let stz = bloodpad.state.state_with_tab("wide.blood", "/repo/wide.blood", bloodpad.buffer.TextBuffer.from_str(bloodpad.buffer.bytes_to_utf8_lossy(long_c.view_of())))
+    bloodpad.state.reduce(mut stz, .SetViewportSize { w: 1280.0, h: 800.0 })
+    bloodpad.state.reduce(mut stz, .ZoomIn)
+    bloodpad.state.reduce(mut stz, .ZoomIn)
+    bloodpad.state.reduce(mut stz, .ZoomIn)
+    bloodpad.state.reduce(mut stz, .ApplyDiffBaseLoaded {
+        tab_idx: 0u64
+        target: .Saved
+        base_label: "Saved on Disk"
+        base_bytes: std.bytes.Bytes.into_vec(move long_b)
+        error: ""
+    })
+    let max_before = bloodpad.state.max_diff_scroll_col(stz)
+    assert max_before > 40u64
+    bloodpad.state.reduce(mut stz, .DiffScrollToCol { col: max_before })
+    assert stz.diff_scroll_col == max_before
+    bloodpad.state.reduce(mut stz, .ZoomOut)
+    let max_after = bloodpad.state.max_diff_scroll_col(stz)
+    assert max_after < max_before
+    assert stz.diff_scroll_col == max_after
+    assert stz.diff_scroll_x_px_acc == 0.0
+
+    // 3. In-place grammar replacement at the same index via `.GrammarLoaded` refreshes `diff_hl_rows`
+    let stg = bloodpad.state.state_with_tab("demo.blood", "/repo/demo.blood", bloodpad.buffer.TextBuffer.from_str("magic_token = 42\n"))
+    bloodpad.state.reduce(mut stg, .ApplyDiffBaseLoaded {
+        tab_idx: 0u64
+        target: .Saved
+        base_label: "Saved on Disk"
+        base_bytes: std.bytes.of_str("magic_token = 10\n")
+        error: ""
+    })
+    let g_idx = stg.tabs[0].grammar_idx
+    let orig_scope = stg.grammars[g_idx].scope_name.clone()
+    let rev_before = stg.grammars_rev
+    assert stg.diff_hl_rows.len() == 1u64
+    let had_custom_before = false
+    for si in 0u64..stg.diff_hl_rows[0].new_spans.len() {
+        if stg.diff_hl_rows[0].new_spans[si].scope == "entity.name.custom.override" {
+            had_custom_before = true
+        }
+    }
+    assert !had_custom_before
+
+    let override_json = "{\n  \"name\": \"CustomOverride\",\n  \"scopeName\": \"${orig_scope}\",\n  \"fileTypes\": [\"blood\"],\n  \"patterns\": [\n    { \"name\": \"entity.name.custom.override\", \"match\": \"\\\\bmagic_token\\\\b\" }\n  ]\n}"
+    let parsed = bloodpad.textmate.parse_tmlanguage_json(override_json)
+    let .Ok(new_g) = move parsed else {
+        assert false
+        return
+    }
+    bloodpad.state.reduce(mut stg, .GrammarLoaded { grammar: move new_g })
+    assert stg.tabs[0].grammar_idx == g_idx
+    assert stg.grammars_rev == rev_before + 1u64
+    assert stg.diff_hl_grammars_rev == stg.grammars_rev
+    assert stg.diff_hl_rows.len() == 1u64
+    let has_custom_after = false
+    for si in 0u64..stg.diff_hl_rows[0].new_spans.len() {
+        if stg.diff_hl_rows[0].new_spans[si].scope == "entity.name.custom.override" {
+            has_custom_after = true
+        }
+    }
+    assert has_custom_after
+}
+
+test "UI: wide CJK line (150 x 漢 + <END>) at 1380pt shows horizontal scrollbar and reaches <END> in Side-by-Side and Inline" {
+    let base_b = std.bytes.Bytes.with_capacity(460u64)
+    let cur_b = std.bytes.Bytes.with_capacity(460u64)
+    for _ in 0u64..150u64 {
+        // U+6F22 漢 (UTF-8: 0xE6 0xBC 0xA2)
+        base_b.push_byte(0xE6u8)
+        base_b.push_byte(0xBCu8)
+        base_b.push_byte(0xA2u8)
+        cur_b.push_byte(0xE6u8)
+        cur_b.push_byte(0xBCu8)
+        cur_b.push_byte(0xA2u8)
+    }
+    base_b.push_str("<OLD>\n")
+    cur_b.push_str("<END>\n")
+    let cur_s = bloodpad.buffer.bytes_to_utf8_lossy(cur_b.view_of())
+
+    let st = bloodpad.state.state_with_tab("cjk.txt", "/repo/cjk.txt", bloodpad.buffer.TextBuffer.from_str(cur_s))
+    bloodpad.state.reduce(mut st, .SetViewportSize { w: 1380.0, h: 800.0 })
+    bloodpad.state.reduce(mut st, .ApplyDiffBaseLoaded {
+        tab_idx: 0u64
+        target: .Saved
+        base_label: "Saved on Disk"
+        base_bytes: std.bytes.Bytes.into_vec(move base_b)
+        error: ""
+    })
+    assert bloodpad.state.diff_is_active(st)
+    assert st.diff_doc.max_line_cols == 305u64
+    let line_txt = st.diff_doc.rows[0].new_text.clone()
+
+    let sh = ui.FakeShell {}
+    // Match HostText.headless() fallback advance (7.8pt at 13pt body) so OutlineText layout and
+    // v.measure_text share identical glyph advances in headless unit tests.
+    let ot = ui.OutlineText { advance: 7.8 }
+    let adv_pt: f32 = 7.8 * (st.font_pt / 13.0)
+    let scene = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1380.0, 800.0)
+    let diff_id = ui.key("root").child("shell").child("editor_body").child("diff_view")
+
+    // 1. Side-by-Side at 1380pt: scrollbar present, max_diff_scroll_col reveals <END>, tail fits within pane,
+    //    and intra-line tint `wx` aligns with the measured pixel position of `EN` inside `<END>` (not floating off in empty space!)
+    let sbs_vis = bloodpad.state.diff_pane_vis_cols(st)
+    let sbs_max = bloodpad.state.max_diff_scroll_col(st)
+    assert sbs_max > 0u64
+    bloodpad.state.reduce(mut st, .DiffScrollToCol { col: sbs_max })
+    assert st.diff_scroll_col == sbs_max
+
+    let (sbs_lo, sbs_lead) = bloodpad.diff_git.byte_off_for_display_col(line_txt, sbs_max, 4u64)
+    let sbs_vis_cap = sbs_vis * 3u64 + 16u64
+    let sbs_hi = bloodpad.diff_git.byte_off_advance_cols(line_txt, sbs_lo, sbs_vis_cap - sbs_lead, 4u64)
+    assert sbs_hi == line_txt.len()
+    let sbs_tail_v: view str = line_txt[sbs_lo..sbs_hi]
+    let sbs_tail = sbs_tail_v.to_owned()
+    assert sbs_tail.contains("<END>")
+    let sbs_tail_cols = sbs_lead + bloodpad.diff_git.display_col_for_byte(sbs_tail, sbs_tail.len(), 4u64)
+    assert sbs_tail_cols <= sbs_vis
+
+    scene.invalidate()
+    let _ = scene.step_with(st, mut sh, ot, bloodpad.gui.draw)
+    assert scene.rect_of(diff_id.child("diff_h_scrollbar")).is_some()
+    assert scene.rect_of(diff_id.child("diff_h_scrollbar").child("diff_h_thumb")).is_some()
+    let sbs_row0 = diff_id.child("diff_body_row").child("diff_surface").index(0u64)
+    let sbs_code = sbs_row0.child("dr").child("drc")
+    let sbs_pane_r = scene.rect_of(sbs_code)
+    let sbs_row_r = scene.rect_of(sbs_row0)
+    let sbs_whr_r = scene.rect_of(sbs_code.child("drc_whw").child("drc_whr"))
+    let sbs_txt_r: Option<ui.Rect> = match scene.rect_of(sbs_code.child("drc_toks").child("drc_t_0")) {
+        .Some(r) => .Some(r)
+        .None => scene.rect_of(sbs_code.child("drc_toks").child("drc_pl"))
+    }
+    assert sbs_pane_r.is_some() && sbs_row_r.is_some() && sbs_txt_r.is_some() && sbs_whr_r.is_some()
+    if sbs_pane_r is .Some(pr) && sbs_row_r is .Some(rr) && sbs_txt_r is .Some(tr) && sbs_whr_r is .Some(hr) {
+        assert tr.h > 4.0 && tr.h <= rr.h + 2.0
+        assert tr.x + tr.w <= pr.x + pr.w
+        // Measured `wx` for `EN` in `<END>`: ends exactly 2 glyphs (`D>`) before the right edge of rendered text!
+        let expected_sbs_x = (tr.x + tr.w) - (4.0 * adv_pt)
+        let expected_sbs_w = 2.0 * adv_pt
+        assert (hr.x - expected_sbs_x).abs() < 0.75
+        assert (hr.w - expected_sbs_w).abs() < 0.75
+        assert hr.x + hr.w <= tr.x + tr.w + 0.5
+    }
+
+    // 2. Inline at 1380pt: scrollbar present, max_diff_scroll_col reveals <END>, tail fits within pane,
+    //    and intra-line tint `wx` aligns with the measured pixel position of `EN` inside `<END>`!
+    bloodpad.state.reduce(mut st, .ToggleDiffLayout)
+    assert st.diff_layout is .Inline
+    assert st.diff_doc.max_line_cols == 305u64
+    let inl_vis = bloodpad.state.diff_pane_vis_cols(st)
+    let inl_max = bloodpad.state.max_diff_scroll_col(st)
+    assert inl_max > 0u64
+    bloodpad.state.reduce(mut st, .DiffScrollToCol { col: inl_max })
+    assert st.diff_scroll_col == inl_max
+
+    let (inl_lo, inl_lead) = bloodpad.diff_git.byte_off_for_display_col(line_txt, inl_max, 4u64)
+    let inl_vis_cap = inl_vis * 3u64 + 16u64
+    let inl_hi = bloodpad.diff_git.byte_off_advance_cols(line_txt, inl_lo, inl_vis_cap - inl_lead, 4u64)
+    assert inl_hi == line_txt.len()
+    let inl_tail_v: view str = line_txt[inl_lo..inl_hi]
+    let inl_tail = inl_tail_v.to_owned()
+    assert inl_tail.contains("<END>")
+    let inl_tail_cols = inl_lead + bloodpad.diff_git.display_col_for_byte(inl_tail, inl_tail.len(), 4u64)
+    assert inl_tail_cols <= inl_vis
+
+    scene.invalidate()
+    let _ = scene.step_with(st, mut sh, ot, bloodpad.gui.draw)
+    assert scene.rect_of(diff_id.child("diff_h_scrollbar")).is_some()
+    assert scene.rect_of(diff_id.child("diff_h_scrollbar").child("diff_h_thumb")).is_some()
+    let inl_row1 = diff_id.child("diff_body_row").child("diff_surface").index(1u64)
+    let inl_code = inl_row1.child("dic")
+    let inl_pane_r = scene.rect_of(inl_code)
+    let inl_row_r = scene.rect_of(inl_row1)
+    let inl_whr_r = scene.rect_of(inl_code.child("dic_whw").child("dic_whr"))
+    let inl_txt_r: Option<ui.Rect> = match scene.rect_of(inl_code.child("dic_toks").child("dic_t_0")) {
+        .Some(r) => .Some(r)
+        .None => scene.rect_of(inl_code.child("dic_toks").child("dic_pl"))
+    }
+    assert inl_pane_r.is_some() && inl_row_r.is_some() && inl_txt_r.is_some() && inl_whr_r.is_some()
+    if inl_pane_r is .Some(pr) && inl_row_r is .Some(rr) && inl_txt_r is .Some(tr) && inl_whr_r is .Some(hr) {
+        assert tr.h > 4.0 && tr.h <= rr.h + 2.0
+        assert tr.x + tr.w <= pr.x + pr.w
+        let expected_inl_x = (tr.x + tr.w) - (4.0 * adv_pt)
+        let expected_inl_w = 2.0 * adv_pt
+        assert (hr.x - expected_inl_x).abs() < 0.75
+        assert (hr.w - expected_inl_w).abs() < 0.75
+        assert hr.x + hr.w <= tr.x + tr.w + 0.5
+    }
+
+    // 3. Even a bare 150-char CJK line without <END> (300 cols) gets a horizontal scrollbar in Inline at 1380pt
+    let bare_base = std.bytes.Bytes.with_capacity(452u64)
+    let bare_cur = std.bytes.Bytes.with_capacity(452u64)
+    for i in 0u64..150u64 {
+        bare_base.push_byte(0xE6u8)
+        bare_base.push_byte(0xBCu8)
+        bare_base.push_byte(0xA2u8)
+        if i == 149u64 {
+            // U+5B57 字 (UTF-8: 0xE5 0xAD 0x97)
+            bare_cur.push_byte(0xE5u8)
+            bare_cur.push_byte(0xADu8)
+            bare_cur.push_byte(0x97u8)
+        } else {
+            bare_cur.push_byte(0xE6u8)
+            bare_cur.push_byte(0xBCu8)
+            bare_cur.push_byte(0xA2u8)
+        }
+    }
+    bare_base.push_byte('\n')
+    bare_cur.push_byte('\n')
+    let st_bare = bloodpad.state.state_with_tab("cjk150.txt", "/repo/cjk150.txt", bloodpad.buffer.TextBuffer.from_str(bloodpad.buffer.bytes_to_utf8_lossy(bare_cur.view_of())))
+    bloodpad.state.reduce(mut st_bare, .SetViewportSize { w: 1380.0, h: 800.0 })
+    bloodpad.state.reduce(mut st_bare, .ApplyDiffBaseLoaded {
+        tab_idx: 0u64
+        target: .Saved
+        base_label: "Saved on Disk"
+        base_bytes: std.bytes.Bytes.into_vec(move bare_base)
+        error: ""
+    })
+    bloodpad.state.reduce(mut st_bare, .ToggleDiffLayout)
+    assert st_bare.diff_doc.max_line_cols == 300u64
+    assert bloodpad.state.max_diff_scroll_col(st_bare) > 0u64
+    scene.invalidate()
+    let _ = scene.step_with(st_bare, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+    assert scene.rect_of(diff_id.child("diff_h_scrollbar")).is_some()
+}
+
+test "UI: SMP emoji line (150 x 😀 + <END>) reaches <END> in Side-by-Side and Inline at 1380pt, and ✓ symbol tint aligns exactly" {
+    // 1. 150 x 😀 (U+1F600, 3 display cols each) + "<END>" = 455 display cols
+    let emo_base = std.bytes.Bytes.with_capacity(612u64)
+    let emo_cur = std.bytes.Bytes.with_capacity(612u64)
+    for _ in 0u64..150u64 {
+        emo_base.push_byte(0xF0u8)
+        emo_base.push_byte(0x9Fu8)
+        emo_base.push_byte(0x98u8)
+        emo_base.push_byte(0x80u8)
+        emo_cur.push_byte(0xF0u8)
+        emo_cur.push_byte(0x9Fu8)
+        emo_cur.push_byte(0x98u8)
+        emo_cur.push_byte(0x80u8)
+    }
+    emo_base.push_str("<OLD>\n")
+    emo_cur.push_str("<END>\n")
+    let emo_cur_s = bloodpad.buffer.bytes_to_utf8_lossy(emo_cur.view_of())
+
+    let st = bloodpad.state.state_with_tab("emoji.txt", "/repo/emoji.txt", bloodpad.buffer.TextBuffer.from_str(emo_cur_s))
+    bloodpad.state.reduce(mut st, .SetViewportSize { w: 1380.0, h: 800.0 })
+    bloodpad.state.reduce(mut st, .ApplyDiffBaseLoaded {
+        tab_idx: 0u64
+        target: .Saved
+        base_label: "Saved on Disk"
+        base_bytes: std.bytes.Bytes.into_vec(move emo_base)
+        error: ""
+    })
+    assert bloodpad.state.diff_is_active(st)
+    assert st.diff_doc.max_line_cols == 455u64
+    let emo_line = st.diff_doc.rows[0].new_text.clone()
+
+    let sh = ui.FakeShell {}
+    let ot = ui.OutlineText { advance: 7.8 }
+    let adv_pt: f32 = 7.8 * (st.font_pt / 13.0)
+    let scene = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1380.0, 800.0)
+    let diff_id = ui.key("root").child("shell").child("editor_body").child("diff_view")
+
+    // 1a. Side-by-Side at 1380pt: <END> is visible at max_diff_scroll_col (even at real ~2.27-cell emoji advance)
+    let sbs_vis = bloodpad.state.diff_pane_vis_cols(st)
+    let sbs_max = bloodpad.state.max_diff_scroll_col(st)
+    assert sbs_max > 0u64
+    bloodpad.state.reduce(mut st, .DiffScrollToCol { col: sbs_max })
+    let (sbs_lo, sbs_lead) = bloodpad.diff_git.byte_off_for_display_col(emo_line, sbs_max, 4u64)
+    let sbs_vis_cap = sbs_vis * 3u64 + 16u64
+    let sbs_hi = bloodpad.diff_git.byte_off_advance_cols(emo_line, sbs_lo, sbs_vis_cap - sbs_lead, 4u64)
+    assert sbs_hi == emo_line.len()
+    let sbs_tail_v: view str = emo_line[sbs_lo..sbs_hi]
+    let sbs_tail = sbs_tail_v.to_owned()
+    assert sbs_tail.contains("<END>")
+    let sbs_emoji_rem = (emo_line.len() - 5u64 - sbs_lo) / 4u64
+    let sbs_real_cells = (sbs_lead.to_f64()) + (sbs_emoji_rem.to_f64()) * 2.27 + 5.0
+    assert sbs_real_cells <= sbs_vis.to_f64()
+
+    scene.invalidate()
+    let _ = scene.step_with(st, mut sh, ot, bloodpad.gui.draw)
+    assert scene.rect_of(diff_id.child("diff_h_scrollbar")).is_some()
+    let sbs_row0 = diff_id.child("diff_body_row").child("diff_surface").index(0u64)
+    let sbs_code = sbs_row0.child("dr").child("drc")
+    let sbs_whr = scene.rect_of(sbs_code.child("drc_whw").child("drc_whr"))
+    let sbs_txt: Option<ui.Rect> = match scene.rect_of(sbs_code.child("drc_toks").child("drc_t_0")) {
+        .Some(r) => .Some(r)
+        .None => scene.rect_of(sbs_code.child("drc_toks").child("drc_pl"))
+    }
+    assert sbs_whr.is_some() && sbs_txt.is_some()
+    if sbs_whr is .Some(hr) && sbs_txt is .Some(tr) {
+        let expected_x = (tr.x + tr.w) - (4.0 * adv_pt)
+        assert (hr.x - expected_x).abs() < 0.75
+        assert (hr.w - 2.0 * adv_pt).abs() < 0.75
+    }
+
+    // 1b. Inline at 1380pt: <END> is visible at max_diff_scroll_col (even at real ~2.27-cell emoji advance)
+    bloodpad.state.reduce(mut st, .ToggleDiffLayout)
+    assert st.diff_layout is .Inline
+    assert st.diff_doc.max_line_cols == 455u64
+    let inl_vis = bloodpad.state.diff_pane_vis_cols(st)
+    let inl_max = bloodpad.state.max_diff_scroll_col(st)
+    assert inl_max > 0u64
+    bloodpad.state.reduce(mut st, .DiffScrollToCol { col: inl_max })
+    let (inl_lo, inl_lead) = bloodpad.diff_git.byte_off_for_display_col(emo_line, inl_max, 4u64)
+    let inl_vis_cap = inl_vis * 3u64 + 16u64
+    let inl_hi = bloodpad.diff_git.byte_off_advance_cols(emo_line, inl_lo, inl_vis_cap - inl_lead, 4u64)
+    assert inl_hi == emo_line.len()
+    let inl_tail_v: view str = emo_line[inl_lo..inl_hi]
+    let inl_tail = inl_tail_v.to_owned()
+    assert inl_tail.contains("<END>")
+    let inl_emoji_rem = (emo_line.len() - 5u64 - inl_lo) / 4u64
+    let inl_real_cells = (inl_lead.to_f64()) + (inl_emoji_rem.to_f64()) * 2.27 + 5.0
+    assert inl_real_cells <= inl_vis.to_f64()
+
+    scene.invalidate()
+    let _ = scene.step_with(st, mut sh, ot, bloodpad.gui.draw)
+    assert scene.rect_of(diff_id.child("diff_h_scrollbar")).is_some()
+    let inl_row1 = diff_id.child("diff_body_row").child("diff_surface").index(1u64)
+    let inl_code = inl_row1.child("dic")
+    let inl_whr = scene.rect_of(inl_code.child("dic_whw").child("dic_whr"))
+    let inl_txt: Option<ui.Rect> = match scene.rect_of(inl_code.child("dic_toks").child("dic_t_0")) {
+        .Some(r) => .Some(r)
+        .None => scene.rect_of(inl_code.child("dic_toks").child("dic_pl"))
+    }
+    assert inl_whr.is_some() && inl_txt.is_some()
+    if inl_whr is .Some(hr) && inl_txt is .Some(tr) {
+        let expected_x = (tr.x + tr.w) - (4.0 * adv_pt)
+        assert (hr.x - expected_x).abs() < 0.75
+        assert (hr.w - 2.0 * adv_pt).abs() < 0.75
+    }
+
+    // 2. 20 x ✓ + " check=OLD" -> " check=NEW": ✓ counts as 1 cell (col 27..30) and intra-line tint `wx`
+    //    aligns exactly with measured width of `20 x ✓ + " check="` on both old (`OLD`) and new (`NEW`) sides!
+    let chk_base = std.bytes.Bytes.with_capacity(80u64)
+    let chk_cur = std.bytes.Bytes.with_capacity(80u64)
+    for _ in 0u64..20u64 {
+        chk_base.push_str("✓")
+        chk_cur.push_str("✓")
+    }
+    chk_base.push_str(" check=OLD\n")
+    chk_cur.push_str(" check=NEW\n")
+    let chk_cur_s = bloodpad.buffer.bytes_to_utf8_lossy(chk_cur.view_of())
+
+    let stc = bloodpad.state.state_with_tab("checks.txt", "/repo/checks.txt", bloodpad.buffer.TextBuffer.from_str(chk_cur_s))
+    bloodpad.state.reduce(mut stc, .SetViewportSize { w: 1380.0, h: 800.0 })
+    bloodpad.state.reduce(mut stc, .ApplyDiffBaseLoaded {
+        tab_idx: 0u64
+        target: .Saved
+        base_label: "Saved on Disk"
+        base_bytes: std.bytes.Bytes.into_vec(move chk_base)
+        error: ""
+    })
+    // 20 x ✓ (1 cell each) + " check=NEW" (10 cells) = 30 cells; diff span is cols 27..30 ("OLD"/"NEW")
+    assert stc.diff_doc.max_line_cols == 30u64
+    assert stc.diff_doc.rows[0].old_diff_lo_col == 27u64 && stc.diff_doc.rows[0].old_diff_hi_col == 30u64
+    assert stc.diff_doc.rows[0].new_diff_lo_col == 27u64 && stc.diff_doc.rows[0].new_diff_hi_col == 30u64
+
+    scene.invalidate()
+    let _ = scene.step_with(stc, mut sh, ot, bloodpad.gui.draw)
+    let chk_row0 = diff_id.child("diff_body_row").child("diff_surface").index(0u64)
+    let chk_l_code = chk_row0.child("dl").child("dlc")
+    let chk_r_code = chk_row0.child("dr").child("drc")
+    let chk_l_r = scene.rect_of(chk_l_code)
+    let chk_r_r = scene.rect_of(chk_r_code)
+    let chk_l_whr = scene.rect_of(chk_l_code.child("dlc_whw").child("dlc_whr"))
+    let chk_r_whr = scene.rect_of(chk_r_code.child("drc_whw").child("drc_whr"))
+    assert chk_l_r.is_some() && chk_r_r.is_some() && chk_l_whr.is_some() && chk_r_whr.is_some()
+    let expected_prefix_w: f32 = 27.0 * adv_pt
+    let expected_hl_w: f32 = 3.0 * adv_pt
+    if chk_l_r is .Some(lr) && chk_l_whr is .Some(lhr) {
+        assert ((lhr.x - (lr.x + 6.0)) - expected_prefix_w).abs() < 0.75
+        assert (lhr.w - expected_hl_w).abs() < 0.75
+    }
+    if chk_r_r is .Some(rr) && chk_r_whr is .Some(rhr) {
+        assert ((rhr.x - (rr.x + 6.0)) - expected_prefix_w).abs() < 0.75
+        assert (rhr.w - expected_hl_w).abs() < 0.75
+    }
+}
+
+test "UI: VS16 emoji lines (150 x ⚠️ + <END> and README status line) reach <END> in Side-by-Side and Inline at 1380pt" {
+    let sh = ui.FakeShell {}
+    let ot = ui.OutlineText { advance: 7.8 }
+    let scene = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1380.0, 800.0)
+    let diff_id = ui.key("root").child("shell").child("editor_body").child("diff_view")
+
+    // 1. 150 x ⚠️ (U+26A0 + U+FE0F, 6 bytes, 3 display cols each) + "<END>" = 905 bytes, 455 display cols
+    let warn_base = std.bytes.Bytes.with_capacity(912u64)
+    let warn_cur = std.bytes.Bytes.with_capacity(912u64)
+    for _ in 0u64..150u64 {
+        warn_base.push_byte(0xE2u8)
+        warn_base.push_byte(0x9Au8)
+        warn_base.push_byte(0xA0u8)
+        warn_base.push_byte(0xEFu8)
+        warn_base.push_byte(0xB8u8)
+        warn_base.push_byte(0x8Fu8)
+        warn_cur.push_byte(0xE2u8)
+        warn_cur.push_byte(0x9Au8)
+        warn_cur.push_byte(0xA0u8)
+        warn_cur.push_byte(0xEFu8)
+        warn_cur.push_byte(0xB8u8)
+        warn_cur.push_byte(0x8Fu8)
+    }
+    warn_base.push_str("<OLD>\n")
+    warn_cur.push_str("<END>\n")
+    let warn_cur_s = bloodpad.buffer.bytes_to_utf8_lossy(warn_cur.view_of())
+
+    let st = bloodpad.state.state_with_tab("warnings.md", "/repo/warnings.md", bloodpad.buffer.TextBuffer.from_str(warn_cur_s))
+    bloodpad.state.reduce(mut st, .SetViewportSize { w: 1380.0, h: 800.0 })
+    bloodpad.state.reduce(mut st, .ApplyDiffBaseLoaded {
+        tab_idx: 0u64
+        target: .Saved
+        base_label: "Saved on Disk"
+        base_bytes: std.bytes.Bytes.into_vec(move warn_base)
+        error: ""
+    })
+    assert bloodpad.state.diff_is_active(st)
+    assert st.diff_doc.max_line_cols == 455u64
+    let warn_line = st.diff_doc.rows[0].new_text.clone()
+
+    // 1a. Side-by-Side at 1380pt
+    let sbs_vis = bloodpad.state.diff_pane_vis_cols(st)
+    let sbs_max = bloodpad.state.max_diff_scroll_col(st)
+    assert sbs_max > 0u64
+    bloodpad.state.reduce(mut st, .DiffScrollToCol { col: sbs_max })
+    let (sbs_lo, sbs_lead) = bloodpad.diff_git.byte_off_for_display_col(warn_line, sbs_max, 4u64)
+    let sbs_vis_cap = sbs_vis * 3u64 + 16u64
+    let sbs_hi = bloodpad.diff_git.byte_off_advance_cols(warn_line, sbs_lo, sbs_vis_cap - sbs_lead, 4u64)
+    assert sbs_hi == warn_line.len()
+    let sbs_tail_v: view str = warn_line[sbs_lo..sbs_hi]
+    assert sbs_tail_v.to_owned().contains("<END>")
+    let sbs_warn_rem = (warn_line.len() - 5u64 - sbs_lo) / 6u64
+    let sbs_real_cells = (sbs_lead.to_f64()) + (sbs_warn_rem.to_f64()) * 2.27 + 5.0
+    assert sbs_real_cells <= sbs_vis.to_f64()
+    scene.invalidate()
+    let _ = scene.step_with(st, mut sh, ot, bloodpad.gui.draw)
+    assert scene.rect_of(diff_id.child("diff_h_scrollbar")).is_some()
+
+    // 1b. Inline at 1380pt
+    bloodpad.state.reduce(mut st, .ToggleDiffLayout)
+    assert st.diff_layout is .Inline
+    assert st.diff_doc.max_line_cols == 455u64
+    let inl_vis = bloodpad.state.diff_pane_vis_cols(st)
+    let inl_max = bloodpad.state.max_diff_scroll_col(st)
+    assert inl_max > 0u64
+    bloodpad.state.reduce(mut st, .DiffScrollToCol { col: inl_max })
+    let (inl_lo, inl_lead) = bloodpad.diff_git.byte_off_for_display_col(warn_line, inl_max, 4u64)
+    let inl_vis_cap = inl_vis * 3u64 + 16u64
+    let inl_hi = bloodpad.diff_git.byte_off_advance_cols(warn_line, inl_lo, inl_vis_cap - inl_lead, 4u64)
+    assert inl_hi == warn_line.len()
+    let inl_tail_v: view str = warn_line[inl_lo..inl_hi]
+    assert inl_tail_v.to_owned().contains("<END>")
+    let inl_warn_rem = (warn_line.len() - 5u64 - inl_lo) / 6u64
+    let inl_real_cells = (inl_lead.to_f64()) + (inl_warn_rem.to_f64()) * 2.27 + 5.0
+    assert inl_real_cells <= inl_vis.to_f64()
+    scene.invalidate()
+    let _ = scene.step_with(st, mut sh, ot, bloodpad.gui.draw)
+    assert scene.rect_of(diff_id.child("diff_h_scrollbar")).is_some()
+
+    // 2. Realistic README-style line: repeated "✔️ ok ⚠️ warn ❤️ love ℹ️ info ☑️ done ✖️ no " + "<END>"
+    //    Each chunk has 6 VS16 emoji (6 * 3 = 18 cols) + 32 ASCII chars = 50 display cols.
+    //    5 repeats + "<END>" = 255 display cols (> Inline vis_cols at 1380pt).
+    let chunk_b = std.bytes.Bytes.with_capacity(80u64)
+    // ✔️ (U+2714 + U+FE0F)
+    chunk_b.push_byte(0xE2u8)
+    chunk_b.push_byte(0x9Cu8)
+    chunk_b.push_byte(0x94u8)
+    chunk_b.push_byte(0xEFu8)
+    chunk_b.push_byte(0xB8u8)
+    chunk_b.push_byte(0x8Fu8)
+    chunk_b.push_str(" ok ")
+    // ⚠️ (U+26A0 + U+FE0F)
+    chunk_b.push_byte(0xE2u8)
+    chunk_b.push_byte(0x9Au8)
+    chunk_b.push_byte(0xA0u8)
+    chunk_b.push_byte(0xEFu8)
+    chunk_b.push_byte(0xB8u8)
+    chunk_b.push_byte(0x8Fu8)
+    chunk_b.push_str(" warn ")
+    // ❤️ (U+2764 + U+FE0F)
+    chunk_b.push_byte(0xE2u8)
+    chunk_b.push_byte(0x9Du8)
+    chunk_b.push_byte(0xA4u8)
+    chunk_b.push_byte(0xEFu8)
+    chunk_b.push_byte(0xB8u8)
+    chunk_b.push_byte(0x8Fu8)
+    chunk_b.push_str(" love ")
+    // ℹ️ (U+2139 + U+FE0F)
+    chunk_b.push_byte(0xE2u8)
+    chunk_b.push_byte(0x84u8)
+    chunk_b.push_byte(0xB9u8)
+    chunk_b.push_byte(0xEFu8)
+    chunk_b.push_byte(0xB8u8)
+    chunk_b.push_byte(0x8Fu8)
+    chunk_b.push_str(" info ")
+    // ☑️ (U+2611 + U+FE0F)
+    chunk_b.push_byte(0xE2u8)
+    chunk_b.push_byte(0x98u8)
+    chunk_b.push_byte(0x91u8)
+    chunk_b.push_byte(0xEFu8)
+    chunk_b.push_byte(0xB8u8)
+    chunk_b.push_byte(0x8Fu8)
+    chunk_b.push_str(" done ")
+    // ✖️ (U+2716 + U+FE0F)
+    chunk_b.push_byte(0xE2u8)
+    chunk_b.push_byte(0x9Cu8)
+    chunk_b.push_byte(0x96u8)
+    chunk_b.push_byte(0xEFu8)
+    chunk_b.push_byte(0xB8u8)
+    chunk_b.push_byte(0x8Fu8)
+    chunk_b.push_str(" no ")
+    let chunk_s = bloodpad.buffer.bytes_to_utf8_lossy(chunk_b.view_of())
+    assert bloodpad.diff_git.display_col_for_byte(chunk_s, chunk_s.len(), 4u64) == 50u64
+
+    let rm_base = std.bytes.Bytes.with_capacity(400u64)
+    let rm_cur = std.bytes.Bytes.with_capacity(400u64)
+    for _ in 0u64..5u64 {
+        rm_base.push_str(chunk_s)
+        rm_cur.push_str(chunk_s)
+    }
+    rm_base.push_str("<OLD>\n")
+    rm_cur.push_str("<END>\n")
+    let rm_cur_s = bloodpad.buffer.bytes_to_utf8_lossy(rm_cur.view_of())
+
+    let st_rm = bloodpad.state.state_with_tab("README.md", "/repo/README.md", bloodpad.buffer.TextBuffer.from_str(rm_cur_s))
+    bloodpad.state.reduce(mut st_rm, .SetViewportSize { w: 1380.0, h: 800.0 })
+    bloodpad.state.reduce(mut st_rm, .ApplyDiffBaseLoaded {
+        tab_idx: 0u64
+        target: .Saved
+        base_label: "Saved on Disk"
+        base_bytes: std.bytes.Bytes.into_vec(move rm_base)
+        error: ""
+    })
+    assert bloodpad.state.diff_is_active(st_rm)
+    assert st_rm.diff_doc.max_line_cols == 255u64
+    let rm_line = st_rm.diff_doc.rows[0].new_text.clone()
+
+    // 2a. README Side-by-Side at 1380pt
+    let rm_sbs_vis = bloodpad.state.diff_pane_vis_cols(st_rm)
+    let rm_sbs_max = bloodpad.state.max_diff_scroll_col(st_rm)
+    assert rm_sbs_max > 0u64
+    bloodpad.state.reduce(mut st_rm, .DiffScrollToCol { col: rm_sbs_max })
+    let (rm_sbs_lo, rm_sbs_lead) = bloodpad.diff_git.byte_off_for_display_col(rm_line, rm_sbs_max, 4u64)
+    let rm_sbs_cap = rm_sbs_vis * 3u64 + 16u64
+    let rm_sbs_hi = bloodpad.diff_git.byte_off_advance_cols(rm_line, rm_sbs_lo, rm_sbs_cap - rm_sbs_lead, 4u64)
+    assert rm_sbs_hi == rm_line.len()
+    let rm_sbs_tail_v: view str = rm_line[rm_sbs_lo..rm_sbs_hi]
+    let rm_sbs_tail = rm_sbs_tail_v.to_owned()
+    assert rm_sbs_tail.contains("<END>")
+    let rm_sbs_cols = rm_sbs_lead + bloodpad.diff_git.display_col_for_byte(rm_sbs_tail, rm_sbs_tail.len(), 4u64)
+    assert rm_sbs_cols <= rm_sbs_vis
+    scene.invalidate()
+    let _ = scene.step_with(st_rm, mut sh, ot, bloodpad.gui.draw)
+    assert scene.rect_of(diff_id.child("diff_h_scrollbar")).is_some()
+
+    // 2b. README Inline at 1380pt
+    bloodpad.state.reduce(mut st_rm, .ToggleDiffLayout)
+    assert st_rm.diff_layout is .Inline
+    assert st_rm.diff_doc.max_line_cols == 255u64
+    let rm_inl_vis = bloodpad.state.diff_pane_vis_cols(st_rm)
+    let rm_inl_max = bloodpad.state.max_diff_scroll_col(st_rm)
+    assert rm_inl_max > 0u64
+    bloodpad.state.reduce(mut st_rm, .DiffScrollToCol { col: rm_inl_max })
+    let (rm_inl_lo, rm_inl_lead) = bloodpad.diff_git.byte_off_for_display_col(rm_line, rm_inl_max, 4u64)
+    let rm_inl_cap = rm_inl_vis * 3u64 + 16u64
+    let rm_inl_hi = bloodpad.diff_git.byte_off_advance_cols(rm_line, rm_inl_lo, rm_inl_cap - rm_inl_lead, 4u64)
+    assert rm_inl_hi == rm_line.len()
+    let rm_inl_tail_v: view str = rm_line[rm_inl_lo..rm_inl_hi]
+    let rm_inl_tail = rm_inl_tail_v.to_owned()
+    assert rm_inl_tail.contains("<END>")
+    let rm_inl_cols = rm_inl_lead + bloodpad.diff_git.display_col_for_byte(rm_inl_tail, rm_inl_tail.len(), 4u64)
+    assert rm_inl_cols <= rm_inl_vis
+    scene.invalidate()
+    let _ = scene.step_with(st_rm, mut sh, ot, bloodpad.gui.draw)
+    assert scene.rect_of(diff_id.child("diff_h_scrollbar")).is_some()
+}

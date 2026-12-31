@@ -300,3 +300,505 @@ test "Diff: tab & multi-byte UTF-8 display columns and Ignore Whitespace inline/
     assert ws_doc.rows[0].kind is .Equal
     assert ws_doc.rows[0].new_text == "  fn demo() {}"
 }
+
+test "Diff: 30,000-byte single-line diff precomputes columns, max_line_cols, and byte_off_advance_cols" {
+    let base_b = std.bytes.Bytes.with_capacity(30_004u64)
+    let cur_b = std.bytes.Bytes.with_capacity(30_005u64)
+    for i in 0u64..30_000u64 {
+        let ch: u8 = if (i % 10u64) == 0u64 { 'x' } else { 'a' }
+        base_b.push_byte(ch)
+        if i == 15_000u64 {
+            cur_b.push_byte(' ')
+        }
+        cur_b.push_byte(ch)
+    }
+    base_b.push_byte('\n')
+    cur_b.push_byte('\n')
+
+    // 1. Side-by-Side precomputed intra-line display columns & max_line_cols
+    let sbs = bloodpad.diff_git.build_diff_document(
+        base_b.view_of(),
+        cur_b.view_of(),
+        .Saved,
+        "Saved on Disk",
+        "long.md",
+        bloodpad.diff_git.DiffViewOptions { layout: .SideBySide, ignore_ws: false, changes_only: false },
+    )
+    assert sbs.rows.len() == 1u64
+    assert sbs.max_line_cols == 30_001u64
+    let r = sbs.rows[0]
+    assert r.kind is .Modified
+    assert r.old_diff_lo == 15_000u64 && r.old_diff_hi == 15_000u64
+    assert r.new_diff_lo == 15_000u64 && r.new_diff_hi == 15_001u64
+    assert r.old_diff_lo_col == 0u64 && r.old_diff_hi_col == 0u64
+    assert r.new_diff_lo_col == 15_000u64 && r.new_diff_hi_col == 15_001u64
+
+    // 2. Inline layout also precomputes columns & max_line_cols
+    let inl = bloodpad.diff_git.build_diff_document(
+        base_b.view_of(),
+        cur_b.view_of(),
+        .Saved,
+        "Saved on Disk",
+        "long.md",
+        bloodpad.diff_git.DiffViewOptions { layout: .Inline, ignore_ws: false, changes_only: false },
+    )
+    assert inl.rows.len() == 2u64
+    assert inl.max_line_cols == 30_001u64
+    assert inl.rows[1].kind is .Added
+    assert inl.rows[1].new_diff_lo_col == 15_000u64 && inl.rows[1].new_diff_hi_col == 15_001u64
+
+    // 3. O(cols) byte_off_advance_cols on 30 KB ASCII, tabs, and multi-byte UTF-8
+    let hi_ascii = bloodpad.diff_git.byte_off_advance_cols(r.new_text, 15_000u64, 80u64, 4u64)
+    assert hi_ascii == 15_080u64
+    assert bloodpad.diff_git.byte_off_advance_cols(r.new_text, 29_980u64, 80u64, 4u64) == 30_001u64
+    assert bloodpad.diff_git.byte_off_advance_cols(r.new_text, 40_000u64, 80u64, 4u64) == 30_001u64
+
+    let tab_utf8 = "\tcafé→🚀!"
+    // Tab (width 4): cols < 4 stops before tab; cols == 4 consumes tab
+    assert bloodpad.diff_git.byte_off_advance_cols(tab_utf8, 0u64, 3u64, 4u64) == 0u64
+    assert bloodpad.diff_git.byte_off_advance_cols(tab_utf8, 0u64, 4u64, 4u64) == 1u64
+    // Advance 4 cols from byte 1 ("café" = 5 bytes: 'c','a','f',0xC3,0xA9) -> byte 6
+    let after_cafe = bloodpad.diff_git.byte_off_advance_cols(tab_utf8, 1u64, 4u64, 4u64)
+    assert tab_utf8.is_char_boundary(after_cafe)
+    assert after_cafe == 6u64
+    // Starting mid-codepoint snaps down safely and advances valid char boundaries
+    let from_mid = bloodpad.diff_git.byte_off_advance_cols(tab_utf8, 5u64, 2u64, 4u64)
+    assert tab_utf8.is_char_boundary(from_mid)
+    assert from_mid == 9u64
+    let to_end = bloodpad.diff_git.byte_off_advance_cols(tab_utf8, 6u64, 10u64, 4u64)
+    assert to_end == tab_utf8.len()
+
+    // 4. Combined byte_off_for_display_col + byte_off_advance_cols for mid-tab horizontal scroll
+    let mid_tab = "\t\tabcdef"
+    let (mt_lo, mt_lead) = bloodpad.diff_git.byte_off_for_display_col(mid_tab, 2u64, 4u64)
+    assert mt_lo == 1u64 && mt_lead == 2u64
+    let mt_rem = 8u64 - mt_lead
+    let mt_hi = bloodpad.diff_git.byte_off_advance_cols(mid_tab, mt_lo, mt_rem, 4u64)
+    // 2 lead spaces + second '\t' (4 cols, byte 1..2) + "ab" (2 cols, byte 2..4) = 8 cols total
+    assert mt_hi == 4u64
+    let mt_slice: view str = mid_tab[mt_lo..mt_hi]
+    assert mt_slice == "\tab"
+    // When remaining budget after mid-tab lead spaces is < tab_w, second tab is not consumed
+    let mt_tight_hi = bloodpad.diff_git.byte_off_advance_cols(mid_tab, mt_lo, 2u64, 4u64)
+    assert mt_tight_hi == mt_lo
+
+    // 5. NFD combining marks & Thai marks: zero-width combining marks do not shrink visible window
+    let nfd_b = std.bytes.Bytes.with_capacity(910u64)
+    for _ in 0u64..300u64 {
+        nfd_b.push_byte('e')
+        // U+0301 COMBINING ACUTE ACCENT (UTF-8: 0xCC 0x81)
+        nfd_b.push_byte(0xCCu8)
+        nfd_b.push_byte(0x81u8)
+    }
+    let nfd_line = bloodpad.buffer.bytes_to_utf8_lossy(nfd_b.view_of())
+    assert nfd_line.len() == 900u64
+    // 300 base 'e' + 300 combining acute marks = 300 display columns (not 600)
+    assert bloodpad.diff_git.display_col_for_byte(nfd_line, nfd_line.len(), 4u64) == 300u64
+    // Advancing 100 columns consumes 100 full base+combining pairs (300 bytes), keeping trailing accent
+    let nfd_100 = bloodpad.diff_git.byte_off_advance_cols(nfd_line, 0u64, 100u64, 4u64)
+    assert nfd_100 == 300u64
+    // Horizontal scroll to col 50 lands cleanly on the 51st base 'e' (byte 150), not on an orphaned mark
+    let (nfd_lo50, nfd_ls50) = bloodpad.diff_git.byte_off_for_display_col(nfd_line, 50u64, 4u64)
+    assert nfd_lo50 == 150u64 && nfd_ls50 == 0u64
+    // Thai base consonant + above vowel + tone mark (U+0E01 + U+0E35 + U+0E48 = 9 bytes, 1 visual col)
+    let thai_b = std.bytes.Bytes.with_capacity(900u64)
+    for _ in 0u64..100u64 {
+        thai_b.push_byte(0xE0u8)
+        thai_b.push_byte(0xB8u8)
+        thai_b.push_byte(0x81u8)
+        thai_b.push_byte(0xE0u8)
+        thai_b.push_byte(0xB8u8)
+        thai_b.push_byte(0xB5u8)
+        thai_b.push_byte(0xE0u8)
+        thai_b.push_byte(0xB9u8)
+        thai_b.push_byte(0x88u8)
+    }
+    let thai_line = bloodpad.buffer.bytes_to_utf8_lossy(thai_b.view_of())
+    assert bloodpad.diff_git.display_col_for_byte(thai_line, thai_line.len(), 4u64) == 100u64
+    assert bloodpad.diff_git.byte_off_advance_cols(thai_line, 0u64, 60u64, 4u64) == 540u64
+    // Adversarial pure combining-mark spam stays strictly bounded in O(cols)
+    let spam_b = std.bytes.Bytes.with_capacity(4000u64)
+    for _ in 0u64..2000u64 {
+        spam_b.push_byte(0xCCu8)
+        spam_b.push_byte(0x81u8)
+    }
+    let spam_s = bloodpad.buffer.bytes_to_utf8_lossy(spam_b.view_of())
+    let spam_hi = bloodpad.diff_git.byte_off_advance_cols(spam_s, 0u64, 10u64, 4u64)
+    assert spam_hi < spam_s.len() && spam_s.is_char_boundary(spam_hi)
+}
+
+test "Diff: wide CJK/emoji display columns, mid-wide-glyph lead_spaces, round-trip parity, and combining-mark-only edit tint" {
+    // 1. 150 x 漢 (3 bytes, 2 display cols each) + "<END>" (5 bytes, 5 cols) = 455 bytes, 305 cols
+    let cjk_base = std.bytes.Bytes.with_capacity(460u64)
+    let cjk_cur = std.bytes.Bytes.with_capacity(460u64)
+    for _ in 0u64..150u64 {
+        // U+6F22 漢 (UTF-8: 0xE6 0xBC 0xA2)
+        cjk_base.push_byte(0xE6u8)
+        cjk_base.push_byte(0xBCu8)
+        cjk_base.push_byte(0xA2u8)
+        cjk_cur.push_byte(0xE6u8)
+        cjk_cur.push_byte(0xBCu8)
+        cjk_cur.push_byte(0xA2u8)
+    }
+    cjk_base.push_str("<OLD>\n")
+    cjk_cur.push_str("<END>\n")
+
+    let sbs = bloodpad.diff_git.build_diff_document(
+        cjk_base.view_of(),
+        cjk_cur.view_of(),
+        .Saved,
+        "Saved on Disk",
+        "cjk.txt",
+        bloodpad.diff_git.DiffViewOptions { layout: .SideBySide, ignore_ws: false, changes_only: false },
+    )
+    assert sbs.rows.len() == 1u64
+    assert sbs.max_line_cols == 305u64
+    let cjk_line = sbs.rows[0].new_text.clone()
+    assert cjk_line.len() == 455u64
+    assert bloodpad.diff_git.display_col_for_byte(cjk_line, cjk_line.len(), 4u64) == 305u64
+    // "<END>" starts at byte 450, col 300; intra-line diff between "<OLD>" and "<END>" highlights "OL"/"EN" at cols 301..303
+    assert sbs.rows[0].new_diff_lo_col == 301u64 && sbs.rows[0].new_diff_hi_col == 303u64
+
+    let inl = bloodpad.diff_git.build_diff_document(
+        cjk_base.view_of(),
+        cjk_cur.view_of(),
+        .Saved,
+        "Saved on Disk",
+        "cjk.txt",
+        bloodpad.diff_git.DiffViewOptions { layout: .Inline, ignore_ws: false, changes_only: false },
+    )
+    assert inl.rows.len() == 2u64
+    assert inl.max_line_cols == 305u64
+    assert inl.rows[1].new_diff_lo_col == 301u64 && inl.rows[1].new_diff_hi_col == 303u64
+
+    // Mid-wide-glyph scrolling returns lead_spaces == 1 and advances cleanly past the wide scalar
+    let (bo0, ls0) = bloodpad.diff_git.byte_off_for_display_col(cjk_line, 0u64, 4u64)
+    assert bo0 == 0u64 && ls0 == 0u64
+    let (bo1, ls1) = bloodpad.diff_git.byte_off_for_display_col(cjk_line, 1u64, 4u64)
+    assert bo1 == 3u64 && ls1 == 1u64
+    let (bo2, ls2) = bloodpad.diff_git.byte_off_for_display_col(cjk_line, 2u64, 4u64)
+    assert bo2 == 3u64 && ls2 == 0u64
+    let (bo299, ls299) = bloodpad.diff_git.byte_off_for_display_col(cjk_line, 299u64, 4u64)
+    assert bo299 == 450u64 && ls299 == 1u64
+    let (bo300, ls300) = bloodpad.diff_git.byte_off_for_display_col(cjk_line, 300u64, 4u64)
+    assert bo300 == 450u64 && ls300 == 0u64
+    let tail_v: view str = cjk_line[bo300..cjk_line.len()]
+    assert tail_v == "<END>"
+
+    // 2. Mixed ASCII + tab + CJK + Hangul + Fullwidth + BMP/SMP emoji + skin-tone modifier + CJK Ext B
+    let mix_b = std.bytes.Bytes.with_capacity(64u64)
+    mix_b.push_str("\ta")
+    // 漢 (U+6F22, 3b, 2 cols) + combining acute (U+0301, 2b, 0 cols)
+    mix_b.push_byte(0xE6u8)
+    mix_b.push_byte(0xBCu8)
+    mix_b.push_byte(0xA2u8)
+    mix_b.push_byte(0xCCu8)
+    mix_b.push_byte(0x81u8)
+    // 한 (U+D55C, 3b, 2 cols)
+    mix_b.push_byte(0xEDu8)
+    mix_b.push_byte(0x95u8)
+    mix_b.push_byte(0x9Cu8)
+    // Fullwidth Ａ (U+FF21, 3b, 2 cols)
+    mix_b.push_byte(0xEFu8)
+    mix_b.push_byte(0xBCu8)
+    mix_b.push_byte(0xA1u8)
+    // BMP emoji ⭐ (U+2B50, 3b, 2 cols)
+    mix_b.push_byte(0xE2u8)
+    mix_b.push_byte(0xADu8)
+    mix_b.push_byte(0x90u8)
+    // SMP emoji 👍🏽 = U+1F44D (4b, 3 cols) + U+1F3FD skin-tone modifier (4b, 0 cols)
+    mix_b.push_byte(0xF0u8)
+    mix_b.push_byte(0x9Fu8)
+    mix_b.push_byte(0x91u8)
+    mix_b.push_byte(0x8Du8)
+    mix_b.push_byte(0xF0u8)
+    mix_b.push_byte(0x9Fu8)
+    mix_b.push_byte(0x8Fu8)
+    mix_b.push_byte(0xBDu8)
+    // CJK Ext B 𠀀 (U+20000, 4b, 2 cols)
+    mix_b.push_byte(0xF0u8)
+    mix_b.push_byte(0xA0u8)
+    mix_b.push_byte(0x80u8)
+    mix_b.push_byte(0x80u8)
+    mix_b.push_str("Z")
+    let mixed = bloodpad.buffer.bytes_to_utf8_lossy(mix_b.view_of())
+    // Width: \t(4) + a(1) + 漢◌́(2) + 한(2) + Ａ(2) + ⭐(2) + 👍🏽(3) + 𠀀(2) + Z(1) = 19 cols
+    let total_mix_cols = bloodpad.diff_git.display_col_for_byte(mixed, mixed.len(), 4u64)
+    assert total_mix_cols == 19u64
+
+    // Exact inverse round-trip identity across every display column 0..=19:
+    // display_col_for_byte(mixed, bo) == target_col + lead_spaces
+    for tc in 0u64..=total_mix_cols {
+        let (bo, lead) = bloodpad.diff_git.byte_off_for_display_col(mixed, tc, 4u64)
+        assert mixed.is_char_boundary(bo)
+        assert bloodpad.diff_git.display_col_for_byte(mixed, bo, 4u64) == tc + lead
+    }
+    // Mid-glyph on 漢◌́ (col 6, spans [5, 7)) skips both 漢 and combining acute (bytes 2..7) with lead_spaces == 1
+    let (mid_han_bo, mid_han_ls) = bloodpad.diff_git.byte_off_for_display_col(mixed, 6u64, 4u64)
+    assert mid_han_bo == 7u64 && mid_han_ls == 1u64
+    // Mid-glyph on 3-cell 👍🏽 (spans [13, 16)) skips both 👍 and skin-tone modifier (bytes 16..24) with lead_spaces 2 then 1
+    let (mid_th_bo14, mid_th_ls14) = bloodpad.diff_git.byte_off_for_display_col(mixed, 14u64, 4u64)
+    assert mid_th_bo14 == 24u64 && mid_th_ls14 == 2u64
+    let (mid_th_bo15, mid_th_ls15) = bloodpad.diff_git.byte_off_for_display_col(mixed, 15u64, 4u64)
+    assert mid_th_bo15 == 24u64 && mid_th_ls15 == 1u64
+
+    // byte_off_advance_cols counts wide chars as 2 cells (SMP emoji as 3), obeys col budget, and keeps combining marks attached
+    // From byte 2 (漢◌́): 1 col cannot fit 2-cell 漢 -> stays at 2; 2 cols consumes 漢 + acute -> byte 7
+    assert bloodpad.diff_git.byte_off_advance_cols(mixed, 2u64, 1u64, 4u64) == 2u64
+    assert bloodpad.diff_git.byte_off_advance_cols(mixed, 2u64, 2u64, 4u64) == 7u64
+    assert bloodpad.diff_git.byte_off_advance_cols(mixed, 2u64, 3u64, 4u64) == 7u64
+    assert bloodpad.diff_git.byte_off_advance_cols(mixed, 2u64, 4u64, 4u64) == 10u64
+    // From byte 16 (👍🏽, 3 cols): 2 cols cannot fit it -> stays at 16; 3 cols consumes both 👍 and skin-tone modifier -> byte 24
+    assert bloodpad.diff_git.byte_off_advance_cols(mixed, 16u64, 2u64, 4u64) == 16u64
+    assert bloodpad.diff_git.byte_off_advance_cols(mixed, 16u64, 3u64, 4u64) == 24u64
+
+    // 3. Combining-mark-only intra-line edit (e◌́ -> e◌̀) widens tint to cover base character in SBS & Inline
+    let cm_old = std.bytes.Bytes.with_capacity(16u64)
+    let cm_new = std.bytes.Bytes.with_capacity(16u64)
+    cm_old.push_str("cafe")
+    cm_old.push_byte(0xCCu8)
+    cm_old.push_byte(0x81u8)
+    cm_old.push_str("!\n")
+    cm_new.push_str("cafe")
+    cm_new.push_byte(0xCCu8)
+    cm_new.push_byte(0x80u8)
+    cm_new.push_str("!\n")
+
+    let cm_sbs = bloodpad.diff_git.build_diff_document(
+        cm_old.view_of(),
+        cm_new.view_of(),
+        .Saved,
+        "Saved on Disk",
+        "accent.txt",
+        bloodpad.diff_git.DiffViewOptions { layout: .SideBySide, ignore_ws: false, changes_only: false },
+    )
+    assert cm_sbs.rows.len() == 1u64
+    assert cm_sbs.max_line_cols == 5u64
+    assert cm_sbs.rows[0].old_diff_lo == 4u64 && cm_sbs.rows[0].old_diff_hi == 6u64
+    assert cm_sbs.rows[0].new_diff_lo == 4u64 && cm_sbs.rows[0].new_diff_hi == 6u64
+    // Widened to cover base 'e' at col 3..4 instead of empty 4..4!
+    assert cm_sbs.rows[0].old_diff_lo_col == 3u64 && cm_sbs.rows[0].old_diff_hi_col == 4u64
+    assert cm_sbs.rows[0].new_diff_lo_col == 3u64 && cm_sbs.rows[0].new_diff_hi_col == 4u64
+
+    let cm_inl = bloodpad.diff_git.build_diff_document(
+        cm_old.view_of(),
+        cm_new.view_of(),
+        .Saved,
+        "Saved on Disk",
+        "accent.txt",
+        bloodpad.diff_git.DiffViewOptions { layout: .Inline, ignore_ws: false, changes_only: false },
+    )
+    assert cm_inl.rows.len() == 2u64
+    assert cm_inl.max_line_cols == 5u64
+    assert cm_inl.rows[0].old_diff_lo_col == 3u64 && cm_inl.rows[0].old_diff_hi_col == 4u64
+    assert cm_inl.rows[1].new_diff_lo_col == 3u64 && cm_inl.rows[1].new_diff_hi_col == 4u64
+
+    // Orphaned combining mark at col 0 widens to 0..1 while keeping max_line_cols exact
+    let z0_old = std.bytes.Bytes.with_capacity(8u64)
+    let z0_new = std.bytes.Bytes.with_capacity(8u64)
+    z0_old.push_byte(0xCCu8)
+    z0_old.push_byte(0x81u8)
+    z0_old.push_str("x\n")
+    z0_new.push_byte(0xCCu8)
+    z0_new.push_byte(0x80u8)
+    z0_new.push_str("x\n")
+    let z0_doc = bloodpad.diff_git.build_diff_document(
+        z0_old.view_of(),
+        z0_new.view_of(),
+        .Saved,
+        "Saved on Disk",
+        "lead_mark.txt",
+        bloodpad.diff_git.DiffViewOptions { layout: .SideBySide, ignore_ws: false, changes_only: false },
+    )
+    assert z0_doc.max_line_cols == 1u64
+    assert z0_doc.rows[0].old_diff_lo_col == 0u64 && z0_doc.rows[0].old_diff_hi_col == 1u64
+    assert z0_doc.rows[0].new_diff_lo_col == 0u64 && z0_doc.rows[0].new_diff_hi_col == 1u64
+}
+
+test "Diff: narrow BMP symbols (✓ ✗ ★ ☆ ☐ ☑ ➜ ❯ ☀), Legacy Computing 1FB00, Tangut/Kana, 3-cell SMP emoji & combining widen helpers" {
+    // 1. Text-presentation BMP symbols in 0x2600..=0x27BF count as 1 cell each (9 symbols = 9 cols)
+    let narrow_syms = "✓✗★☆☐☑➜❯☀"
+    assert bloodpad.diff_git.display_col_for_byte(narrow_syms, narrow_syms.len(), 4u64) == 9u64
+
+    // 2. True BMP emoji-presentation scalars count as 2 cells each (6 emoji = 12 cols: ⌚⚡✅❌⭐⭕)
+    let bmp_emoji = "⌚⚡✅❌⭐⭕"
+    assert bloodpad.diff_git.display_col_for_byte(bmp_emoji, bmp_emoji.len(), 4u64) == 12u64
+
+    // 3. Tangut / Kana Supplement (U+1B001 𛀁 = 0xF0 0x9B 0x80 0x81) counts as 2 cells;
+    //    Symbols for Legacy Computing (U+1FB00 🬀 = 0xF0 0x9F 0xAC 0x80) counts as 1 cell.
+    let plane1_b = std.bytes.Bytes.with_capacity(12u64)
+    plane1_b.push_byte(0xF0u8)
+    plane1_b.push_byte(0x9Bu8)
+    plane1_b.push_byte(0x80u8)
+    plane1_b.push_byte(0x81u8)
+    plane1_b.push_byte(0xF0u8)
+    plane1_b.push_byte(0x9Fu8)
+    plane1_b.push_byte(0xACu8)
+    plane1_b.push_byte(0x80u8)
+    let plane1 = bloodpad.buffer.bytes_to_utf8_lossy(plane1_b.view_of())
+    assert bloodpad.diff_git.display_col_for_byte(plane1, 4u64, 4u64) == 2u64
+    assert bloodpad.diff_git.display_col_for_byte(plane1, 8u64, 4u64) == 3u64
+
+    // 4. 150 x 😀 (U+1F600, 4 bytes, 3 cols each) + "<END>" (5 cols) = 605 bytes, 455 cols
+    let emo_b = std.bytes.Bytes.with_capacity(610u64)
+    for _ in 0u64..150u64 {
+        emo_b.push_byte(0xF0u8)
+        emo_b.push_byte(0x9Fu8)
+        emo_b.push_byte(0x98u8)
+        emo_b.push_byte(0x80u8)
+    }
+    emo_b.push_str("<END>")
+    let emo_line = bloodpad.buffer.bytes_to_utf8_lossy(emo_b.view_of())
+    assert emo_line.len() == 605u64
+    assert bloodpad.diff_git.display_col_for_byte(emo_line, emo_line.len(), 4u64) == 455u64
+    // Mid-emoji round-trip identity across cols 0..=15 and 445..=455
+    for tc in 0u64..=15u64 {
+        let (bo, lead) = bloodpad.diff_git.byte_off_for_display_col(emo_line, tc, 4u64)
+        assert emo_line.is_char_boundary(bo)
+        assert bloodpad.diff_git.display_col_for_byte(emo_line, bo, 4u64) == tc + lead
+    }
+    for tc in 445u64..=455u64 {
+        let (bo, lead) = bloodpad.diff_git.byte_off_for_display_col(emo_line, tc, 4u64)
+        assert emo_line.is_char_boundary(bo)
+        assert bloodpad.diff_git.display_col_for_byte(emo_line, bo, 4u64) == tc + lead
+    }
+    let (e_bo1, e_ls1) = bloodpad.diff_git.byte_off_for_display_col(emo_line, 1u64, 4u64)
+    assert e_bo1 == 4u64 && e_ls1 == 2u64
+    let (e_bo2, e_ls2) = bloodpad.diff_git.byte_off_for_display_col(emo_line, 2u64, 4u64)
+    assert e_bo2 == 4u64 && e_ls2 == 1u64
+    let (e_bo3, e_ls3) = bloodpad.diff_git.byte_off_for_display_col(emo_line, 3u64, 4u64)
+    assert e_bo3 == 4u64 && e_ls3 == 0u64
+
+    // 5. prev_base_char_boundary & widen_combining_diff_start
+    let cm_b = std.bytes.Bytes.with_capacity(16u64)
+    cm_b.push_str("cafe")
+    cm_b.push_byte(0xCCu8)
+    cm_b.push_byte(0x81u8)
+    cm_b.push_str("!")
+    let cm_s = bloodpad.buffer.bytes_to_utf8_lossy(cm_b.view_of())
+    assert bloodpad.diff_git.prev_base_char_boundary(cm_s, 6u64) == 3u64
+    assert bloodpad.diff_git.widen_combining_diff_start(cm_s, 4u64, 6u64) == 3u64
+    assert bloodpad.diff_git.widen_combining_diff_start(cm_s, 0u64, 4u64) == 0u64
+}
+
+test "Diff: emoji variation sequences (VS16) and keycap clusters count as 3 cells with round-trip parity" {
+    // 1. Individual 3-cell clusters: ⚠️ (U+26A0+FE0F), ❤️ (U+2764+FE0F), ✔️ (U+2714+FE0F), 1️⃣ (1+FE0F+20E3), 1⃣ (1+20E3)
+    let warn_b = std.bytes.Bytes.with_capacity(8u64)
+    warn_b.push_byte(0xE2u8)
+    warn_b.push_byte(0x9Au8)
+    warn_b.push_byte(0xA0u8)
+    warn_b.push_byte(0xEFu8)
+    warn_b.push_byte(0xB8u8)
+    warn_b.push_byte(0x8Fu8)
+    let warn_s = bloodpad.buffer.bytes_to_utf8_lossy(warn_b.view_of())
+    assert warn_s.len() == 6u64
+    assert bloodpad.diff_git.display_col_for_byte(warn_s, warn_s.len(), 4u64) == 3u64
+
+    let heart_b = std.bytes.Bytes.with_capacity(8u64)
+    heart_b.push_byte(0xE2u8)
+    heart_b.push_byte(0x9Du8)
+    heart_b.push_byte(0xA4u8)
+    heart_b.push_byte(0xEFu8)
+    heart_b.push_byte(0xB8u8)
+    heart_b.push_byte(0x8Fu8)
+    let heart_s = bloodpad.buffer.bytes_to_utf8_lossy(heart_b.view_of())
+    assert heart_s.len() == 6u64
+    assert bloodpad.diff_git.display_col_for_byte(heart_s, heart_s.len(), 4u64) == 3u64
+
+    let check_b = std.bytes.Bytes.with_capacity(8u64)
+    check_b.push_byte(0xE2u8)
+    check_b.push_byte(0x9Cu8)
+    check_b.push_byte(0x94u8)
+    check_b.push_byte(0xEFu8)
+    check_b.push_byte(0xB8u8)
+    check_b.push_byte(0x8Fu8)
+    let check_s = bloodpad.buffer.bytes_to_utf8_lossy(check_b.view_of())
+    assert check_s.len() == 6u64
+    assert bloodpad.diff_git.display_col_for_byte(check_s, check_s.len(), 4u64) == 3u64
+
+    let keycap_b = std.bytes.Bytes.with_capacity(8u64)
+    keycap_b.push_byte('1')
+    keycap_b.push_byte(0xEFu8)
+    keycap_b.push_byte(0xB8u8)
+    keycap_b.push_byte(0x8Fu8)
+    keycap_b.push_byte(0xE2u8)
+    keycap_b.push_byte(0x83u8)
+    keycap_b.push_byte(0xA3u8)
+    let keycap_s = bloodpad.buffer.bytes_to_utf8_lossy(keycap_b.view_of())
+    assert keycap_s.len() == 7u64
+    assert bloodpad.diff_git.display_col_for_byte(keycap_s, keycap_s.len(), 4u64) == 3u64
+
+    let bare_keycap_b = std.bytes.Bytes.with_capacity(6u64)
+    bare_keycap_b.push_byte('1')
+    bare_keycap_b.push_byte(0xE2u8)
+    bare_keycap_b.push_byte(0x83u8)
+    bare_keycap_b.push_byte(0xA3u8)
+    let bare_keycap_s = bloodpad.buffer.bytes_to_utf8_lossy(bare_keycap_b.view_of())
+    assert bare_keycap_s.len() == 4u64
+    assert bloodpad.diff_git.display_col_for_byte(bare_keycap_s, bare_keycap_s.len(), 4u64) == 3u64
+
+    // 2. Combined sequence: "⚠️❤️✔️1️⃣Z" (6 + 6 + 6 + 7 + 1 = 26 bytes, 3 + 3 + 3 + 3 + 1 = 13 cols)
+    let seq_b = std.bytes.Bytes.with_capacity(32u64)
+    seq_b.push_str(warn_s)
+    seq_b.push_str(heart_s)
+    seq_b.push_str(check_s)
+    seq_b.push_str(keycap_s)
+    seq_b.push_byte('Z')
+    let seq = bloodpad.buffer.bytes_to_utf8_lossy(seq_b.view_of())
+    assert seq.len() == 26u64
+    let total_cols = bloodpad.diff_git.display_col_for_byte(seq, seq.len(), 4u64)
+    assert total_cols == 13u64
+
+    // Exact round-trip identity across every display column 0..=13:
+    // display_col_for_byte(seq, bo) == target_col + lead_spaces
+    for tc in 0u64..=total_cols {
+        let (bo, lead) = bloodpad.diff_git.byte_off_for_display_col(seq, tc, 4u64)
+        assert seq.is_char_boundary(bo)
+        assert bloodpad.diff_git.display_col_for_byte(seq, bo, 4u64) == tc + lead
+    }
+
+    // Explicit mid-cluster lead_spaces checks for ⚠️ (bytes 0..6, cols 0..3) and 1️⃣ (bytes 18..25, cols 9..12)
+    let (w_bo1, w_ls1) = bloodpad.diff_git.byte_off_for_display_col(seq, 1u64, 4u64)
+    assert w_bo1 == 6u64 && w_ls1 == 2u64
+    let (w_bo2, w_ls2) = bloodpad.diff_git.byte_off_for_display_col(seq, 2u64, 4u64)
+    assert w_bo2 == 6u64 && w_ls2 == 1u64
+    let (w_bo3, w_ls3) = bloodpad.diff_git.byte_off_for_display_col(seq, 3u64, 4u64)
+    assert w_bo3 == 6u64 && w_ls3 == 0u64
+    let (k_bo10, k_ls10) = bloodpad.diff_git.byte_off_for_display_col(seq, 10u64, 4u64)
+    assert k_bo10 == 25u64 && k_ls10 == 2u64
+    let (k_bo11, k_ls11) = bloodpad.diff_git.byte_off_for_display_col(seq, 11u64, 4u64)
+    assert k_bo11 == 25u64 && k_ls11 == 1u64
+    let (k_bo12, k_ls12) = bloodpad.diff_git.byte_off_for_display_col(seq, 12u64, 4u64)
+    assert k_bo12 == 25u64 && k_ls12 == 0u64
+
+    // byte_off_advance_cols respects 3-cell cluster width and never splits VS16 or keycap marks from base
+    assert bloodpad.diff_git.byte_off_advance_cols(seq, 0u64, 2u64, 4u64) == 0u64
+    assert bloodpad.diff_git.byte_off_advance_cols(seq, 0u64, 3u64, 4u64) == 6u64
+    assert bloodpad.diff_git.byte_off_advance_cols(seq, 6u64, 2u64, 4u64) == 6u64
+    assert bloodpad.diff_git.byte_off_advance_cols(seq, 6u64, 3u64, 4u64) == 12u64
+    assert bloodpad.diff_git.byte_off_advance_cols(seq, 18u64, 2u64, 4u64) == 18u64
+    assert bloodpad.diff_git.byte_off_advance_cols(seq, 18u64, 3u64, 4u64) == 25u64
+    assert bloodpad.diff_git.byte_off_advance_cols(seq, 18u64, 4u64, 4u64) == 26u64
+
+    // 3. Diff document precomputation agrees when editing VS16 suffix (⚠ -> ⚠️) or trailing text
+    let vs_old = std.bytes.Bytes.with_capacity(16u64)
+    let vs_new = std.bytes.Bytes.with_capacity(16u64)
+    vs_old.push_byte(0xE2u8)
+    vs_old.push_byte(0x9Au8)
+    vs_old.push_byte(0xA0u8)
+    vs_old.push_str(" ok\n")
+    vs_new.push_str(warn_s)
+    vs_new.push_str(" ok\n")
+    let vs_doc = bloodpad.diff_git.build_diff_document(
+        vs_old.view_of(),
+        vs_new.view_of(),
+        .Saved,
+        "Saved on Disk",
+        "vs16.md",
+        bloodpad.diff_git.DiffViewOptions { layout: .SideBySide, ignore_ws: false, changes_only: false },
+    )
+    // "⚠ ok" = 1 + 3 = 4 cols; "⚠️ ok" = 3 + 3 = 6 cols
+    assert vs_doc.max_line_cols == 6u64
+    assert vs_doc.rows[0].new_diff_lo == 3u64 && vs_doc.rows[0].new_diff_hi == 6u64
+    assert vs_doc.rows[0].new_diff_lo_col < vs_doc.rows[0].new_diff_hi_col
+}

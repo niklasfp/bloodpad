@@ -876,7 +876,6 @@ priv fn draw_editor_pane(
         draw_home_view(mut v, p, s)
         return
     }
-    // Pass `s.tabs[s.active_tab]` directly to a borrowed parameter so Blood never deep-clones `TabDoc` per frame!
     draw_editor_pane_for_tab(mut v, p, s, s.tabs[s.active_tab])
 }
 
