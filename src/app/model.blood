@@ -6,7 +6,7 @@ namespace bloodpad.model
 /// stamp prerelease versions and the commit SHA into these constants before `blood build --release`.
 pub const APP_VERSION: str = "0.1.0"
 pub const BUILD_GIT_SHA: str = "dev"
-pub const BUILD_TOOLCHAIN: str = "blood 0.0.28"
+pub const BUILD_TOOLCHAIN: str = "blood 0.0.30"
 /// Comma-separated Ed25519 trust root (`key_id:base64_32b,...`) injected at release build time
 /// from `BLOODPAD_UPDATE_PUBLIC_KEYS`. Empty in local dev/source builds (suppressing auto-checks).
 pub const EMBEDDED_UPDATE_PUBLIC_KEYS: str = ""

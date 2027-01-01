@@ -595,6 +595,42 @@ pub fn diff_pkg_symbols(pkg_name: str, pinned_syms: [str], target_syms: [str]) -
     }
 }
 
+/// Extracts all first-party package names listed by `blood pkg search` (Blood `0.0.29+`).
+/// Each catalog row starts with the package name followed by whitespace (e.g. `arrow (early)  [pure] ...`).
+pub fn extract_pkg_search_packages(search_text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = search_text.lines()
+    for li in 0u64..lines.len() {
+        let line = lines[li].trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with("usage:") || line.starts_with("error:") {
+            continue
+        }
+        let end: u64 = 0u64
+        while end < line.len() {
+            let b = line.byte(end)
+            if b == ' ' || b == '\t' { break }
+            end += 1u64
+        }
+        if end == 0u64 { continue }
+        let tok_v: view str = line[0u64..end]
+        let tok = tok_v.to_owned()
+        if tok.byte(0u64) >= 'a' && tok.byte(0u64) <= 'z' {
+            let valid = for k in 0u64..tok.len() {
+                if !is_pkg_name_char(tok.byte(k)) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if valid && !out.contains(tok) {
+                out.push(move tok)
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
 /// Extracts all first-party package names listed in `blood guide packages`.
 pub fn extract_guide_packages(guide_text: str) -> Vec<str> {
     let out: Vec<str> = []
@@ -1266,27 +1302,46 @@ pub fn collect_sync_report(opts: SyncOptions) -> SyncReport needs { std.sys.Fs, 
         watchlist_deltas.push(diff_pkg_symbols(wname, p_syms.view_of(), t_syms.view_of()))
     }
 
-    // Query `blood guide packages` using target toolchain (and pinned toolchain to detect brand-new packages).
+    // Query Blood's offline package catalog via `blood pkg search` (Blood 0.0.29+), falling back
+    // to `blood guide packages` for older toolchains (`<= 0.0.28`).
     let guide_env = if !target_ver.is_empty() {
         build_env_override("", "BLOOD_TOOLCHAIN", target_ver)
     } else {
         clean_env.clone()
     }
-    let guide_res = run_cmd(bprog, ["guide", "packages"], repo_dir, .Some(move guide_env), 6_000_000_000u64)
-    let guide_text = if guide_res.ok {
-        guide_res.stdout
+    let search_res = run_cmd(bprog, ["pkg", "search"], repo_dir, .Some(guide_env.clone()), 6_000_000_000u64)
+    let all_guide_pkgs = if search_res.ok {
+        extract_pkg_search_packages(search_res.stdout)
     } else {
-        let fb = run_cmd(bprog, ["guide", "packages"], repo_dir, .None, 6_000_000_000u64)
-        fb.stdout
+        []
     }
-    let all_guide_pkgs = extract_guide_packages(guide_text)
+    if all_guide_pkgs.is_empty() {
+        let guide_res = run_cmd(bprog, ["guide", "packages"], repo_dir, .Some(move guide_env), 6_000_000_000u64)
+        let guide_text = if guide_res.ok {
+            guide_res.stdout
+        } else {
+            let fb = run_cmd(bprog, ["guide", "packages"], repo_dir, .None, 6_000_000_000u64)
+            fb.stdout
+        }
+        all_guide_pkgs = extract_guide_packages(guide_text)
+    }
 
     let guide_new_in_target: Vec<str> = []
     if !pinned_tc.is_empty() && !target_ver.is_empty() && pinned_tc != target_ver {
-        let pinned_guide_env = build_env_override("", "BLOOD_TOOLCHAIN", pinned_tc)
-        let pg_res = run_cmd(bprog, ["guide", "packages"], repo_dir, .Some(move pinned_guide_env), 6_000_000_000u64)
-        if pg_res.ok {
-            let pinned_pkgs = extract_guide_packages(pg_res.stdout)
+        let pinned_env = build_env_override("", "BLOOD_TOOLCHAIN", pinned_tc)
+        let ps_res = run_cmd(bprog, ["pkg", "search"], repo_dir, .Some(pinned_env.clone()), 6_000_000_000u64)
+        let pinned_pkgs = if ps_res.ok {
+            extract_pkg_search_packages(ps_res.stdout)
+        } else {
+            []
+        }
+        if pinned_pkgs.is_empty() {
+            let pg_res = run_cmd(bprog, ["guide", "packages"], repo_dir, .Some(move pinned_env), 6_000_000_000u64)
+            if pg_res.ok {
+                pinned_pkgs = extract_guide_packages(pg_res.stdout)
+            }
+        }
+        if !pinned_pkgs.is_empty() {
             let pinned_set = Set.new<str>()
             for i in 0u64..pinned_pkgs.len() {
                 pinned_set.insert(pinned_pkgs[i].clone())

@@ -2642,3 +2642,63 @@ test "Blood 0.0.27/0.0.28 native OS alert builders, EV_ALERT state machine, and 
     }
     assert bloodpad.gui.compute_idle_poll_wait_ms(st, ctx) == 500u64
 }
+
+test "Blood 0.0.29/0.0.30 titlebar_insets mapping and declarative View.cursor / Scene.cursor on splitters" {
+    // 1. Native TitlebarInsets -> (is_fullscreen, left_inset_pt, titlebar_h_pt)
+    let (fs0, l0, h0) = bloodpad.gui.resolve_macos_chrome_insets(ui.TitlebarInsets {})
+    assert fs0
+    assert l0 == 12.0
+    assert h0 == 38.0
+
+    let (fs1, l1, h1) = bloodpad.gui.resolve_macos_chrome_insets(ui.TitlebarInsets { top: 48.0, left: 74.0, right: 0.0 })
+    assert !fs1
+    assert l1 == 90.0
+    assert h1 == 48.0
+
+    // Clamping extremes
+    let (fs2, l2, h2) = bloodpad.gui.resolve_macos_chrome_insets(ui.TitlebarInsets { top: 72.0, left: 20.0, right: 0.0 })
+    assert !fs2
+    assert l2 == 60.0
+    assert h2 == 56.0
+
+    let (fs3, l3, h3) = bloodpad.gui.resolve_macos_chrome_insets(ui.TitlebarInsets { top: 28.0, left: 160.0, right: 0.0 })
+    assert !fs3
+    assert l3 == 140.0
+    assert h3 == 48.0
+
+    // 2. Declarative View.cursor(.ResizeNS / .ResizeEW) picked up by Scene.cursor() and resolve_window_cursor
+    let st = bloodpad.state.initial_state()
+    st.viewport_w = 1280.0
+    st.viewport_h = 800.0
+    st.search_drawer_open = true
+    st.split_open = true
+
+    let scene = ui.Scene.new<bloodpad.model.Msg>(1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let ot = ui.OutlineText {}
+    let _ = scene.step_with(st, mut sh, ot, bloodpad.gui.draw)
+
+    let shell_id = ui.key("root").child("shell")
+    let body_id = shell_id.child("editor_body")
+    let code_id = body_id.child("code_surface")
+
+    let sr_rect = scene.rect_of(shell_id.child("sr_splitter"))
+    assert sr_rect.is_some()
+    if sr_rect is .Some(r) {
+        let mx = r.x + r.w * 0.5
+        let my = r.y + r.h * 0.5
+        scene.input_with(mut st, .Move { x: mx, y: my }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        assert scene.cursor() == .ResizeNS
+        assert bloodpad.gui.resolve_window_cursor(st, scene, code_id, mx, my) == .ResizeNS
+    }
+
+    let sp_rect = scene.rect_of(body_id.child("split_splitter"))
+    assert sp_rect.is_some()
+    if sp_rect is .Some(r) {
+        let mx = r.x + r.w * 0.5
+        let my = r.y + r.h * 0.5
+        scene.input_with(mut st, .Move { x: mx, y: my }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+        assert scene.cursor() == .ResizeEW
+        assert bloodpad.gui.resolve_window_cursor(st, scene, code_id, mx, my) == .ResizeEW
+    }
+}

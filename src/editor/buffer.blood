@@ -1330,6 +1330,10 @@ pub fn escape_regex_literal(s: str) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
 }
 
+/// Upper bound on unrolled AST node cost and PikeVM instructions for user-typed Find/Replace regexes
+/// (`regex.CompileOptions.max_ops`, Blood 0.0.29+), preventing pathological repetition blowups.
+pub const SEARCH_REGEX_MAX_OPS: u64 = 16_384u64
+
 /// Builds a compiled `regex.Matcher` from a user query and `SearchOptions`.
 priv fn compile_search_matcher(query: str, opts: SearchOptions) -> Result<regex.Matcher, str> {
     let pat = if opts.use_regex {
@@ -1343,12 +1347,20 @@ priv fn compile_search_matcher(query: str, opts: SearchOptions) -> Result<regex.
     let copts = regex.CompileOptions {
         unicode: false
         word: opts.whole_word
+        max_ops: if opts.use_regex { .Some(SEARCH_REGEX_MAX_OPS) } else { .None }
     }
     try {
         let m = regex.Matcher.compile(full_pat, copts)?
         .Ok(move m)
     } catch {
-        regex.Refused { .. } => .Err("Invalid regex pattern")
+        regex.Refused { why, .. } => {
+            let low = why.lower()
+            if low.contains("budget") || low.contains("max_ops") || low.contains("cost") || low.contains("limit") || low.contains("too ") {
+                .Err("Regex pattern too complex")
+            } else {
+                .Err("Invalid regex pattern")
+            }
+        }
     }
 }
 

@@ -8,7 +8,7 @@
 
 **A fast, standalone, Notepad++-inspired cross-platform native GPU desktop code editor written in 100% [Blood](https://github.com/anomalyco/blood).**
 
-8.6 MiB single binary · 77 ms cold startup · 100 MiB files in 16.6 MiB RAM · 322 FPS Metal GPU · Zero Electron.
+8.2 MiB single binary · 84 ms cold startup · 100 MiB files in 13.6 MiB RAM · 332 FPS Metal GPU · Zero Electron.
 
 [Releases](https://github.com/niklasfp/bloodpad/releases) · [Documentation](docs/README.md) · [Getting Started](docs/getting-started.md) · [Signed Updates](docs/updates.md) · [Features](docs/features.md) · [Shortcuts](docs/shortcuts.md) · [Themes & Syntax](docs/themes-and-syntax.md) · [Lua Macros](docs/macros-and-lua.md) · [Website](https://niklasfp.github.io/bloodpad/) · [Brand Kit](website/brand.html)
 
@@ -26,12 +26,12 @@
 
 ## Why BloodPad?
 
-Most modern editors ship a web browser just to edit text. BloodPad compiles down to one **8.6 MiB** native executable written in pure Blood — giving you Notepad++-style instant speed with a hardware-accelerated GPU UI.
+Most modern editors ship a web browser just to edit text. BloodPad compiles down to one **8.2 MiB** native executable written in pure Blood — giving you Notepad++-style instant speed with a hardware-accelerated GPU UI.
 
-- **Opens 100 MiB logs like a 10 KB note.** Cold-starts in **77 ms** (`14.5 ms` warm) and holds a 100 MiB file at **16.6 MiB RAM** while scrolling at **305 FPS** via a lazy 64 KiB paged Piece Table — no freezing, no spinner, no Electron bloat.
+- **Opens 100 MiB logs like a 10 KB note.** Cold-starts in **84 ms** (`15.2 ms` warm) and holds a 100 MiB file at **13.6 MiB RAM** while scrolling at **298 FPS** via a lazy 64 KiB paged Piece Table — no freezing, no spinner, no Electron bloat.
 - **Power-user editing out of the box.** Multi-cursor & column selection, 2-pane Split View, Code Folding, `.gitignore`-aware Find in Files, OS-native file watching & Live Tail (`tail -f`), 5-pen highlighters, bookmarks, encoding conversion, and recordable **Lua 5.1 macros** in a safe zero-FFI sandbox.
 - **Git diffs & live previews built right in.** Side-by-side and unified Diff View backed by pure-Blood Git, plus virtualized live Markdown split preview and native SVG / image tabs.
-- **Fast syntax highlighting for 679+ languages.** Linear-time `pkg/regex` highlighting at **345K lines/s** across 18 built-in grammars, with on-demand VS Code & GitHub Linguist grammar installs.
+- **Fast syntax highlighting for 679+ languages.** Linear-time `pkg/regex` highlighting at **328K lines/s** across 18 built-in grammars, with on-demand VS Code & GitHub Linguist grammar installs.
 - **Native GPU polish, matte or animated.** 6 zero-idle-wakeup matte themes and 7 real-time 200+ FPS GPU themes with frosted glass overlays, native macOS `NSApp.mainMenu` + unified titlebar, scored fuzzy Command Palette (`⌘K` / `Ctrl+K`), and an optional live DevTools window (`⌥⌘I`).
 - **Private by default, cryptographically verified updates.** Zero startup network calls; opt-in checks verify Ed25519-signed `latest.json` manifests over OS TLS with anti-rollback protection and atomic `.tar.zst` self-updates on Linux.
 
@@ -210,20 +210,20 @@ See [docs/getting-started.md](docs/getting-started.md) for the complete CLI flag
 
 ## Benchmarks & Build Telemetry
 
-Measured on **Apple M2 Pro** (`macos:apple-m2-pro:12c:32gb`, 12 cores, 32 GiB RAM, `blood 0.0.28`) via `--perf-report perf-report.html` (see [perf-report.html](perf-report.html) & hardware-isolated [perf-history.json](perf-history.json)):
+Measured on **Apple M2 Pro** (`macos:apple-m2-pro:12c:32gb`, 12 cores, 32 GiB RAM, `blood 0.0.30`) via `--perf-report perf-report.html` (see [perf-report.html](perf-report.html) & hardware-isolated [perf-history.json](perf-history.json)):
 
 | Metric / Command | Measured Value |
 |---|---|
 | `blood check` / `blood lint` (warm) | **`0.09 s`** · **`0.08 s`** (**`0` lint findings**) |
-| `blood build --release` (incl. Lua, Diff, Git, Walk, Watch, MD/SVG/Image) | **`2.27 s`** · **`8.64 MiB`** (`9,068,381 bytes`) |
-| **Time to First Render (Cold Startup → 1st Retina 2× GPU Frame)** | **`76.76 ms`** (`14.48 ms` warm window) |
-| Idle startup baseline (pre-GPU) | **`1.70 MiB`** physical footprint (`4.84 MiB` RSS) |
-| Large-file scaling (`10 MiB` → `50 MiB` → **`100 MiB`** / `810,298` lines) | **`15.35 MiB` → `16.51 MiB` → `16.56 MiB`** physical footprint |
-| Retina 2× Metal GPU frame (`Obsidian Dark`, `2760×1720 px`) | **`3.10 ms`** avg (**322 FPS**, `120 Hz+`) |
-| Retina 2× Metal GPU frame (`Boreal Aurora` / `Plastic Blood` GPU FX) | **`4.87 ms`** (**205 FPS**) / **`4.82 ms`** (**207 FPS**) |
-| 60-frame **50 MiB Paged Scroll** (Retina 2× Metal GPU) | **`3.27 ms`** avg (**305 FPS**, `4.11 ms` max) |
-| Syntax highlighter throughput (Blood + TS + Log) | **`345,703 lines/s`** · **`11.96 MiB/s`** |
-| Piece-Table sequential typing / undo+redo | **`37 ns/op`** · **`2,259 ns/op`** undo/redo |
+| `blood build --release` (warm, incl. Lua, Diff, Git, Walk, Watch, MD/SVG/Image) | **`0.40 s`** · **`8.17 MiB`** (`8,572,205 bytes`) |
+| **Time to First Render (Cold Startup → 1st Retina 2× GPU Frame)** | **`84.10 ms`** (`15.22 ms` warm window) |
+| Idle startup baseline (pre-GPU) | **`1.68 MiB`** physical footprint (`4.65 MiB` RSS) |
+| Large-file scaling (`10 MiB` → `50 MiB` → **`100 MiB`** / `810,298` lines) | **`12.15 MiB` → `13.54 MiB` → `13.56 MiB`** physical footprint |
+| Retina 2× Metal GPU frame (`Obsidian Dark`, `2760×1720 px`) | **`3.00 ms`** avg (**332 FPS**, `120 Hz+`) |
+| Retina 2× Metal GPU frame (`Boreal Aurora` / `Plastic Blood` GPU FX) | **`4.85 ms`** (**205 FPS**) / **`4.78 ms`** (**209 FPS**) |
+| 60-frame **50 MiB Paged Scroll** (Retina 2× Metal GPU) | **`3.35 ms`** avg (**298 FPS**, `6.60 ms` max) |
+| Syntax highlighter throughput (Blood + TS + Log) | **`327,785 lines/s`** · **`11.34 MiB/s`** |
+| Piece-Table sequential typing / undo+redo | **`37 ns/op`** · **`2,215 ns/op`** undo/redo |
 
 Regenerate a fresh single-page HTML performance report in ~2 seconds:
 

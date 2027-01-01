@@ -1577,45 +1577,48 @@ pub fn resolve_editor_cursor(
     }
 }
 
-priv fn rect_contains_pt(r: ui.Rect, x: f32, y: f32) -> bool {
-    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+/// Maps `pkg/ui`'s scale-aware `ui.Window.titlebar_insets()` to BloodPad's macOS unified-titlebar
+/// state `(is_fullscreen, left_inset_pt, titlebar_h_pt)`.
+/// Returns `(true, 12.0, 38.0)` when `insets` is empty (native macOS fullscreen), or clamps
+/// windowed traffic-light clearance (`left + 16pt` in `[60, 140]`) and titlebar height (`[42, 56]`).
+pub fn resolve_macos_chrome_insets(insets: ui.TitlebarInsets) -> (bool, f32, f32) {
+    if insets.left <= 0.0 && insets.right <= 0.0 && insets.top <= 0.0 {
+        return (true, 12.0, 38.0)
+    }
+    let raw_left = if insets.left > 0.0 { insets.left + 16.0 } else { 90.0 }
+    let left_inset = if raw_left < 60.0 {
+        60.0
+    } else if raw_left > 140.0 {
+        140.0
+    } else {
+        raw_left
+    }
+    let bar_h = if insets.top >= 42.0 && insets.top <= 56.0 {
+        insets.top
+    } else if insets.top > 56.0 {
+        56.0
+    } else {
+        48.0
+    }
+    (false, left_inset, bar_h)
 }
 
-/// Resolves the live OS pointer cursor across splitters (`.ResizeNS` / `.ResizeEW`) and editable code (`.Text`).
-priv fn resolve_window_cursor(
+/// Resolves the live OS pointer cursor using `pkg/ui`'s declarative `scene.cursor()`
+/// (covering splitters via `View.cursor`, drag-capture pinning past window edges, and editable
+/// `v.field` inputs), falling back to `resolve_editor_cursor` for `code_surface` gutter-vs-text.
+pub fn resolve_window_cursor(
     state: bloodpad.model.EditorState,
     scene: ui.Scene<bloodpad.model.Msg>,
     code_id: ui.Id,
     ptr_x: f32,
     ptr_y: f32,
 ) -> ui.PointerCursor {
+    let sc = scene.cursor()
+    if !(sc is .Default) { return sc }
     if state.drag_splitter == 1u8 { return .ResizeNS }
     if state.drag_splitter >= 2u8 { return .ResizeEW }
     if !(state.modal is .None) || !(state.open_menu is .None) || !(state.ctx_menu is .None) {
         return .Default
-    }
-    let shell_id = ui.key("root").child("shell")
-    if state.search_drawer_open {
-        if scene.rect_of(shell_id.child("sr_splitter")) is .Some(r) {
-            if rect_contains_pt(r, ptr_x, ptr_y) { return .ResizeNS }
-        }
-    }
-    let body_id = shell_id.child("editor_body")
-    if state.workspace.open && !state.workspace.root_path.is_empty() {
-        if scene.rect_of(body_id.child("ws_splitter")) is .Some(r) {
-            if rect_contains_pt(r, ptr_x, ptr_y) { return .ResizeEW }
-        }
-    }
-    if state.outline_open {
-        if scene.rect_of(body_id.child("out_splitter")) is .Some(r) {
-            if rect_contains_pt(r, ptr_x, ptr_y) { return .ResizeEW }
-        }
-    }
-    let has_any_split = state.split_open || (state.active_tab < state.tabs.len() && (state.tabs[state.active_tab].preview.preview_layout is .Split))
-    if has_any_split {
-        if scene.rect_of(body_id.child("split_splitter")) is .Some(r) {
-            if rect_contains_pt(r, ptr_x, ptr_y) { return .ResizeEW }
-        }
     }
     match scene.rect_of(code_id) {
         .Some(cr) => resolve_editor_cursor(state, cr, ptr_x, ptr_y)
@@ -1835,17 +1838,12 @@ pub fn run_desktop(open_paths: [str], grammar_path: str, theme_override: str) ->
             last_wheel_tick_ns = 0u64
         }
         if std.os.macos() {
-            let cm = MacMenuSys.chrome_metrics()
-            if cm != 0u64 {
-                let is_fs = ((cm >> 32u64) & 1u64) != 0u64
-                let inset = ((cm >> 16u64) & 0xFFFFu64).to_f32()
-                let tbh = (cm & 0xFFFFu64).to_f32() / 10.0
-                if is_fs != state.mac_fullscreen || inset != state.mac_left_inset || tbh != state.mac_titlebar_h {
-                    state.mac_fullscreen = is_fs
-                    state.mac_left_inset = inset
-                    state.mac_titlebar_h = tbh
-                    scene.invalidate()
-                }
+            let (is_fs, inset, tbh) = resolve_macos_chrome_insets(sh.titlebar_insets())
+            if is_fs != state.mac_fullscreen || inset != state.mac_left_inset || tbh != state.mac_titlebar_h {
+                state.mac_fullscreen = is_fs
+                state.mac_left_inset = inset
+                state.mac_titlebar_h = tbh
+                scene.invalidate()
             }
         }
         let vp = scene.vp()
