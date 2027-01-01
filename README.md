@@ -250,7 +250,7 @@ All tests pass with **`0` lint findings** across colocated domain test suites (`
 
 ## Contributing, Security & License
 
-- Licensed under the [MIT License](LICENSE).
+- Licensed under the [MIT License](LICENSE). See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for Blood (`std`/`pkg/*`) and upstream third-party attributions bundled with BloodPad binaries.
 - Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for the pure-Blood workflow and verification gate.
 - To report a security issue privately, see [SECURITY.md](SECURITY.md).
 - *Pre-alpha notice:* Blood is `0.x` pre-alpha with no backward-compatibility guarantees before 1.0, and its cryptography/TLS packages are unaudited.

@@ -99,6 +99,7 @@ mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
 cp "${BINARY}" "${APP}/Contents/MacOS/${EXECUTABLE}"
 chmod 0755 "${APP}/Contents/MacOS/${EXECUTABLE}"
 cp "${ROOT}/LICENSE" "${APP}/Contents/Resources/LICENSE"
+cp "${ROOT}/THIRD-PARTY-NOTICES.md" "${APP}/Contents/Resources/THIRD-PARTY-NOTICES.md"
 
 # Info.plist: Finder displays CFBundleShortVersionString (including any prerelease suffix), while
 # CFBundleVersion stays strictly numeric (X.Y.Z).
@@ -140,6 +141,8 @@ codesign --verify --deep --strict "${UNZIPPED}" ||
   die "the signature did not survive the zip"
 [ "$(plutil -extract CFBundleShortVersionString raw "${UNZIPPED}/Contents/Info.plist")" = "${VERSION}" ] ||
   die "the zipped bundle does not carry version ${VERSION}"
+[ -s "${UNZIPPED}/Contents/Resources/THIRD-PARTY-NOTICES.md" ] ||
+  die "the zipped bundle is missing Contents/Resources/THIRD-PARTY-NOTICES.md"
 UNZIPPED_VER="$("${UNZIPPED}/Contents/MacOS/${EXECUTABLE}" --version | awk '{ print $2 }')"
 [ "${UNZIPPED_VER}" = "${VERSION}" ] ||
   die "the zipped binary reports '${UNZIPPED_VER}', expected '${VERSION}'"

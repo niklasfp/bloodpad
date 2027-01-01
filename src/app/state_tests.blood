@@ -2136,3 +2136,80 @@ test "Markdown Split Preview sync is bidirectional, tracks smooth wheel ease, an
     assert st.tabs[idx].preview.preview_scroll_y == 0.0
     assert st.tabs[idx].scroll_line == pinned_ed
 }
+
+test "third-party notices resolution, bundled file loading, fallback, and read-only tab deduplication" {
+    // 1. Candidate path ordering covers macOS .app Resources, next-to-binary, parent dir (bin/), and CWD.
+    let mac_cands = bloodpad.notices.bundled_notices_candidates(
+        "/Applications/BloodPad.app/Contents/MacOS/bloodpad",
+        "/tmp/work",
+    )
+    assert mac_cands.len() >= 4u64
+    assert mac_cands[0] == "/Applications/BloodPad.app/Contents/Resources/THIRD-PARTY-NOTICES.md"
+    assert mac_cands[1] == "/Applications/BloodPad.app/Contents/MacOS/THIRD-PARTY-NOTICES.md"
+    assert mac_cands[2] == "/Applications/BloodPad.app/Contents/THIRD-PARTY-NOTICES.md"
+    assert mac_cands[3] == "/tmp/work/THIRD-PARTY-NOTICES.md"
+
+    let lin_cands = bloodpad.notices.bundled_notices_candidates(
+        "/home/alice/.local/lib/bloodpad/releases/0.1.0/bin/bloodpad",
+        "/home/alice",
+    )
+    assert lin_cands.contains("/home/alice/.local/lib/bloodpad/releases/0.1.0/THIRD-PARTY-NOTICES.md")
+
+    // 2. Live filesystem resolution prefers bundled file and falls back safely to embedded notices.
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bloodpad-notices-")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        let empty_dir = std.path.join(tmp.path(), "standalone")
+        let _ = try { std.sys.Fs.make_dir_all(empty_dir)?; true } catch { std.sys.IoError { .. } => false }
+        let fallback_txt = bloodpad.notices.load_third_party_notices_from(std.path.join(empty_dir, "bloodpad"), empty_dir)
+        assert fallback_txt.contains("Copyright (c) 2026 Anomaly")
+        assert fallback_txt.contains("UNICODE LICENSE V3")
+        assert fallback_txt.contains("Zstandard")
+
+        // macOS bundle layout: Contents/Resources/THIRD-PARTY-NOTICES.md
+        let mac_bin_dir = std.path.join(std.path.join(std.path.join(tmp.path(), "BloodPad.app"), "Contents"), "MacOS")
+        let mac_res_dir = std.path.join(std.path.join(std.path.join(tmp.path(), "BloodPad.app"), "Contents"), "Resources")
+        let _ = try { std.sys.Fs.make_dir_all(mac_bin_dir)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.make_dir_all(mac_res_dir)?; true } catch { std.sys.IoError { .. } => false }
+        let bundled_txt = "# Third-Party Notices\nBundled macOS Resources Verbatim\n"
+        let _ = try { std.sys.write_text(std.path.join(mac_res_dir, "THIRD-PARTY-NOTICES.md"), bundled_txt)?; true } catch { std.sys.IoError { .. } => false }
+        let loaded_mac = bloodpad.notices.load_third_party_notices_from(std.path.join(mac_bin_dir, "bloodpad"), empty_dir)
+        assert loaded_mac == bundled_txt
+    }
+
+    // 3. Reducer opens a read-only THIRD-PARTY-NOTICES.md tab, queues LoadThirdPartyNotices,
+    //    blocks edits, deduplicates repeated opens, and applies ThirdPartyNoticesLoaded.
+    let s = bloodpad.state.initial_state()
+    let initial_tabs = s.tabs.len()
+    bloodpad.state.reduce(mut s, .OpenAbout)
+    assert s.modal is .About
+
+    bloodpad.state.reduce(mut s, .OpenThirdPartyNotices)
+    assert s.modal is .None
+    assert s.tabs.len() == initial_tabs + 1u64
+    let n_idx = s.active_tab
+    let n_id = s.tabs[n_idx].id
+    assert s.tabs[n_idx].title == "THIRD-PARTY-NOTICES.md"
+    assert s.tabs[n_idx].read_only
+    let notices_txt = bloodpad.buffer.bytes_to_utf8_lossy(s.tabs[n_idx].buf.read_range_cached(0u64, s.tabs[n_idx].buf.total_bytes).view_of())
+    assert notices_txt.contains("Copyright (c) 2026 Anomaly")
+    assert s.pending_io is .LoadThirdPartyNotices { tab_id } && tab_id == n_id
+
+    // Read-only lock prevents edits to the notices tab
+    let len_before = s.tabs[n_idx].buf.total_bytes
+    bloodpad.state.reduce(mut s, .InsertText { text: "mutated" })
+    assert s.tabs[n_idx].buf.total_bytes == len_before
+
+    // Applying loaded bundled content replaces buffer while keeping read-only lock
+    bloodpad.state.reduce(mut s, .ThirdPartyNoticesLoaded { tab_id: n_id, content: "# Bundled Full Notices\n" })
+    let reloaded_txt = bloodpad.buffer.bytes_to_utf8_lossy(s.tabs[n_idx].buf.read_range_cached(0u64, s.tabs[n_idx].buf.total_bytes).view_of())
+    assert reloaded_txt == "# Bundled Full Notices\n"
+    assert s.tabs[n_idx].read_only
+
+    // Switching away and invoking OpenThirdPartyNotices again reuses the existing tab
+    bloodpad.state.reduce(mut s, .SelectTab { idx: 0u64 })
+    bloodpad.state.reduce(mut s, .OpenThirdPartyNotices)
+    assert s.tabs.len() == initial_tabs + 1u64
+    assert s.active_tab == n_idx
+}

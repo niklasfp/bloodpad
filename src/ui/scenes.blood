@@ -469,7 +469,7 @@ pub fn render_single_scene(
         }
         bloodpad.state.reduce(mut state, .OpenSettings)
         bloodpad.state.reduce(mut state, .SelectSettingsCategory { cat: .Updates })
-    } else if scene_name == "about-modal" {
+    } else if scene_name == "about" || scene_name == "about-modal" {
         bloodpad.state.reduce(mut state, .SetTheme { id: .PlasticBlood })
         bloodpad.state.reduce(mut state, .OpenAbout)
     } else if scene_name == "about-update-available" {

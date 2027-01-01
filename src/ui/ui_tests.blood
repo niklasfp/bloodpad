@@ -2702,3 +2702,46 @@ test "Blood 0.0.29/0.0.30 titlebar_insets mapping and declarative View.cursor / 
         assert bloodpad.gui.resolve_window_cursor(st, scene, code_id, mx, my) == .ResizeEW
     }
 }
+
+test "headless About modal renders Third-Party Notices button and clicking opens read-only tab" {
+    let st = bloodpad.state.initial_state()
+    let initial_tabs = st.tabs.len()
+    bloodpad.state.reduce(mut st, .SetViewportSize { w: 1280.0, h: 800.0 })
+    bloodpad.state.reduce(mut st, .OpenAbout)
+    assert st.modal is .About
+
+    let scene = ui.Scene.open<bloodpad.model.Msg>(4096u64, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, bloodpad.gui.draw)
+
+    let card_id = ui.key("root").child("modal_backdrop").child("about_card")
+    let notices_btn_id = card_id.child("ab_foot").child("ab_foot_l").child("ab_notices")
+    let close_btn_id = card_id.child("ab_foot").child("ab_ok")
+    let card_r_opt = scene.rect_of(card_id)
+    let btn_r_opt = scene.rect_of(notices_btn_id)
+    let close_r_opt = scene.rect_of(close_btn_id)
+    assert card_r_opt.is_some()
+    assert btn_r_opt.is_some()
+    assert close_r_opt.is_some()
+    let .Some(cr) = card_r_opt else { return }
+    let .Some(br) = btn_r_opt else { return }
+    let .Some(clr) = close_r_opt else { return }
+    // Ensure button fits cleanly inside card bounds and does not overlap Close
+    assert br.x >= cr.x && br.x + br.w <= clr.x
+    assert clr.x + clr.w <= cr.x + cr.w
+
+    // Click the laid-out Third-Party Notices button via real pointer input
+    let cx = br.x + br.w * 0.5
+    let cy = br.y + br.h * 0.5
+    scene.input_with(mut st, .Move { x: cx, y: cy }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    scene.input_with(mut st, .Down { x: cx, y: cy }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+    scene.input_with(mut st, .Up { x: cx, y: cy }, bloodpad.gui.draw, bloodpad.gui.on_msg)
+
+    assert st.modal is .None
+    assert st.tabs.len() == initial_tabs + 1u64
+    let tab = st.tabs[st.active_tab]
+    assert tab.title == "THIRD-PARTY-NOTICES.md"
+    assert tab.read_only
+    let tab_txt = bloodpad.buffer.bytes_to_utf8_lossy(tab.buf.read_range_cached(0u64, tab.buf.total_bytes).view_of())
+    assert tab_txt.contains("UNICODE LICENSE V3")
+}

@@ -288,6 +288,7 @@ pub enum PendingIo {
     RasterizeSvgTab { tab_id: u64, zoom_pct: u64 }
     LoadMarkdownInlineImages { tab_id: u64, base_dir: str, rel_paths: Vec<str> }
     StepGifFrame { tab_id: u64, frame_idx: u64 }
+    LoadThirdPartyNotices { tab_id: u64 }
 }
 
 /// One pre-tokenized viewport line cached for 60 FPS GPU rendering without re-lexing every frame.
@@ -780,6 +781,8 @@ pub enum Msg {
     OpenScopeInspector
     OpenSettings
     OpenAbout
+    OpenThirdPartyNotices
+    ThirdPartyNoticesLoaded { tab_id: u64, content: str }
     ToggleDevTools
     CloseDevTools
     DevForceRepaint

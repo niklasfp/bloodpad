@@ -40,8 +40,9 @@ Useful read-only modifiers:
 
 Do **not** stop at checking whether BloodPad still compiles. Whenever a newer Blood release or target toolchain exists, inspect:
 
-1. **Release notes & full API diff:**
+1. **Release notes, third-party notices & full API diff:**
    - Read `~/.blood/toolchains/v<NEW>/share/migrations/UPGRADE.md` (both `Breaking changes & notes` and `Highlights`).
+   - Diff `~/.blood/toolchains/v<NEW>/LICENSE`, `~/.blood/toolchains/v<NEW>/THIRD-PARTY-NOTICES.md`, and `~/.blood/toolchains/v<NEW>/UNICODE-LICENSE.txt` against BloodPad's root `THIRD-PARTY-NOTICES.md` (and `src/app/notices.blood` embedded fallback) and refresh them with the new pinned Blood toolchain version.
    - Filter `~/.blood/toolchains/v<NEW>/share/migrations/api-diff.txt` for `std`, `ui`, `ui.desktop`, `ui.tokens`, `regex`, `lua`, `verify`, and BloodPad's watchlist packages.
 2. **Existing dependency improvements (`std`, `pkg/ui`, `pkg/ui.desktop`, `pkg/regex`, `pkg/lua`, `pkg/verify`):**
    - Look for new `pkg/ui` / `pkg/ui.desktop` capabilities (`ui.Style` fields, `ui.Glass`, `ui.SurfaceMode`, `ui.FrameRate`, `HostCap`, `ui.kit/*` controls, native menu/window/file-dialog APIs) that can improve UX/FPS or **shrink/replace custom C FFI workarounds in `src/native/macos_menu.c`**.
@@ -93,7 +94,7 @@ If `--sync-pr` stops on `blood check` / `blood test`, or you are also adopting a
    BLOOD_TOOLCHAIN=<NEW> blood rewrite --to <NEW> --from <OLD>
    BLOOD_TOOLCHAIN=<NEW> blood rewrite --to <NEW> --from <OLD> --apply
    ```
-3. Apply required breaking-change fixes plus any user-approved Tier 2 adoptions.
+3. Apply required breaking-change fixes, refresh `THIRD-PARTY-NOTICES.md` (and `src/app/notices.blood` fallback) from `~/.blood/toolchains/v<NEW>/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt}`, and apply any user-approved Tier 2 adoptions.
 4. Run the full verification & visual audit gate:
    ```text
    BLOOD_TOOLCHAIN=<NEW> blood run -- --sync-verify --sync-target <NEW>

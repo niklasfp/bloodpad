@@ -2388,6 +2388,53 @@ priv fn reduce_inner(mut s: bloodpad.model.EditorState, move msg: bloodpad.model
             s.ctx_menu = .None
             s.modal = .About
         }
+        .OpenThirdPartyNotices => {
+            s.open_menu = .None
+            s.ctx_menu = .None
+            s.modal = .None
+            // Reuse an already-open read-only THIRD-PARTY-NOTICES.md tab if present.
+            for ti in 0u64..s.tabs.len() {
+                if s.tabs[ti].title == bloodpad.notices.NOTICES_FILENAME && s.tabs[ti].read_only {
+                    s.active_tab = ti
+                    s.pending_io = .LoadThirdPartyNotices { tab_id: s.tabs[ti].id }
+                    refresh_active_highlights(mut s)
+                    s.status_toast = "Opened Third-Party Notices (Read-Only)"
+                    return
+                }
+            }
+            let id = s.next_tab_id
+            s.next_tab_id += 1u64
+            let g_idx = bloodpad.textmate.detect_grammar_index(s.grammars.view_of(), bloodpad.notices.NOTICES_FILENAME)
+            let buf = bloodpad.buffer.TextBuffer.from_str(bloodpad.notices.embedded_third_party_notices())
+            let tab = make_tab(id, bloodpad.notices.NOTICES_FILENAME, "", move buf, g_idx)
+            tab.read_only = true
+            s.tabs.push(move tab)
+            s.active_tab = s.tabs.len() - 1u64
+            s.pending_io = .LoadThirdPartyNotices { tab_id: id }
+            refresh_active_highlights(mut s)
+            s.status_toast = "Opened Third-Party Notices (Read-Only)"
+        }
+        .ThirdPartyNoticesLoaded { tab_id, content } => {
+            if content.trim().is_empty() { return }
+            for ti in 0u64..s.tabs.len() {
+                if s.tabs[ti].id == tab_id {
+                    s.tabs[ti].buf = bloodpad.buffer.TextBuffer.from_str(content)
+                    s.tabs[ti].read_only = true
+                    s.tabs[ti].cursor = 0u64
+                    s.tabs[ti].anchor = 0u64
+                    s.tabs[ti].preferred_col = 0u64
+                    s.tabs[ti].scroll_line = 0u64
+                    s.tabs[ti].scroll_px_acc = 0.0
+                    s.tabs[ti].scroll_col = 0u64
+                    s.tabs[ti].scroll_col_px_acc = 0.0
+                    s.tabs[ti].hl_valid = false
+                    if ti == s.active_tab {
+                        refresh_active_highlights(mut s)
+                    }
+                    break
+                }
+            }
+        }
         .ToggleDevTools => {
             s.open_menu = .None
             s.ctx_menu = .None

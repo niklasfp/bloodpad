@@ -1027,3 +1027,44 @@ test "headless ui.Scene drives Settings Updates category and UpdateRestartConfir
     assert(state.modal is .None)
     assert(state.update_status is .StagedReady { .. })
 }
+
+test "linux user install copies companion LICENSE and THIRD-PARTY-NOTICES.md into release bundle" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bloodpad-linux-notices-")? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        let fake_home = std.path.join(tmp.path(), "home")
+        let src_bundle = std.path.join(tmp.path(), "bundle")
+        let src_bin = std.path.join(src_bundle, "bloodpad")
+        let _ = try { std.sys.Fs.make_dir_all(src_bundle)?; true } catch { std.sys.IoError { .. } => false }
+        let v1_script = "#!/bin/sh\necho \"BloodPad 0.1.0 (dev0001, blood 0.0.30)\"\n"
+        let fd1 = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(src_bin), .Truncate, 493u32)? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        let _ = try { std.sys.Fs.write_all(fd1, std.bytes.of_str(v1_script).view_of())?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.close_quiet(move fd1)
+
+        let lic_body = "MIT License\nCopyright (c) 2026 Niklas Petersen\n"
+        let notices_body = "# Third-Party Notices\nPinned Blood Toolchain: 0.0.30\n"
+        let _ = try { std.sys.write_text(std.path.join(src_bundle, "LICENSE"), lic_body)?; true } catch { std.sys.IoError { .. } => { assert(false); return } }
+        let _ = try { std.sys.write_text(std.path.join(src_bundle, "THIRD-PARTY-NOTICES.md"), notices_body)?; true } catch { std.sys.IoError { .. } => { assert(false); return } }
+
+        let inst = install_linux_user_bundle(LinuxInstallParams {
+            home_dir: fake_home.clone()
+            source_exe: src_bin.clone()
+            source_root: src_bundle.clone()
+            version: "0.1.0"
+        })
+        assert(inst is .Ok(_))
+
+        let install_root = std.path.join(std.path.join(std.path.join(fake_home, ".local"), "lib"), "bloodpad")
+        let rel_dir = std.path.join(std.path.join(install_root, "releases"), "0.1.0")
+        let cur_dir = std.path.join(install_root, "current")
+
+        let got_lic = try { std.sys.Fs.read_text(std.path.join(rel_dir, "LICENSE"))? } catch { _ => { assert(false); return } }
+        let got_notices = try { std.sys.Fs.read_text(std.path.join(rel_dir, "THIRD-PARTY-NOTICES.md"))? } catch { _ => { assert(false); return } }
+        let got_cur_notices = try { std.sys.Fs.read_text(std.path.join(cur_dir, "THIRD-PARTY-NOTICES.md"))? } catch { _ => { assert(false); return } }
+        assert(got_lic == lic_body)
+        assert(got_notices == notices_body)
+        assert(got_cur_notices == notices_body)
+    }
+}

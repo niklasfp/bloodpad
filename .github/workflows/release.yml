@@ -358,7 +358,7 @@ jobs:
           mkdir -p "dist/${STAGE}/docs"
           cp build/bloodpad "dist/${STAGE}/bloodpad"
           chmod 0755 "dist/${STAGE}/bloodpad"
-          cp LICENSE README.md "dist/${STAGE}/"
+          cp LICENSE THIRD-PARTY-NOTICES.md README.md "dist/${STAGE}/"
           cp docs/*.md "dist/${STAGE}/docs/"
           # Desktop entry and icons in the XDG layout (`cp -R share/. ~/.local/share/` installs them).
           install -Dm644 packaging/linux/bloodpad.desktop "dist/${STAGE}/share/applications/bloodpad.desktop"
@@ -372,7 +372,7 @@ jobs:
           mkdir -p "${ZST_STAGE}/bin" "${ZST_STAGE}/docs"
           cp build/bloodpad "${ZST_STAGE}/bin/bloodpad"
           chmod 0755 "${ZST_STAGE}/bin/bloodpad"
-          cp LICENSE README.md "${ZST_STAGE}/"
+          cp LICENSE THIRD-PARTY-NOTICES.md README.md "${ZST_STAGE}/"
           cp docs/*.md "${ZST_STAGE}/docs/"
           install -Dm644 packaging/linux/bloodpad.desktop "${ZST_STAGE}/share/applications/bloodpad.desktop"
           install -Dm644 assets/brand/icon-dark.svg "${ZST_STAGE}/share/icons/hicolor/scalable/apps/bloodpad.svg"
@@ -388,7 +388,7 @@ jobs:
           $stage = "bloodpad-$env:RELEASE_TAG-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path "dist/$stage/docs" | Out-Null
           Copy-Item "build/bloodpad.exe" "dist/$stage/"
-          Copy-Item "LICENSE", "README.md" "dist/$stage/"
+          Copy-Item "LICENSE", "THIRD-PARTY-NOTICES.md", "README.md" "dist/$stage/"
           Copy-Item "docs/*.md" "dist/$stage/docs/"
           Compress-Archive -Path "dist/$stage" -DestinationPath "dist/$stage.zip"
           Remove-Item -Recurse -Force "dist/$stage"

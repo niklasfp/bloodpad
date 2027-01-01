@@ -1236,6 +1236,13 @@ priv fn process_pending_io(
                 }
             }
         }
+        .LoadThirdPartyNotices { tab_id } => {
+            let content = bloodpad.notices.load_third_party_notices()
+            bloodpad.state.reduce(mut s, .ThirdPartyNoticesLoaded {
+                tab_id
+                content: move content
+            })
+        }
     }
 }
 

@@ -342,6 +342,7 @@ pub fn filter_palette_commands(
     }
     push_pal(mut all, "Tools", "Generate & Open 50 MiB Paged Demo", "", false, .RequestGenerateLargeDemo)
     push_pal(mut all, "Help", "About BloodPad", "", false, .OpenAbout)
+    push_pal(mut all, "Help", "Third-Party Notices", "", false, .OpenThirdPartyNotices)
 
     // All 13 Themes (6 Matte + 7 GPU Animated)
     let themes: [bloodpad.theme.ThemeId; 13] = [
