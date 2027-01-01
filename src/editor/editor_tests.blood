@@ -1242,7 +1242,7 @@ test "OS-native background watch worker handles atomic save clean/dirty, self-sa
             let clean_key = bloodpad.watch.canonical_file_key(clean_path)
             std.sys.Fs.write_atomic(clean_path, std.bytes.of_str("clean v1\nclean v2 via atomic save\n").view_of())?
             assert wait_watch_path_event(evt_ch, clean_key, false, 4_000u64)
-            assert wakes.load(.Acquire) >= 1u64
+            assert wait_until_atomic_at_least(wakes, 1u64, 2_000u64)
             assert bloodpad.state.handle_watched_path_event(mut st, clean_key, false)
             assert buf_to_str(st.tabs[0].buf) == "clean v1\nclean v2 via atomic save\n"
             assert !st.tabs[0].external_changed
