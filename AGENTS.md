@@ -1,6 +1,6 @@
 # AGENTS.md — BloodPad
 
-**BloodPad** is a standalone, Notepad++-inspired cross-platform native GPU desktop code editor written in pure **Blood (`0.0.28`)** (+ thin `src/native/macos_menu.c` AppKit FFI shim).
+**BloodPad** is a standalone, Notepad++-inspired cross-platform native GPU desktop code editor written in pure **Blood (`0.0.30`)** (+ thin `src/native/macos_menu.c` AppKit FFI shim).
 
 ## Non-Negotiable Constraints & Conventions
 
@@ -28,7 +28,7 @@
 
 ## Repository Layout (Idiomatic Blood Package)
 
-Single Blood package (`package.blood` at repo root with `src: "src"`, `toolchain: "0.0.28"`, and automatic `*_tests.blood` test batching), keeping the repo root clean for docs, website, assets, and platform shims, with internal domain subfolders under `src/` (no nested manifests) and colocated sibling `*_tests.blood` suites:
+Single Blood package (`package.blood` at repo root with `src: "src"`, `toolchain: "0.0.30"`, and automatic `*_tests.blood` test batching), keeping the repo root clean for docs, website, assets, and platform shims, with internal domain subfolders under `src/` (no nested manifests) and colocated sibling `*_tests.blood` suites:
 
 - `src/main.blood` — CLI/desktop entrypoint (`namespace bloodpad`, `entry: "bloodpad.main"`).
 - `src/editor/` — Core document & editing engine (`buffer`, `encoding`, `folding`, `multicursor`, `ops`, `search`, `watch`, plus `buffer_tests.blood` & `editor_tests.blood`).
@@ -43,7 +43,7 @@ Single Blood package (`package.blood` at repo root with `src: "src"`, `toolchain
 
 ## Toolchain & Verification Gate
 
-- Prerequisite: `blood` (`0.0.28`) on `PATH` (default install: `~/.blood/bin` on macOS/Linux, `%LOCALAPPDATA%\Programs\Blood\bin` on Windows).
+- Prerequisite: `blood` (`0.0.30`) on `PATH` (default install: `~/.blood/bin` on macOS/Linux, `%LOCALAPPDATA%\Programs\Blood\bin` on Windows).
 - **Inner loop:** Edit `.blood` files and run `blood test`.
 - **Finish gate (before every commit/PR):**
   1. `blood check`

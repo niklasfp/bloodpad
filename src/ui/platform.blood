@@ -11,7 +11,6 @@ pub extern service MacMenuSys {
     fn set_enabled(tag: u32, enabled: u32) = "bloodpad_macos_menu_set_enabled"
     fn set_languages(names: [u8]) = "bloodpad_macos_menu_set_languages"
     fn set_recents(names: [u8]) = "bloodpad_macos_menu_set_recents"
-    fn chrome_metrics() -> u64 = "bloodpad_macos_menu_chrome_metrics"
     fn list_fonts(mut out: [u8]) -> u64 = "bloodpad_sys_list_fonts"
 }
 

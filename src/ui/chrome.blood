@@ -1280,6 +1280,7 @@ priv fn draw_search_results_drawer(
         hover_bg: .Some(p.accent.with_alpha(0.22))
     })
     v.col("sr_splitter", ui.Box { w: .Fill, h: .Fixed { pt: 5.0 }, justify: .Center, align: .Center, style: sr_split_st }) { mut v =>
+        v.cursor(.ResizeNS)
         v.on_drag { ev =>
             match ev.kind {
                 .Start => .Some(.SplitterDragStart { target: 1u8 })

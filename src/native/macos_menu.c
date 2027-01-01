@@ -707,55 +707,6 @@ void bloodpad_macos_menu_set_recents(const uint8_t *names_buf, size_t names_len)
     }
 }
 
-/// Returns packed macOS window chrome metrics from the live `NSWindow`:
-///   bit 32      : `is_fullscreen` (`NSWindowStyleMaskFullScreen`)
-///   bits 16..31 : `left_inset_pt` (exact safe inset right of green traffic light, or 12pt in fullscreen)
-///   bits  0..15 : `titlebar_h_tenths` (`2 * traffic_light_center_y * 10`, or 380 = 38.0pt in fullscreen)
-uint64_t bloodpad_macos_menu_chrome_metrics(void) {
-    if (!g_installed) return 0u;
-    Class app_cls = objc_getClass("NSApplication");
-    if (!app_cls) return 0u;
-    id nsapp = bp_msg0((id)app_cls, "sharedApplication");
-    if (!nsapp) return 0u;
-    id win = bp_msg0(nsapp, "mainWindow");
-    if (!win) {
-        id wins = bp_msg0(nsapp, "windows");
-        if (wins) {
-            unsigned long cnt = ((unsigned long (*)(id, SEL))objc_msgSend)(wins, sel_registerName("count"));
-            if (cnt > 0UL) {
-                win = ((id (*)(id, SEL, unsigned long))objc_msgSend)(wins, sel_registerName("objectAtIndex:"), 0UL);
-            }
-        }
-    }
-    if (!win) return 0u;
-    unsigned long mask = ((unsigned long (*)(id, SEL))objc_msgSend)(win, sel_registerName("styleMask"));
-    int is_fs = (mask & (1UL << 14)) != 0UL ? 1 : 0;
-    if (is_fs) {
-        return (1ULL << 32) | (12ULL << 16) | 380ULL;
-    }
-#if defined(__aarch64__)
-    bp_rect_t wf = ((bp_rect_t (*)(id, SEL))objc_msgSend)(win, sel_registerName("frame"));
-    // NSWindowZoomButton = 2 (rightmost green traffic light)
-    id zoom_btn = ((id (*)(id, SEL, long))objc_msgSend)(win, sel_registerName("standardWindowButton:"), 2L);
-    if (zoom_btn && wf.h > 100.0) {
-        bp_rect_t bnd = ((bp_rect_t (*)(id, SEL))objc_msgSend)(zoom_btn, sel_registerName("bounds"));
-        bp_rect_t in_win = ((bp_rect_t (*)(id, SEL, bp_rect_t, id))objc_msgSend)(
-            zoom_btn, sel_registerName("convertRect:toView:"), bnd, (id)NULL
-        );
-        double right_x = in_win.x + in_win.w;
-        double center_y_top = wf.h - (in_win.y + in_win.h * 0.5);
-        if (right_x >= 40.0 && right_x <= 140.0 && center_y_top >= 12.0 && center_y_top <= 34.0) {
-            uint64_t inset = (uint64_t)(right_x + 16.0);
-            uint64_t bar_tenths = (uint64_t)(center_y_top * 20.0 + 0.5);
-            if (bar_tenths < 420ULL) bar_tenths = 420ULL;
-            if (bar_tenths > 560ULL) bar_tenths = 560ULL;
-            return (inset << 16) | bar_tenths;
-        }
-    }
-#endif
-    return (90ULL << 16) | 480ULL;
-}
-
 #else
 
 uint32_t bloodpad_macos_menu_install(uint64_t host_handle) {
@@ -791,10 +742,6 @@ void bloodpad_macos_menu_set_languages(const uint8_t *names_buf, size_t names_le
 void bloodpad_macos_menu_set_recents(const uint8_t *names_buf, size_t names_len) {
     (void)names_buf;
     (void)names_len;
-}
-
-uint64_t bloodpad_macos_menu_chrome_metrics(void) {
-    return 0u;
 }
 
 #endif

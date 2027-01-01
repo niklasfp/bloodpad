@@ -1602,6 +1602,7 @@ priv fn draw_v_splitter(
     })
     let line_col = if active { p.accent } else if strong { p.border_strong } else { p.hairline }
     v.row(key, ui.Box { w: .Fixed { pt: 5.0 }, h: .Fill, justify: .Center, align: .Center, style: split_st }) { mut v =>
+        v.cursor(.ResizeEW)
         v.on_drag { ev =>
             match ev.kind {
                 .Start => .Some(.SplitterDragStart { target })

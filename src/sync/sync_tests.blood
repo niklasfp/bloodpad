@@ -181,6 +181,23 @@ fn lua.eval(s: str) -> str
     assert !bloodpad.sync.is_non_gpu_excluded_pkg("ui")
     assert !bloodpad.sync.is_non_gpu_excluded_pkg("diff")
 
+    let search_out = """
+arrow (early)  [pure]  Apache Arrow arrays  (blood pkg add arrow)
+bibtex (early)  [pure]  BibTeX database reader  (blood pkg add bibtex)
+epub (early)  [pure]  EPUB container reading and writing  (blood pkg add epub)
+s3.sigv4 (early)  [pure]  AWS SigV4 request signing  (blood pkg add s3.sigv4)
+tui  [pure]  Terminal UI  (blood pkg add tui)
+ui.desktop  [Clock, Fs, ffi]  Desktop window host  (blood pkg add ui.desktop)
+"""
+    let spkgs = bloodpad.sync.extract_pkg_search_packages(search_out)
+    assert spkgs.len() == 6u64
+    assert spkgs.contains("arrow")
+    assert spkgs.contains("bibtex")
+    assert spkgs.contains("epub")
+    assert spkgs.contains("s3.sigv4")
+    assert spkgs.contains("tui")
+    assert spkgs.contains("ui.desktop")
+
     let kit_corpus = "let tip = ui.kit.TooltipState.new()\nlet rn = ui.kit.RollingNumber {}\n"
     assert bloodpad.sync.source_uses_kit_module(kit_corpus, "tooltip")
     assert bloodpad.sync.source_uses_kit_module(kit_corpus, "rolling_number")

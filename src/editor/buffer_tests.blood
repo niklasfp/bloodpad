@@ -461,3 +461,20 @@ test "lossy UTF-8 parity between Vec.into_str_lossy, Bytes.into_str_lossy, and b
     let mixed: Vec<u8> = ['h', 'i', 0xFFu8, 0xE2u8, 0x82u8, 0xACu8]
     assert_lossy_parity(mixed.view_of(), "hi\u{FFFD}€")
 }
+
+test "Blood 0.0.29 regex max_ops guards pathological Find patterns while normal regexes work" {
+    provide { std.sys.MemFs } {
+        let buf = bloodpad.buffer.TextBuffer.from_str("fn alpha_1()\nfn beta_2()\n")
+        let opts = bloodpad.buffer.SearchOptions { use_regex: true, case_sensitive: true }
+
+        // Normal regex compiles and finds matches cleanly
+        let ok_res = bloodpad.buffer.search_buffer(mut buf, "fn\\s+[a-z]+_[0-9]+", opts, 100u64)
+        assert ok_res.error.is_empty()
+        assert ok_res.hits.len() == 2u64
+
+        // Pathological nested quantifier exceeds SEARCH_REGEX_MAX_OPS and returns clean error
+        let huge_res = bloodpad.buffer.search_buffer(mut buf, "a{500}{500}", opts, 100u64)
+        assert !huge_res.error.is_empty()
+        assert huge_res.hits.is_empty()
+    }
+}

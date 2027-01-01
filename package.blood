@@ -3,14 +3,14 @@
 Package {
     name: "bloodpad"
     version: "0.1.0"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     src: "src"
     entry: "bloodpad.main"
     ffi: Ffi {
         symbols: ["bloodpad_macos_menu_*", "bloodpad_sys_*", "blood_ui_post_event"]
-        common: Link {
-            c_sources: ["src/native/macos_menu.c"]
-        }
+        links: [
+            Link { c_sources: ["src/native/macos_menu.c"] }
+        ]
     }
     deps: [
         Dep { name: "regex", source: .Blood }
@@ -49,6 +49,7 @@ Package {
             name: "git"
             source: .Blood
             caps: [.Env, .Fs]
+            allow_ffi: true
         }
         Dep { name: "md", source: .Blood }
         Dep { name: "svg", source: .Blood }
