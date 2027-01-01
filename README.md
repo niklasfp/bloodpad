@@ -181,7 +181,7 @@ blood run
 blood run -- /path/to/huge.log --theme github-black
 blood run -- --theme boreal-aurora
 
-# Build optimized release binary (~8.6 MiB)
+# Build optimized release binary (~8.2 MiB)
 blood build --release -o /tmp/bloodpad-release
 
 # Check Blood toolchain updates & pkg.sig API drift (read-only, 100% pure Blood)
@@ -199,7 +199,7 @@ See [docs/getting-started.md](docs/getting-started.md) for the complete CLI flag
 | Guide | Description |
 |---|---|
 | [Getting Started](docs/getting-started.md) | Prerequisites, build/run commands, opening files & folders, complete CLI flags |
-| [Releases & Prebuilt Installation](docs/releasing.md) | Prebuilt macOS/Linux archives, `SHA256SUMS.txt` verification, SemVer tagging & release pipeline |
+| [Releases & Prebuilt Installation](docs/releasing.md) | Prebuilt macOS/Linux/Windows archives, `SHA256SUMS.txt` verification, SemVer tagging & release pipeline |
 | [Signed Updates & Linux Self-Update](docs/updates.md) | Opt-in Ed25519-signed `latest.json` checks, anti-rollback `updates.json`, `--install-linux`, and key rotation |
 | [Features](docs/features.md) | Large-file engine, search & drawer, folding, split view, multi-cursor, sidebars, encodings, live tail, DevTools |
 | [Keyboard Shortcuts](docs/shortcuts.md) | Complete macOS (`⌘`/`⌥`/`⇧`) and Linux/Windows (`Ctrl`/`Alt`/`Shift`) shortcut reference |
