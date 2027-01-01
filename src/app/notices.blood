@@ -163,17 +163,16 @@ authorization of the copyright holder.
 
 ## Upstream Components Incorporated via Blood (`v0.0.30`)
 
-- **Zstandard** — BSD License — Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved. (<https://github.com/facebook/zstd>)
-- **jsdiff** — BSD 3-Clause License — Copyright (c) 2009-2015, Kevin Decker <kpdecker@gmail.com> (<https://github.com/kpdecker/jsdiff>)
-- **FDLIBM** — LicenseRef-FDLIBM — Copyright (C) 1993, 2004 Sun Microsystems, Inc. All rights reserved. (<https://www.netlib.org/fdlibm/>)
-- **libdeflate** — MIT License — Copyright 2016 Eric Biggers; Copyright 2024 Google LLC (<https://github.com/ebiggers/libdeflate>)
-- **Ghostty / libghostty-vt** — MIT License — Copyright (c) Mitchell Hashimoto and Ghostty contributors (<https://github.com/ghostty-org/ghostty>)
-- **image-rs** — MIT License or Apache License 2.0 — Copyright (c) PistonDevelopers and image-rs contributors (<https://github.com/image-rs/image>)
-- **OpenCode** — MIT License — Copyright (c) 2025 opencode (<https://github.com/anomalyco/opencode>)
-- **Żmij** — MIT License — Copyright (c) 2025 Victor Zverovich (<https://github.com/vitaut/zmij>)
-- **Dragonbox** — Apache License 2.0 with LLVM Exceptions — Copyright 2020-2025 Junekey Jeon (<https://github.com/jk-jeon/dragonbox>)
-- **wayland-protocols** (Linux) — MIT License — Copyright © 2008-2023 Kristian Høgsberg, Intel, Samsung, Red Hat, Collabora, Simon Ser, Chromium Authors, Kenny Levinsen (<https://gitlab.freedesktop.org/wayland/wayland-protocols>)
-- **wlr-protocols / wlr-layer-shell** (Linux) — HPND-sell-variant — Copyright © 2017 Drew DeVault (<https://github.com/swaywm/wlr-protocols>)
-- **notcurses**, **Project Wycheproof**, **musl**, **Brotli**, **tree-sitter-javascript**, **OpenTUI**, **1BRC**, **Zoekt** — documented in full in Blood's `THIRD-PARTY-NOTICES.md`.
+- **Zstandard** (via `std`) — BSD License — Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved. (<https://github.com/facebook/zstd>)
+- **libdeflate** (via `std`) — MIT License — Copyright 2016 Eric Biggers; Copyright 2024 Google LLC (<https://github.com/ebiggers/libdeflate>)
+- **FDLIBM** (via `std`) — LicenseRef-FDLIBM — Copyright (C) 1993, 2004 Sun Microsystems, Inc. All rights reserved. (<https://www.netlib.org/fdlibm/>)
+- **Żmij** (via `std`) — MIT License — Copyright (c) 2025 Victor Zverovich (<https://github.com/vitaut/zmij>)
+- **Dragonbox** (via `std`) — Apache License 2.0 with LLVM Exceptions — Copyright 2020-2025 Junekey Jeon (<https://github.com/jk-jeon/dragonbox>)
+- **Ghostty / libghostty-vt** (via `pkg/ui.tokens`) — MIT License — Copyright (c) Mitchell Hashimoto and Ghostty contributors (<https://github.com/ghostty-org/ghostty>)
+- **image-rs** (via `pkg/image`) — MIT License or Apache License 2.0 — Copyright (c) PistonDevelopers and image-rs contributors (<https://github.com/image-rs/image>)
+- **jsdiff** (via `pkg/diff`) — BSD 3-Clause License — Copyright (c) 2009-2015, Kevin Decker <kpdecker@gmail.com> (<https://github.com/kpdecker/jsdiff>)
+- **OpenCode** (via `pkg/diff`) — MIT License — Copyright (c) 2025 opencode (<https://github.com/anomalyco/opencode>)
+- **wayland-protocols** (via `pkg/ui`, Linux) — MIT License — Copyright © 2008-2023 Kristian Høgsberg, Intel, Samsung, Red Hat, Collabora, Simon Ser, Chromium Authors, Kenny Levinsen (<https://gitlab.freedesktop.org/wayland/wayland-protocols>)
+- **wlr-protocols / wlr-layer-shell** (via `pkg/ui`, Linux) — HPND-sell-variant — Copyright © 2017 Drew DeVault (<https://github.com/swaywm/wlr-protocols>)
 """
 }

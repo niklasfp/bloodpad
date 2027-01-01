@@ -2,14 +2,14 @@
 
 BloodPad is released under the MIT License (see `LICENSE`, Copyright (c) 2026 Niklas Petersen).
 Prebuilt BloodPad binaries statically compile the Blood standard library (`std`) and first-party
-packages (`pkg/*`) from the pinned Blood toolchain below, and therefore include or derive from the
+packages (`pkg/*`) from the pinned Blood toolchain below, which incorporate or derive from the
 following third-party works.
 
 - **Pinned Blood Toolchain:** `0.0.30` (`package.blood` / `package.lock`, `anomalyco/blood` tag `v0.0.30`)
 - **Maintainer note:** Whenever bumping the pinned Blood toolchain version, diff and refresh the
   upstream notices below against `~/.blood/toolchains/v<VERSION>/LICENSE`,
   `~/.blood/toolchains/v<VERSION>/THIRD-PARTY-NOTICES.md`, and
-  `~/.blood/toolchains/v<VERSION>/UNICODE-LICENSE.txt`.
+  `~/.blood/toolchains/v<VERSION>/UNICODE-LICENSE.txt` for the packages used in `package.lock`.
 
 ---
 
@@ -48,19 +48,19 @@ SOFTWARE.
 
 ---
 
-## Upstream Third-Party Notices from Blood (`v0.0.30`)
+## Upstream Third-Party Components via Blood (`v0.0.30`)
 
-The notices and license texts below are incorporated from the pinned Blood `v0.0.30` toolchain's
-`THIRD-PARTY-NOTICES.md` and `UNICODE-LICENSE.txt`. Each entry lists the upstream Blood files
-involved, the copyright notice, and the license that applies.
+The following third-party works are incorporated by the Blood `v0.0.30` `std` and `pkg/*` packages
+used by BloodPad. Each entry lists the Blood package(s) involved, the upstream copyright notice,
+and the applicable license.
 
-### Unicode License V3
+### Unicode Character Database — Unicode License V3
 
-Unicode character data and property tables used by `std/unicode.blood`, `std/unicode_tests.blood`,
-`std/url/idna/data.blood`, and `pkg/regex/` are Copyright © 1991-2026 Unicode, Inc.
-Licensed under the Unicode License V3; the full text is included below (from Blood's
-`UNICODE-LICENSE.txt`).
-This notice also covers the normalization tables in `std/text/norm_data.blood`.
+Used by Blood's `std` library and `pkg/regex` (Unicode character data, property tables, and
+normalization tables).
+
+- Copyright © 1991-2026 Unicode, Inc.
+- Licensed under the Unicode License V3 (full text below)
 
 ```text
 UNICODE LICENSE V3
@@ -79,7 +79,7 @@ Permission is hereby granted, free of charge, to any person obtaining a
 copy of data files and any associated documentation (the "Data Files") or
 software and any associated documentation (the "Software") to deal in the
 Data Files or Software without restriction, including without limitation the
-rights to use, copy, modify, merge, publish, distribute, and/or sell
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
 copies of the Data Files or Software, and to permit persons to whom the
 Data Files or Software are furnished to do so, provided that either (a)
 this copyright and permission notice appear with all copies of the Data
@@ -104,30 +104,9 @@ dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 ```
 
-### notcurses — Apache License 2.0
-
-The octant lookup table in `pkg/terminal/subcell.blood` is derived from notcurses' `octtrans`.
-
-- Copyright (c) Nick Black and notcurses contributors
-- Licensed under the Apache License, Version 2.0 (text below)
-- Source: <https://github.com/dankamongmen/notcurses>
-
-### Project Wycheproof — Apache License 2.0
-
-The cryptographic test vectors in `pkg/tls/` (`aead_tests.blood`, `ecdsa_tests.blood`,
-`hkdf_tests.blood`, and `rsa_tests.blood`) and `std/crypto/` (`ed25519_tests.blood`,
-`x25519_tests.blood`, and `chacha20_poly1305_tests.blood`) that cite Wycheproof are taken from
-Project Wycheproof.
-
-- Copyright (c) Google LLC and Project Wycheproof contributors
-- Licensed under the Apache License, Version 2.0 (text below)
-- Source: <https://github.com/C2SP/wycheproof>
-
 ### Zstandard — BSD License
 
-The 4 KiB backward-DP match planner in `std/compress/deflate/encode/dp.blood` (`plan_longest`) and
-`std/compress/deflate/encode/dispatch.blood` (`deflate_planned`) is re-implemented in Blood from
-Meta's Zstandard optimal parser.
+Used by Blood's `std` library (DEFLATE compression optimal match planner).
 
 - Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
 - Licensed under the BSD License (text below), selected from upstream's dual license.
@@ -135,58 +114,24 @@ Meta's Zstandard optimal parser.
 
 ### libdeflate — MIT License
 
-The dual-link lazy match search in `std/compress/deflate/encode/mid.blood` (`lazy_probe` and its surrounding
-probe, scoring, and two-byte skip logic) is re-implemented in Blood from libdeflate's
-`deflate_compress.c`.
+Used by Blood's `std` library (DEFLATE lazy match compression).
 
 - Copyright 2016 Eric Biggers
 - Copyright 2024 Google LLC
 - Licensed under the MIT License (text below)
 - Source: <https://github.com/ebiggers/libdeflate>
 
-### Ghostty — MIT License
+### Ghostty / `libghostty-vt` — MIT License
 
-The following tables and vectors are derived from Ghostty / `libghostty-vt` (MIT License):
-
-- `pkg/terminal/subcell.blood`: octant lookup table (also derived from Ghostty v1.3.1).
-- `pkg/terminal/host_modes_tests.blood`: Dvorak key-encoding vectors from Ghostty's encoder.
-- `pkg/vt/protocol/dcs.blood`: 273-entry `XTGETTCAP` capability table matching `libghostty-vt`
-  1.1.0 (270 terminfo entries from `terminfo/ghostty.zig` plus 3 synthetic entries `TN`, `Co`,
-  `RGB` from `terminfo/Source.zig`).
-- `pkg/vt/protocol/osc_ext.blood`: 782-entry X11 named color table and color parsing matching
-  `terminal/color.zig` and `terminal/x11_color.zig`.
-- `pkg/ui/tokens/kitty.blood`: 297-entry Kitty graphics protocol Unicode placeholder diacritic
-  table, sourced from MIT-licensed `libghostty-vt` 1.1.0 (`terminal/kitty/graphics_unicode.zig`).
+Used by Blood's `pkg/ui.tokens` package (Unicode placeholder diacritic table).
 
 - Copyright (c) Mitchell Hashimoto and Ghostty contributors
 - Licensed under the MIT License (text below)
 - Source: <https://github.com/ghostty-org/ghostty>
 
-### musl — MIT License
-
-The wasm binary32/binary64 fma and remainder algorithms in `compiler/llvm/runtime/wasm_math.blood`
-are derived from musl's `fmaf.c` and `fmod.c`.
-
-- Copyright © 2005-2020 Rich Felker, et al.
-- Licensed under the MIT License (text below)
-- Source: <https://musl.libc.org/>
-
 ### FDLIBM — LicenseRef-FDLIBM
 
-Portions of the following standard-library math files derive from Sun Microsystems' FDLIBM:
-
-- `std/math/special.blood`: `erf` and `erfc` piecewise rational approximation coefficients
-  (`s_erf.c`).
-- `std/math/exp.blood`: `expm1` range-reduction and kernel constants (`s_expm1.c`), plus `log2` and
-  `log10` split constants carried through `musl`.
-- `std/math/trig.blood`: `kernel_tan64` degree-27 minimax polynomial coefficients, `pi/4`
-  reflection, and reciprocal split (`k_tan.c`), plus the `2/pi` reduction-table bits matching
-  `e_rem_pio2.c` in `two_over_pi_times32` and `TWO_OVER_PI64`.
-- `std/math/atan.blood`: 4-interval reduction, `(hi, lo)` anchor splits, and polynomial
-  coefficients shared by `atan` and `atan2` (`s_atan.c`), plus the `asin_rational64` rational
-  approximation coefficients shared by `asin` and `acos` (`e_asin.c`, `e_acos.c`).
-
-License and source:
+Used by Blood's `std` math library (transcendental and special math approximations).
 
 - Licensed under `LicenseRef-FDLIBM` (Sun Microsystems permissive notices below)
 - Source: <https://www.netlib.org/fdlibm/>
@@ -201,7 +146,7 @@ Permission to use, copy, modify, and distribute this software
 is freely granted, provided that this notice is preserved.
 ```
 
-1993 notice (SunSoft, carried by FDLIBM 5.3 `s_atan.c`, `e_asin.c`, `e_acos.c`, `e_rem_pio2.c`):
+1993 notice (SunSoft, FDLIBM 5.3):
 
 ```text
 Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
@@ -212,7 +157,7 @@ software is freely granted, provided that this notice
 is preserved.
 ```
 
-Notice carried by `k_tan.c` (2004 revision):
+2004 notice:
 
 ```text
 Copyright 2004 Sun Microsystems, Inc.  All Rights Reserved.
@@ -222,40 +167,17 @@ software is freely granted, provided that this notice
 is preserved.
 ```
 
-### Brotli - MIT License
-
-The RFC 7932 static dictionary in `pkg/brotli/brotli/tables.blood` and the ten raw/compressed
-test-vector pairs in `pkg/brotli/google_testdata_tests.blood` are taken from `google/brotli`.
-The vectors are `10x10y`, `64x`, `cp1251-utf16le`, `cp852-utf8`, `empty`, `monkey`, `quickfox`,
-`ukkonooa`, `x`, and `xyzzy` under `tests/testdata/`, along with their `*.compressed` files.
-
-- Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors.
-- Licensed under the MIT License (text below)
-- Source: <https://github.com/google/brotli>
-
 ### image-rs — MIT License or Apache License 2.0
 
-The VP8 loop filters, YUV-to-RGB coefficients, and point upsampling in `pkg/image/` follow
-image-rs 0.24.8; `pkg/image/fixtures/` contains synthetic test images generated for this
-repository.
+Used by Blood's `pkg/image` package (image decoding routines).
 
 - Copyright (c) PistonDevelopers and image-rs contributors
 - Licensed under the MIT License (text below) or the Apache License, Version 2.0 (text below)
 - Source: <https://github.com/image-rs/image>
 
-### tree-sitter-javascript — MIT License
-
-The JavaScript external scanner in `pkg/tree_sitter/scanner.blood` is ported from
-`tree-sitter-javascript`'s `src/scanner.c`.
-
-- Copyright (c) 2014 Max Brunsfeld
-- Licensed under the MIT License (text below)
-- Source: <https://github.com/tree-sitter/tree-sitter-javascript>
-
 ### jsdiff — BSD 3-Clause License
 
-The line-diff tie-breaking, diagonal-window pruning, and patch-header layout in `pkg/diff/jsdiff.blood`
-follow `jsdiff` 8.0.4.
+Used by Blood's `pkg/diff` package (line-diff and patch generation).
 
 - Copyright (c) 2009-2015, Kevin Decker <kpdecker@gmail.com>
 - Licensed under the BSD 3-Clause License (text below)
@@ -263,69 +185,33 @@ follow `jsdiff` 8.0.4.
 
 ### OpenCode — MIT License
 
-The text-matching fallback passes in `pkg/diff/edit_match.blood` follow OpenCode's `edit.ts`
-replacement matcher.
+Used by Blood's `pkg/diff` package (text replacement matching).
 
 - Copyright (c) 2025 opencode
 - Licensed under the MIT License (text below)
 - Source: <https://github.com/anomalyco/opencode>
 
-### OpenTUI — MIT License
-
-The conformance test vectors in `pkg/terminal/opentui_conformance_tests.blood` are ported from
-OpenTUI.
-
-- Copyright (c) 2025 opentui
-- Licensed under the MIT License (text below)
-- Source: <https://github.com/anomalyco/opentui>
-
 ### Żmij — MIT License
 
-The shortest round-trip IEEE-754 decimal formatting algorithm and power-of-ten table layout in
-`std/text/f32.blood` and `std/text/f64.blood` follow Victor Zverovich's Żmij.
+Used by Blood's `std` library (IEEE-754 floating-point decimal formatting).
 
 - Copyright (c) 2025 Victor Zverovich
 - Licensed under the MIT License (text below)
 - Source: <https://github.com/vitaut/zmij>
 
-### Dragonbox — Apache License 2.0 with LLVM Exceptions or Boost Software License 1.0
+### Dragonbox — Apache License 2.0 with LLVM Exceptions
 
-The shorter-interval check for exact powers of two and register layout conventions in
-`std/text/f32.blood` and `std/text/f64.blood` follow Dragonbox.
+Used by Blood's `std` library (IEEE-754 floating-point decimal formatting).
 
 - Copyright 2020-2025 Junekey Jeon
 - Dual-licensed under the Apache License, Version 2.0 with LLVM Exceptions or the Boost Software
   License, Version 1.0. Blood uses it under the Apache License, Version 2.0 with LLVM Exceptions
-  (both texts below).
+  (text below).
 - Source: <https://github.com/jk-jeon/dragonbox>
-
-### 1BRC — Apache License 2.0
-
-The 413 weather station names and mean temperatures in `bench/1brc/gen_1brc.c` are taken from
-`gunnarmorling/1brc`'s `CreateMeasurements.java`.
-
-- Copyright 2023 The original authors
-- Licensed under the Apache License, Version 2.0 (text below)
-- Source: <https://github.com/gunnarmorling/1brc>
-
-### Zoekt — Apache License 2.0
-
-The behavioral parity tests in `bench/zoekt/blood/parity_tests.blood` are adapted from upstream Go
-tests in `sourcegraph/zoekt/index/*_test.go` using fresh synthetic data.
-
-- Copyright 2016 Google Inc. and Zoekt contributors
-- Licensed under the Apache License, Version 2.0 (text below)
-- Source: <https://github.com/sourcegraph/zoekt>
 
 ### wayland-protocols — MIT License
 
-The generated Wayland protocol client stubs in `pkg/ui/linux/third_party/`
-(`xdg-shell-client-protocol.h`, `xdg-shell-protocol.c`,
-`xdg-decoration-unstable-v1-client-protocol.h`, `xdg-decoration-unstable-v1-protocol.c`,
-`cursor-shape-v1-client-protocol.h`, `cursor-shape-v1-protocol.c`,
-`viewporter-client-protocol.h`, `viewporter-protocol.c`,
-`fractional-scale-v1-client-protocol.h`, and `fractional-scale-v1-protocol.c`) are produced from
-upstream `wayland-protocols` XML definitions and retain their upstream MIT headers.
+Used by Blood's `pkg/ui` package on Linux (Wayland protocol client bindings).
 
 - `xdg-shell`: Copyright © 2008-2013 Kristian Høgsberg; Copyright © 2013 Rafael Antognolli;
   Copyright © 2013 Jasper St. Pierre; Copyright © 2010-2013 Intel Corporation;
@@ -337,17 +223,13 @@ upstream `wayland-protocols` XML definitions and retain their upstream MIT heade
 - Licensed under the MIT License (text below)
 - Source: <https://gitlab.freedesktop.org/wayland/wayland-protocols>
 
-### wlr-protocols (wlr-layer-shell) — HPND-sell-variant
+### wlr-protocols (`wlr-layer-shell`) — HPND-sell-variant
 
-The generated Wayland protocol client stubs in `pkg/ui/linux/protocols/`
-(`wlr-layer-shell-unstable-v1-client-protocol.h` and `wlr-layer-shell-unstable-v1-protocol.c`),
-included by `pkg/ui/linux/wayland_linux.c`, are produced with `wayland-scanner` 1.23.1 from
-upstream `wlr-protocols` (`unstable/wlr-layer-shell-unstable-v1.xml`) and retain their upstream
-header.
+Used by Blood's `pkg/ui` package on Linux (Wayland layer-shell protocol bindings).
 
 - Copyright © 2017 Drew DeVault
 - Licensed under the permissive notice below (HPND-sell-variant)
-- Source: <https://github.com/swaywm/wlr-protocols/blob/b010a03648b88d143236de193bddbfea0c08bc84/unstable/wlr-layer-shell-unstable-v1.xml>
+- Source: <https://github.com/swaywm/wlr-protocols>
 
 ```text
 Copyright © 2017 Drew DeVault
@@ -664,8 +546,8 @@ IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
 DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
 FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
 DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
-AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
