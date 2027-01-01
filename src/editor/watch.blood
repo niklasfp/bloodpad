@@ -439,7 +439,7 @@ pub fn WatchWorkerCounters.new() -> WatchWorkerCounters {
 pub fn parent_dir_of(path: str) -> str {
     if path.is_empty() { return "" }
     try {
-        std.path.parent(path)?
+        std.path.parent_in(std.path.host_flavor(), path)?
     } catch {
         NotFound => "."
     }
@@ -447,19 +447,20 @@ pub fn parent_dir_of(path: str) -> str {
 
 /// Resolves `dir` to the canonical directory spelling reported by the host OS watcher:
 /// on macOS uses `F_GETPATH` (`pal_watch_darwin_canonical`, matching APFS case/NFC & `/private/...`)
-/// with `std.sys.Fs.resolve` / `std.path.normalize` fallback; on Linux/Windows uses `Fs.resolve`
-/// with `std.path.normalize` fallback.
+/// with `std.sys.Fs.resolve` / `std.path.normalize_in` fallback; on Linux/Windows uses `Fs.resolve`
+/// with `std.path.normalize_in` fallback.
 pub fn canonical_watch_dir(dir: str) -> str needs { std.sys.Fs } {
     if dir.is_empty() { return "" }
+    let flavor = std.path.host_flavor()
     if std.os.macos() {
         if std.sys.pal_watch_darwin_canonical(dir) is .Some(canon) {
             return canon
         }
     }
     try {
-        std.sys.Fs.resolve(dir)?
+        std.path.normalize_in(flavor, std.sys.Fs.resolve(dir)?)
     } catch {
-        std.sys.IoError { .. } => std.path.normalize(dir)
+        std.sys.IoError { .. } => std.path.normalize_in(flavor, dir)
     }
 }
 
@@ -507,12 +508,13 @@ priv fn resolve_on_disk_basename(
         }
     }
     // Pass 2: case-folded match verified by `Stat.file_id()` (handles `readme.md` -> `README.md`).
+    let flavor = std.path.host_flavor()
     let target_id = target_st.file_id()
     let base_low = base.lower()
     for i in 0u64..entries.len() {
         let ename = entries[i].name
         if ename.lower() == base_low {
-            let cand = std.path.join(canon_dir, ename)
+            let cand = std.path.join_in(flavor, canon_dir, ename)
             let cst_opt: Option<std.sys.Stat> = try {
                 .Some(std.sys.Fs.lstat(cand)?)
             } catch {
@@ -530,7 +532,7 @@ priv fn resolve_on_disk_basename(
         for i in 0u64..entries.len() {
             let ename = entries[i].name
             if !has_non_ascii_bytes(ename) { continue }
-            let cand = std.path.join(canon_dir, ename)
+            let cand = std.path.join_in(flavor, canon_dir, ename)
             let cst_opt: Option<std.sys.Stat> = try {
                 .Some(std.sys.Fs.lstat(cand)?)
             } catch {
@@ -551,12 +553,13 @@ priv fn resolve_on_disk_basename(
 /// external file deletion (falling back to canonical parent directory + basename when missing).
 pub fn canonical_file_key(path: str) -> str needs { std.sys.Fs } {
     if path.is_empty() { return "" }
+    let flavor = std.path.host_flavor()
     let canon_dir = canonical_parent_dir(path)
-    match std.path.file_name_view(path) {
+    match std.path.file_name_view_in(flavor, path) {
         .Some(base_v) => {
             let base = base_v.to_owned()
             if canon_dir.is_empty() {
-                return std.path.normalize(path)
+                return std.path.normalize_in(flavor, path)
             }
             let st_opt: Option<std.sys.Stat> = try {
                 .Some(std.sys.Fs.lstat(path)?)
@@ -566,7 +569,7 @@ pub fn canonical_file_key(path: str) -> str needs { std.sys.Fs } {
             if st_opt is .Some(st) {
                 if std.os.macos() || std.os.windows() {
                     let disk_base = resolve_on_disk_basename(canon_dir, base, st)
-                    return std.path.join(canon_dir, disk_base)
+                    return std.path.join_in(flavor, canon_dir, disk_base)
                 }
                 if !(st.kind is std.sys.FileKind.Symlink) {
                     let resolved: Option<str> = try {
@@ -575,13 +578,13 @@ pub fn canonical_file_key(path: str) -> str needs { std.sys.Fs } {
                         std.sys.IoError { .. } => .None
                     }
                     if resolved is .Some(r) {
-                        return r
+                        return std.path.normalize_in(flavor, r)
                     }
                 }
             }
-            std.path.join(canon_dir, base)
+            std.path.join_in(flavor, canon_dir, base)
         }
-        .None => if canon_dir.is_empty() { std.path.normalize(path) } else { canon_dir }
+        .None => if canon_dir.is_empty() { std.path.normalize_in(flavor, path) } else { canon_dir }
     }
 }
 

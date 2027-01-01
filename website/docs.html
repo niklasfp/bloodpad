@@ -109,7 +109,7 @@
           <div class="doc-section-head">
             <div>
               <h2>Installing Prebuilt Releases &amp; Signed Updates</h2>
-              <p>Download verified macOS &amp; Linux binaries from GitHub Releases and opt into Ed25519-signed updates.</p>
+              <p>Download verified macOS, Linux &amp; Windows binaries from GitHub Releases and opt into Ed25519-signed updates.</p>
             </div>
             <a class="btn btn-secondary btn-sm" href="https://github.com/niklasfp/bloodpad/releases" target="_blank" rel="noopener noreferrer">GitHub Releases ↗</a>
           </div>
@@ -143,9 +143,13 @@ tar -xzf bloodpad-v0.1.0-alpha.3-x86_64-unknown-linux-gnu.tar.gz
 # Remove cleanly anytime:
 bloodpad --uninstall-linux</code></pre>
 
-          <div class="callout blue">
-            <strong>Windows status:</strong> Prebuilt Windows <code>x86_64</code> archives are temporarily paused pending an upstream Blood compiler fix (<a href="https://github.com/anomalyco/blood/issues/214" target="_blank" rel="noopener noreferrer">anomalyco/blood#214</a>).
-          </div>
+          <h3>Windows (<code>x86_64</code>) — Portable Zip</h3>
+          <p>
+            Download <code>bloodpad-&lt;tag&gt;-x86_64-pc-windows-msvc.zip</code> and <code>SHA256SUMS.txt</code> from GitHub Releases, verify the SHA-256 checksum in PowerShell, extract the portable archive into any folder, and run <code>bloodpad.exe</code>:
+          </p>
+          <pre><code>Get-FileHash .\bloodpad-vX.Y.Z-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+Expand-Archive .\bloodpad-vX.Y.Z-x86_64-pc-windows-msvc.zip -DestinationPath .\bloodpad
+.\bloodpad\bloodpad-vX.Y.Z-x86_64-pc-windows-msvc\bloodpad.exe</code></pre>
 
           <h3 id="updates">Signed Updates &amp; Auto-Updater</h3>
           <p>
@@ -174,6 +178,12 @@ bloodpad --uninstall-linux</code></pre>
                   <td>Yes</td>
                   <td>Download-only</td>
                   <td>Opens the verified GitHub Release page for manual install without bypassing Gatekeeper.</td>
+                </tr>
+                <tr>
+                  <td><strong>Windows</strong> (portable <code>.zip</code>, <code>bloodpad.exe</code>)</td>
+                  <td>Yes</td>
+                  <td>Download-only</td>
+                  <td>Opens the verified GitHub Release page for manual portable <code>.zip</code> download while unsigned.</td>
                 </tr>
                 <tr>
                   <td><strong>Linux</strong> (read-only / distro / source build)</td>
@@ -225,7 +235,7 @@ blood run
 # Launch with specific files and a theme override
 blood run -- /path/to/app.ts /path/to/cluster-50mb.log --theme github-black
 
-# Build an optimized release binary (~8.6 MiB)
+# Build an optimized release binary (~8.2 MiB)
 blood build --release -o /tmp/bloodpad-release</code></pre>
 
           <div class="callout blue">

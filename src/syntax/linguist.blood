@@ -329,9 +329,10 @@ pub fn decode_catalog_tsv(raw: str) -> Vec<CatalogEntry> {
 /// Path to BloodPad's cached Linguist catalog (`~/.config/bloodpad/linguist-catalog.tsv`).
 pub fn catalog_cache_path() -> Option<str> needs { std.sys.Env } {
     let .Some(sp) = bloodpad.config.settings_path() else { return .None }
-    let parent_opt: Option<str> = try { .Some(std.path.parent(sp)?) } catch { NotFound => .None }
+    let flavor = std.path.host_flavor()
+    let parent_opt: Option<str> = try { .Some(std.path.parent_in(flavor, sp)?) } catch { NotFound => .None }
     match move parent_opt {
-        .Some(dir) => .Some(std.path.join(dir, "linguist-catalog.tsv"))
+        .Some(dir) => .Some(std.path.join_in(flavor, dir, "linguist-catalog.tsv"))
         .None => .None
     }
 }
@@ -382,7 +383,7 @@ pub fn sync_linguist_catalog() -> Result<(Vec<CatalogEntry>, u64, u64), str>
     let merged = merge_catalogs(curated_catalog(), ling_entries)
 
     if catalog_cache_path() is .Some(cp) {
-        let parent_opt: Option<str> = try { .Some(std.path.parent(cp)?) } catch { NotFound => .None }
+        let parent_opt: Option<str> = try { .Some(std.path.parent_in(std.path.host_flavor(), cp)?) } catch { NotFound => .None }
         if parent_opt is .Some(dir) {
             let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
         }

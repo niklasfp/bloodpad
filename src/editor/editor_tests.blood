@@ -124,15 +124,16 @@ test "multi-tab search, Find in Files with glob and .git exclusion, bookmark-all
         defer {
             let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
         }
+        let flavor = std.path.host_flavor()
         let root = tmp.path()
-        let sub_src = std.path.join(root, "src")
-        let sub_git = std.path.join(root, ".git")
+        let sub_src = std.path.join_in(flavor, root, "src")
+        let sub_git = std.path.join_in(flavor, root, ".git")
         let _ = std.sys.Fs.make_dir_all(sub_src)?
         let _ = std.sys.Fs.make_dir_all(sub_git)?
-        let f_blood = std.path.join(sub_src, "engine.blood")
-        let f_md = std.path.join(root, "notes.md")
-        let f_git = std.path.join(sub_git, "config.blood")
-        let f_bin = std.path.join(sub_src, "blob.blood")
+        let f_blood = std.path.join_in(flavor, sub_src, "engine.blood")
+        let f_md = std.path.join_in(flavor, root, "notes.md")
+        let f_git = std.path.join_in(flavor, sub_git, "config.blood")
+        let f_bin = std.path.join_in(flavor, sub_src, "blob.blood")
 
         std.sys.Fs.write_atomic(f_blood, std.bytes.of_str("fn alpha() {\n    let needle = 42\n    return needle\n}\n").view_of())?
         std.sys.Fs.write_atomic(f_md, std.bytes.of_str("needle in markdown\n").view_of())?
@@ -1241,7 +1242,7 @@ test "OS-native background watch worker handles atomic save clean/dirty, self-sa
             let clean_key = bloodpad.watch.canonical_file_key(clean_path)
             std.sys.Fs.write_atomic(clean_path, std.bytes.of_str("clean v1\nclean v2 via atomic save\n").view_of())?
             assert wait_watch_path_event(evt_ch, clean_key, false, 4_000u64)
-            assert wakes.load(.Acquire) >= 1u64
+            assert wait_until_atomic_at_least(wakes, 1u64, 2_000u64)
             assert bloodpad.state.handle_watched_path_event(mut st, clean_key, false)
             assert buf_to_str(st.tabs[0].buf) == "clean v1\nclean v2 via atomic save\n"
             assert !st.tabs[0].external_changed
@@ -1481,7 +1482,7 @@ test "canonical_file_key resolves on-disk basename case mismatch and caches watc
         std.sys.Fs.write_atomic(real_path, std.bytes.of_str("v1 readme\n").view_of())?
 
         let real_key = bloodpad.watch.canonical_file_key(real_path)
-        assert real_key.ends_with("/README.md")
+        assert std.path.file_name_view_in(std.path.host_flavor(), real_key) == .Some("README.md")
 
         // On case-insensitive filesystems (macOS APFS / Windows NTFS), opening `readme.md`
         // must canonicalize its cached key to `.../README.md` so FSEvents updates match!

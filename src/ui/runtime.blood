@@ -815,9 +815,10 @@ priv fn process_pending_io(
             if idx >= s.tabs.len() { return }
             let old_path = s.tabs[idx].path.clone()
             if old_path.is_empty() { return }
-            let parent_opt: Option<str> = try { .Some(std.path.parent(old_path)?) } catch { NotFound => .None }
+            let flavor = std.path.host_flavor()
+            let parent_opt: Option<str> = try { .Some(std.path.parent_in(flavor, old_path)?) } catch { NotFound => .None }
             let new_path = match parent_opt {
-                .Some(dir) => if dir.is_empty() { new_name.clone() } else { std.path.join(dir, new_name) }
+                .Some(dir) => if dir.is_empty() { new_name.clone() } else { std.path.join_in(flavor, dir, new_name) }
                 .None => new_name.clone()
             }
             let ok = try {
