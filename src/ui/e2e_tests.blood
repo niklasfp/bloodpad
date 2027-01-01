@@ -483,6 +483,50 @@ test "E2E UI: in-window menu bar dropdown click-through for Edit case/line ops, 
     assert state.open_menu is .None
 }
 
+test "E2E UI: File menu groups Open Folder as Workspace and Close Workspace" {
+    let state = bloodpad.state.initial_state()
+    state.force_in_window_menu = true
+    state.workspace.root_path = "/tmp/bloodpad_workspace"
+    bloodpad.state.reduce(mut state, .SetViewportSize { w: 1380.0, h: 960.0 })
+
+    let scene = ui.Scene.open<bloodpad.model.Msg>(8192u64, 1380.0, 960.0)
+    let sh = ui.FakeShell {}
+    step_scene(mut scene, state, mut sh)
+
+    let m_file_id = ui.key("root").child("shell").child("menu_bar").child("mb_left").child("m_file")
+    let card_id = ui.key("root").child("menu_overlay").child("menu_card")
+
+    click_widget(mut scene, mut state, m_file_id)
+    assert state.open_menu is .File
+    step_scene(mut scene, state, mut sh)
+
+    let ws_open_id = card_id.child("mf_ws_open")
+    let ws_close_id = card_id.child("mf_ws_close")
+    let reopen_id = card_id.child("mf_reopen")
+    let open_rect = scene.rect_of(ws_open_id)
+    let close_rect = scene.rect_of(ws_close_id)
+    let reopen_rect = scene.rect_of(reopen_id)
+    assert open_rect.is_some() && close_rect.is_some() && reopen_rect.is_some()
+    let .Some(or) = open_rect else { return }
+    let .Some(cr) = close_rect else { return }
+    let .Some(rr) = reopen_rect else { return }
+    assert cr.y > or.y && rr.y > cr.y
+
+    click_widget(mut scene, mut state, ws_close_id)
+    assert state.workspace.root_path.is_empty()
+    assert state.open_menu is .None
+
+    // Without a workspace, Close Workspace is disabled and cannot trigger the action
+    state.status_toast = ""
+    step_scene(mut scene, state, mut sh)
+    click_widget(mut scene, mut state, m_file_id)
+    assert state.open_menu is .File
+    step_scene(mut scene, state, mut sh)
+    click_widget(mut scene, mut state, ws_close_id)
+    assert state.open_menu is .File
+    assert state.status_toast == ""
+}
+
 // =============================================================================
 // 5. Word Wrap Continuation Rows Click-to-Cursor Hit Testing, Selection & Tape
 // =============================================================================

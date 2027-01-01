@@ -291,9 +291,16 @@ test "Menu context enablement (Home 0-tab, untitled, file-backed, Read-Only, fol
     assert bloodpad.gui.is_menu_tag_enabled(home_st, 100u32) // Theme
     assert bloodpad.gui.is_menu_tag_enabled(home_st, 148u32) // Find in Files
     assert bloodpad.gui.is_menu_tag_enabled(home_st, 171u32) // Open Folder as Workspace
+    assert !bloodpad.gui.is_menu_tag_enabled(home_st, 181u32) // Close Workspace disabled without a workspace
     assert bloodpad.gui.is_menu_tag_enabled(home_st, 180u32) // Workspace Sidebar
     assert bloodpad.gui.is_menu_tag_enabled(home_st, 182u32) // Quick Open (works on 0-tab Home)
+    assert bloodpad.gui.map_macos_menu_cmd(181u32, home_st) is .Some(.CloseWorkspace)
     assert bloodpad.gui.map_macos_menu_cmd(182u32, home_st) is .Some(.OpenQuickOpen)
+    let ws_menu_st = bloodpad.state.initial_state()
+    ws_menu_st.workspace.root_path = "/tmp/bloodpad_workspace"
+    ws_menu_st.workspace.open = true
+    assert bloodpad.gui.is_menu_tag_enabled(ws_menu_st, 171u32) // Open Folder as Workspace
+    assert bloodpad.gui.is_menu_tag_enabled(ws_menu_st, 181u32) // Close Workspace enabled when workspace open
     assert !bloodpad.gui.is_menu_tag_enabled(home_st, 13u32) // Save disabled
     assert !bloodpad.gui.is_menu_tag_enabled(home_st, 18u32) // Close disabled
     assert !bloodpad.gui.is_menu_tag_enabled(home_st, 30u32) // Undo disabled
@@ -470,6 +477,49 @@ test "Menu context enablement (Home 0-tab, untitled, file-backed, Read-Only, fol
     assert st.tabs.len() == 2u64
     bloodpad.state.reduce(mut st, .SelectGrammar { idx: 0u64 })
     assert st.tabs[st.active_tab].grammar_idx == 0u64
+}
+
+test "Close Workspace is grouped with Open Folder as Workspace in the Command Palette under File" {
+    // Without a workspace, Close Folder is absent while Open Folder as Workspace lives under File
+    let st = bloodpad.state.initial_state()
+    let pal_none = bloodpad.state.filter_palette_commands(st, "")
+    let saw_open_none = false
+    let saw_close_none = false
+    for i in 0u64..pal_none.len() {
+        if pal_none[i].label == "Open Folder as Workspace…" {
+            assert pal_none[i].category == "File"
+            saw_open_none = true
+        }
+        if pal_none[i].label == "Workspace: Close Folder" {
+            saw_close_none = true
+        }
+    }
+    assert saw_open_none
+    assert !saw_close_none
+
+    // With a workspace open, Close Folder appears under File immediately after Open Folder as Workspace
+    st.workspace.root_path = "/tmp/bloodpad_workspace"
+    st.workspace.open = true
+    let pal_ws = bloodpad.state.filter_palette_commands(st, "")
+    let open_idx: u64 = std.u64.MAX
+    let close_idx: u64 = std.u64.MAX
+    for i in 0u64..pal_ws.len() {
+        if pal_ws[i].label == "Open Folder as Workspace…" {
+            assert pal_ws[i].category == "File"
+            open_idx = i
+        }
+        if pal_ws[i].label == "Workspace: Close Folder" {
+            assert pal_ws[i].category == "File"
+            assert pal_ws[i].msg is .CloseWorkspace
+            close_idx = i
+        }
+    }
+    assert open_idx != std.u64.MAX
+    assert close_idx == open_idx + 1u64
+    let close_hits = bloodpad.state.filter_palette_commands(st, "workspace close folder")
+    assert !close_hits.is_empty()
+    assert close_hits[0].label == "Workspace: Close Folder"
+    assert close_hits[0].category == "File"
 }
 
 // =============================================================================
