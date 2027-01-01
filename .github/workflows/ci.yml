@@ -103,13 +103,13 @@ jobs:
             MACOS=false
             WEBSITE=false
 
-            if grep -qE '^(src/|package\.(blood|lock)$|packaging/|assets/brand/|LICENSE$|\.github/workflows/(ci|release)\.yml$)' <<< "${CHANGED}"; then
+            if grep -qE '^(src/|package\.(blood|lock)$|packaging/|assets/brand/|LICENSE$|THIRD-PARTY-NOTICES\.md$|\.github/workflows/(ci|release)\.yml$)' <<< "${CHANGED}"; then
               BLOOD=true
             fi
-            if grep -qE '^(src/|package\.(blood|lock)$|packaging/(macos/|release-version\.)|assets/brand/icon-dark-512\.png$|LICENSE$|\.github/workflows/(ci|release)\.yml$)' <<< "${CHANGED}"; then
+            if grep -qE '^(src/|package\.(blood|lock)$|packaging/(macos/|release-version\.)|assets/brand/icon-dark-512\.png$|LICENSE$|THIRD-PARTY-NOTICES\.md$|\.github/workflows/(ci|release)\.yml$)' <<< "${CHANGED}"; then
               MACOS=true
             fi
-            if grep -qE '^(website/|assets/|perf-report\.html$|LICENSE$|\.github/workflows/(pages|ci)\.yml$)' <<< "${CHANGED}"; then
+            if grep -qE '^(website/|assets/|perf-report\.html$|LICENSE$|THIRD-PARTY-NOTICES\.md$|\.github/workflows/(pages|ci)\.yml$)' <<< "${CHANGED}"; then
               WEBSITE=true
             fi
             # `macos` consumes `version` outputs, which are gated by `blood`.
@@ -485,12 +485,16 @@ jobs:
           $stage = "bloodpad-v$env:EXPECTED_VERSION-x86_64-pc-windows-msvc"
           New-Item -ItemType Directory -Force -Path "dist/$stage/docs" | Out-Null
           Copy-Item "build\bloodpad.exe" "dist/$stage/"
-          Copy-Item "LICENSE", "README.md" "dist/$stage/"
+          Copy-Item "LICENSE", "THIRD-PARTY-NOTICES.md", "README.md" "dist/$stage/"
           Copy-Item "docs\*.md" "dist/$stage/docs/"
           Compress-Archive -Path "dist/$stage" -DestinationPath "dist/$stage.zip" -Force
           $rt = Join-Path $env:RUNNER_TEMP "win-zip-roundtrip"
           if (Test-Path $rt) { Remove-Item -Recurse -Force $rt }
           Expand-Archive -Path "dist/$stage.zip" -DestinationPath $rt
+          $rtNotices = Join-Path $rt "$stage\THIRD-PARTY-NOTICES.md"
+          if (-not (Test-Path $rtNotices)) {
+            throw "Round-tripped Windows zip is missing THIRD-PARTY-NOTICES.md"
+          }
           $rtBin = Join-Path $rt "$stage\bloodpad.exe"
           $rtVer = (& $rtBin --version | Select-Object -First 1).Trim()
           if ((($rtVer -split '\s+')[1]) -ne $env:EXPECTED_VERSION) {
@@ -525,6 +529,7 @@ jobs:
           cp -R assets _site/assets
           cp perf-report.html _site/perf-report.html
           cp LICENSE _site/LICENSE
+          cp THIRD-PARTY-NOTICES.md _site/THIRD-PARTY-NOTICES.md
           touch _site/.nojekyll
 
           for html in _site/*.html; do
@@ -544,11 +549,12 @@ jobs:
               -e "s|src=\"../assets/|src=\"assets/|g" \
               -e "s|href=\"../perf-report.html\"|href=\"perf-report.html\"|g" \
               -e "s|href=\"../LICENSE\"|href=\"LICENSE\"|g" \
+              -e "s|href=\"../THIRD-PARTY-NOTICES.md\"|href=\"THIRD-PARTY-NOTICES.md\"|g" \
               "$html" > "$tmp"
             mv "$tmp" "$html"
           done
 
-          for required_file in _site/index.html _site/docs.html _site/brand.html _site/perf-report.html _site/LICENSE; do
+          for required_file in _site/index.html _site/docs.html _site/brand.html _site/perf-report.html _site/LICENSE _site/THIRD-PARTY-NOTICES.md; do
             test -s "${required_file}"
           done
 

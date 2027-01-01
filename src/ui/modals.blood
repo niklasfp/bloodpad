@@ -1443,7 +1443,7 @@ priv fn draw_modal(
                 } else {
                     "Linux (Vulkan)"
                 }
-                v.col("about_card", ui.Box { w: .Fixed { pt: 430.0 }, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+                v.col("about_card", ui.Box { w: .Fixed { pt: 448.0 }, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
                     v.on_click(.Noop)
                     v.row("ab_hdr", ui.Box { w: .Fill, h: .Hug, justify: .Start, align: .Center }) { mut v =>
                         v.row("ab_hl", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
@@ -1474,32 +1474,38 @@ priv fn draw_modal(
                     }
                     let ab_busy = (s.update_status is .Checking { .. }) || (s.update_status is .Staging { .. })
                     let ab_can_check = bloodpad.model.has_embedded_update_keys() && !ab_busy
+                    let ab_has_upd_btn = ab_can_check || ab_busy || (s.update_status is .UpdateAvailable { .. }) || (s.update_status is .StagedReady { .. })
                     v.col("ab_upd_box", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: info_box_st }) { mut v =>
                         v.text("ab_upd_st", ab_upd_line, v.style(ui.Style { font: font_medium(11.5), color: .Some(p.ink) }))
                         v.text("ab_upd_cap", s.update_capability.summary(), sub_st)
+                        if ab_has_upd_btn {
+                            v.row("ab_upd_acts", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                if ab_can_check || ab_busy {
+                                    draw_tb_btn(mut v, p, "ab_chk", "arrow.down.circle.fill", if ab_busy { "Checking…" } else { "Check for Updates" }, false, if ab_busy { .Noop } else { .RequestUpdateCheck })
+                                }
+                                match s.update_status {
+                                    .UpdateAvailable { notes_url, can_self_update, .. } => {
+                                        if can_self_update {
+                                            draw_tb_btn(mut v, p, "ab_stage", "arrow.down.circle.fill", "Download & Stage", false, .RequestStageLinuxUpdate)
+                                        } else {
+                                            draw_tb_btn(mut v, p, "ab_open_rel", "arrow.up.right.square", "Open Release", false, .RequestOpenReleaseUrl { url: notes_url.clone() })
+                                        }
+                                    }
+                                    .StagedReady { .. } => {
+                                        v.row("ab_restart", ui.Box { w: .Hug, h: .Hug, align: .Center, style: acc_btn_st }) { mut v =>
+                                            v.on_click(.RequestRestartToUpdate)
+                                            v.text("ab_restart_t", "Restart to Update", acc_btn_txt)
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                     }
                     v.text("ab_eng", "Piece Table + 64 KiB Paged LRU large-file engine · Pluggable VS Code & GitHub Linguist syntax engine · Hardware-accelerated Metal/Vulkan/D3D12 UI.", sub_st)
                     v.row("ab_foot", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 8.0 }) { mut v =>
                         v.row("ab_foot_l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                            if ab_can_check || ab_busy {
-                                draw_tb_btn(mut v, p, "ab_chk", "arrow.down.circle.fill", if ab_busy { "Checking…" } else { "Check for Updates" }, false, if ab_busy { .Noop } else { .RequestUpdateCheck })
-                            }
-                            match s.update_status {
-                                .UpdateAvailable { notes_url, can_self_update, .. } => {
-                                    if can_self_update {
-                                        draw_tb_btn(mut v, p, "ab_stage", "arrow.down.circle.fill", "Download & Stage", false, .RequestStageLinuxUpdate)
-                                    } else {
-                                        draw_tb_btn(mut v, p, "ab_open_rel", "arrow.up.right.square", "Open Release", false, .RequestOpenReleaseUrl { url: notes_url.clone() })
-                                    }
-                                }
-                                .StagedReady { .. } => {
-                                    v.row("ab_restart", ui.Box { w: .Hug, h: .Hug, align: .Center, style: acc_btn_st }) { mut v =>
-                                        v.on_click(.RequestRestartToUpdate)
-                                        v.text("ab_restart_t", "Restart to Update", acc_btn_txt)
-                                    }
-                                }
-                                _ => {}
-                            }
+                            draw_tb_btn(mut v, p, "ab_notices", "doc.text", "Third-Party Notices", false, .OpenThirdPartyNotices)
                         }
                         v.row("ab_ok", ui.Box { w: .Hug, h: .Hug, align: .Center, style: acc_btn_st }) { mut v =>
                             v.on_click(.CancelModal)

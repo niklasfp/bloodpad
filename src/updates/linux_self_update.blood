@@ -537,6 +537,18 @@ pub fn install_linux_user_bundle(params: LinuxInstallParams) -> Result<str, str>
 
     write_file_with_mode(dest_bin, exe_bytes.view_of(), 493u32)?
 
+    // Copy companion LICENSE and THIRD-PARTY-NOTICES.md when present next to the unpacked source binary.
+    let _ = copy_if_exists(
+        std.path.join(source_root, "LICENSE"),
+        std.path.join(rel_dir, "LICENSE"),
+        420u32,
+    )
+    let _ = copy_if_exists(
+        std.path.join(source_root, "THIRD-PARTY-NOTICES.md"),
+        std.path.join(rel_dir, "THIRD-PARTY-NOTICES.md"),
+        420u32,
+    )
+
     // Copy companion share/ assets if present in unpacked release bundle or source checkout.
     let src_share = std.path.join(source_root, "share")
     let _ = copy_if_exists(

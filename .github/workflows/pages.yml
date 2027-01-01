@@ -9,6 +9,7 @@ on:
       - "assets/**"
       - "perf-report.html"
       - "LICENSE"
+      - "THIRD-PARTY-NOTICES.md"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -51,6 +52,7 @@ jobs:
           cp -R assets _site/assets
           cp perf-report.html _site/perf-report.html
           cp LICENSE _site/LICENSE
+          cp THIRD-PARTY-NOTICES.md _site/THIRD-PARTY-NOTICES.md
           touch _site/.nojekyll
 
           for html in _site/*.html; do
@@ -70,6 +72,7 @@ jobs:
               -e "s|src=\"../assets/|src=\"assets/|g" \
               -e "s|href=\"../perf-report.html\"|href=\"perf-report.html\"|g" \
               -e "s|href=\"../LICENSE\"|href=\"LICENSE\"|g" \
+              -e "s|href=\"../THIRD-PARTY-NOTICES.md\"|href=\"THIRD-PARTY-NOTICES.md\"|g" \
               "$html" > "$tmp"
             mv "$tmp" "$html"
           done

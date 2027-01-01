@@ -1707,6 +1707,9 @@ pub fn format_report_markdown(r: SyncReport, verify_opt: Option<VerifySummary>) 
         out.push_str("\n")
     }
 
+    out.push_str("## Third-Party Notices Sync\n\n")
+    out.push_str("- [ ] Diffed and refreshed `THIRD-PARTY-NOTICES.md` (and `src/app/notices.blood` fallback) from `~/.blood/toolchains/v${to_v}/LICENSE`, `THIRD-PARTY-NOTICES.md`, and `UNICODE-LICENSE.txt`\n\n")
+
     out.push_str("## Verification Gate\n\n")
     match verify_opt {
         .Some(v) => {

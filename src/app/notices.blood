@@ -1,0 +1,178 @@
+/// Bundled third-party notices resolution (`THIRD-PARTY-NOTICES.md`) with a safe embedded fallback
+/// so the About dialog's Third-Party Notices viewer always works in bundles, installs, and standalone binaries.
+namespace bloodpad.notices
+
+pub const NOTICES_FILENAME: str = "THIRD-PARTY-NOTICES.md"
+
+priv fn push_unique(mut out: Vec<str>, path: str) {
+    if path.is_empty() { return }
+    for i in 0u64..out.len() {
+        if out[i] == path { return }
+    }
+    out.push(path.clone())
+}
+
+/// Computes prioritized candidate paths for a bundled `THIRD-PARTY-NOTICES.md` file relative to
+/// `exe_path` and `cwd` (macOS `Contents/Resources/`, next to binary, parent of `bin/`, and dev repo root).
+pub fn bundled_notices_candidates(exe_path: str, cwd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !exe_path.trim().is_empty() {
+        let exe_dir_opt: Option<str> = try { .Some(std.path.parent(exe_path)?) } catch { NotFound => .None }
+        if exe_dir_opt is .Some(exe_dir) {
+            let parent_dir_opt: Option<str> = try { .Some(std.path.parent(exe_dir)?) } catch { NotFound => .None }
+            // macOS .app bundle: <App>/Contents/MacOS/bloodpad -> <App>/Contents/Resources/THIRD-PARTY-NOTICES.md
+            if parent_dir_opt is .Some(parent_dir) {
+                push_unique(mut out, std.path.join(std.path.join(parent_dir, "Resources"), NOTICES_FILENAME))
+            }
+            // Portable archive / Linux .tar.gz / Windows .zip: next to executable
+            push_unique(mut out, std.path.join(exe_dir, NOTICES_FILENAME))
+            // Unpacked Linux user install (`releases/<ver>/bin/bloodpad` -> `releases/<ver>/THIRD-PARTY-NOTICES.md`)
+            // and local `build/bloodpad` dev binary
+            if parent_dir_opt is .Some(parent_dir) {
+                push_unique(mut out, std.path.join(parent_dir, NOTICES_FILENAME))
+            }
+        }
+    }
+    if !cwd.trim().is_empty() {
+        push_unique(mut out, std.path.join(cwd, NOTICES_FILENAME))
+    } else {
+        push_unique(mut out, NOTICES_FILENAME)
+    }
+    out
+}
+
+/// Finds the first existing bundled `THIRD-PARTY-NOTICES.md` path for the given executable and CWD.
+pub fn resolve_bundled_notices_path(exe_path: str, cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let cands = bundled_notices_candidates(exe_path, cwd)
+    for i in 0u64..cands.len() {
+        let p = cands[i]
+        let ok = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+        if ok { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Loads `THIRD-PARTY-NOTICES.md` from the bundled location relative to `exe_path` / `cwd`,
+/// falling back to `embedded_third_party_notices()` when running a standalone binary.
+pub fn load_third_party_notices_from(exe_path: str, cwd: str) -> str needs { std.sys.Fs } {
+    if resolve_bundled_notices_path(exe_path, cwd) is .Some(path) {
+        let txt_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        if txt_opt is .Some(txt) {
+            if !txt.trim().is_empty() { return txt }
+        }
+    }
+    embedded_third_party_notices()
+}
+
+/// Loads the bundled `THIRD-PARTY-NOTICES.md` for the running BloodPad binary (with embedded fallback).
+pub fn load_third_party_notices() -> str needs { std.sys.Fs, std.sys.Env } {
+    let exe = bloodpad.updates.current_executable_path()
+    load_third_party_notices_from(exe, ".")
+}
+
+/// Self-contained embedded fallback notices matching BloodPad's pinned Blood `0.0.30` toolchain,
+/// used whenever a companion `THIRD-PARTY-NOTICES.md` file is not present next to the executable.
+pub fn embedded_third_party_notices() -> str {
+    """
+# Third-Party Notices
+
+BloodPad is released under the MIT License (Copyright (c) 2026 Niklas Petersen).
+Prebuilt BloodPad binaries statically compile the Blood standard library (`std`) and first-party
+packages (`pkg/*`) from the pinned Blood toolchain (`0.0.30`), and incorporate the following
+third-party works.
+
+Full verbatim license texts are bundled in `THIRD-PARTY-NOTICES.md` alongside BloodPad releases
+and published at <https://github.com/niklasfp/bloodpad/blob/main/THIRD-PARTY-NOTICES.md>.
+
+---
+
+## Blood (`std` and `pkg/*`) — MIT License
+
+- Copyright (c) 2026 Anomaly
+- Source: <https://github.com/anomalyco/blood> (pinned toolchain `v0.0.30`)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+## Unicode Character Database — Unicode License V3
+
+Unicode character data, property tables, and normalization tables used by `std` and `pkg/regex/`
+are Copyright © 1991-2026 Unicode, Inc.
+
+UNICODE LICENSE V3 — COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 1991-2026 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.
+
+---
+
+## Upstream Components Incorporated via Blood (`v0.0.30`)
+
+- **Zstandard** (via `std`) — BSD License — Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved. (<https://github.com/facebook/zstd>)
+- **libdeflate** (via `std`) — MIT License — Copyright 2016 Eric Biggers; Copyright 2024 Google LLC (<https://github.com/ebiggers/libdeflate>)
+- **FDLIBM** (via `std`) — LicenseRef-FDLIBM — Copyright (C) 1993, 2004 Sun Microsystems, Inc. All rights reserved. (<https://www.netlib.org/fdlibm/>)
+- **Żmij** (via `std`) — MIT License — Copyright (c) 2025 Victor Zverovich (<https://github.com/vitaut/zmij>)
+- **Dragonbox** (via `std`) — Apache License 2.0 with LLVM Exceptions — Copyright 2020-2025 Junekey Jeon (<https://github.com/jk-jeon/dragonbox>)
+- **Ghostty / libghostty-vt** (via `pkg/ui.tokens`) — MIT License — Copyright (c) Mitchell Hashimoto and Ghostty contributors (<https://github.com/ghostty-org/ghostty>)
+- **image-rs** (via `pkg/image`) — MIT License or Apache License 2.0 — Copyright (c) PistonDevelopers and image-rs contributors (<https://github.com/image-rs/image>)
+- **jsdiff** (via `pkg/diff`) — BSD 3-Clause License — Copyright (c) 2009-2015, Kevin Decker <kpdecker@gmail.com> (<https://github.com/kpdecker/jsdiff>)
+- **OpenCode** (via `pkg/diff`) — MIT License — Copyright (c) 2025 opencode (<https://github.com/anomalyco/opencode>)
+- **wayland-protocols** (via `pkg/ui`, Linux) — MIT License — Copyright © 2008-2023 Kristian Høgsberg, Intel, Samsung, Red Hat, Collabora, Simon Ser, Chromium Authors, Kenny Levinsen (<https://gitlab.freedesktop.org/wayland/wayland-protocols>)
+- **wlr-protocols / wlr-layer-shell** (via `pkg/ui`, Linux) — HPND-sell-variant — Copyright © 2017 Drew DeVault (<https://github.com/swaywm/wlr-protocols>)
+"""
+}
