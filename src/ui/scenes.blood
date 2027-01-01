@@ -601,9 +601,6 @@ pub fn render_single_scene(
         bloodpad.state.reduce(mut state, .OpenSettings)
         bloodpad.state.reduce(mut state, .SelectSettingsCategory { cat: .Keybindings })
     } else if scene_name == "file-menu" {
-        let ws = bloodpad.folder_tree.open_workspace(".", false)
-        if ws.root_name == "." { ws.root_name = "bloodpad" }
-        bloodpad.state.reduce(mut state, .ApplyWorkspaceState { ws: move ws })
         state.force_in_window_menu = true
         bloodpad.state.reduce(mut state, .ToggleMenu { id: .File })
     } else if scene_name == "narrow-1024" {

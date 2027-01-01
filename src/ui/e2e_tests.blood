@@ -502,12 +502,15 @@ test "E2E UI: File menu groups Open Folder as Workspace and Close Workspace" {
 
     let ws_open_id = card_id.child("mf_ws_open")
     let ws_close_id = card_id.child("mf_ws_close")
+    let reopen_id = card_id.child("mf_reopen")
     let open_rect = scene.rect_of(ws_open_id)
     let close_rect = scene.rect_of(ws_close_id)
-    assert open_rect.is_some() && close_rect.is_some()
+    let reopen_rect = scene.rect_of(reopen_id)
+    assert open_rect.is_some() && close_rect.is_some() && reopen_rect.is_some()
     let .Some(or) = open_rect else { return }
     let .Some(cr) = close_rect else { return }
-    assert cr.y > or.y
+    let .Some(rr) = reopen_rect else { return }
+    assert cr.y > or.y && rr.y > cr.y
 
     click_widget(mut scene, mut state, ws_close_id)
     assert state.workspace.root_path.is_empty()
@@ -520,6 +523,7 @@ test "E2E UI: File menu groups Open Folder as Workspace and Close Workspace" {
     assert state.open_menu is .File
     step_scene(mut scene, state, mut sh)
     click_widget(mut scene, mut state, ws_close_id)
+    assert state.open_menu is .File
     assert state.status_toast == ""
 }
 

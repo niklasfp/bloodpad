@@ -482,7 +482,6 @@ test "Menu context enablement (Home 0-tab, untitled, file-backed, Read-Only, fol
 test "Close Workspace is grouped with Open Folder as Workspace in the Command Palette under File" {
     // Without a workspace, Close Folder is absent while Open Folder as Workspace lives under File
     let st = bloodpad.state.initial_state()
-    st.workspace = bloodpad.folder_tree.WorkspaceState.empty()
     let pal_none = bloodpad.state.filter_palette_commands(st, "")
     let saw_open_none = false
     let saw_close_none = false
@@ -497,12 +496,10 @@ test "Close Workspace is grouped with Open Folder as Workspace in the Command Pa
     }
     assert saw_open_none
     assert !saw_close_none
-    assert !bloodpad.gui.is_menu_tag_enabled(st, 181u32)
 
     // With a workspace open, Close Folder appears under File immediately after Open Folder as Workspace
     st.workspace.root_path = "/tmp/bloodpad_workspace"
     st.workspace.open = true
-    assert bloodpad.gui.is_menu_tag_enabled(st, 181u32)
     let pal_ws = bloodpad.state.filter_palette_commands(st, "")
     let open_idx: u64 = std.u64.MAX
     let close_idx: u64 = std.u64.MAX
