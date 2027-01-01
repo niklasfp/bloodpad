@@ -50,27 +50,28 @@ pub struct PersistedSettings {
 
 /// Resolves the cross-platform BloodPad config root directory (`~/.config/bloodpad` or `%APPDATA%\bloodpad`).
 pub fn config_dir_path() -> Option<str> needs { std.sys.Env } {
+    let flavor = std.path.host_flavor()
     if std.os.windows() {
         if std.sys.Env.var("APPDATA") is .Some(appdata) {
             if !appdata.is_empty() {
-                return .Some(std.path.join(appdata, "bloodpad"))
+                return .Some(std.path.join_in(flavor, appdata, "bloodpad"))
             }
         }
         if std.sys.Env.var("USERPROFILE") is .Some(home) {
             if !home.is_empty() {
-                return .Some(std.path.join(home, ".bloodpad"))
+                return .Some(std.path.join_in(flavor, home, ".bloodpad"))
             }
         }
         return .None
     }
     if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
         if !xdg.is_empty() {
-            return .Some(std.path.join(xdg, "bloodpad"))
+            return .Some(std.path.join_in(flavor, xdg, "bloodpad"))
         }
     }
     if std.sys.Env.var("HOME") is .Some(home) {
         if !home.is_empty() {
-            return .Some(std.path.join(std.path.join(home, ".config"), "bloodpad"))
+            return .Some(std.path.join_in(flavor, std.path.join_in(flavor, home, ".config"), "bloodpad"))
         }
     }
     .None
@@ -79,7 +80,7 @@ pub fn config_dir_path() -> Option<str> needs { std.sys.Env } {
 /// Resolves the cross-platform configuration file path (`macOS`, `Linux`, `Windows`).
 pub fn settings_path() -> Option<str> needs { std.sys.Env } {
     match config_dir_path() {
-        .Some(dir) => .Some(std.path.join(dir, "settings.json"))
+        .Some(dir) => .Some(std.path.join_in(std.path.host_flavor(), dir, "settings.json"))
         .None => .None
     }
 }
@@ -89,7 +90,7 @@ pub fn settings_path() -> Option<str> needs { std.sys.Env } {
 ///   - Windows      : `%APPDATA%\bloodpad\grammars`
 pub fn grammars_dir_path() -> Option<str> needs { std.sys.Env } {
     match config_dir_path() {
-        .Some(dir) => .Some(std.path.join(dir, "grammars"))
+        .Some(dir) => .Some(std.path.join_in(std.path.host_flavor(), dir, "grammars"))
         .None => .None
     }
 }

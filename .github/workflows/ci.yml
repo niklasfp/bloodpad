@@ -5,14 +5,12 @@ name: CI
 # - Pull requests (non-draft): detect changed paths, run manifest/packaging checks, Linux Blood
 #   verification gate + release build + CLI smoke, macOS Blood gate + release build + BloodPad.app
 #   bundle verification (`src/native/macos_menu.c` and `packaging/macos/package.sh` only execute on
-#   macOS), and website staging verification when relevant paths change. Pure docs-only PRs skip
-#   the build jobs and complete via the always-reporting `CI` gate job.
+#   macOS), Windows (`x86_64-pc-windows-msvc`) Blood gate + release build + portable zip check, and
+#   website staging verification when relevant paths change. Pure docs-only PRs skip the build jobs
+#   and complete via the always-reporting `CI` gate job.
 # - Push to `main`: runs the same path-scoped checks (ignoring pure Markdown/agent-doc pushes).
 # - Manual (`workflow_dispatch`): runs every job unconditionally regardless of changed paths.
 # - Fork PRs: uses only read-only `GITHUB_TOKEN` permissions and requires zero repository secrets.
-# - Windows (`x86_64-pc-windows-msvc`): intentionally omitted until upstream
-#   https://github.com/anomalyco/blood/issues/214 (external `ui.desktop` MSVC inline-asm scan
-#   rejecting Clang `<intrin.h>`) is resolved, matching `.github/workflows/release.yml`.
 
 on:
   push:
@@ -351,6 +349,154 @@ jobs:
             --version "${EXPECTED_VERSION}" \
             --out bundle
 
+  windows:
+    name: Blood Gate, Build & Portable Zip (Windows x86_64)
+    needs: [changes, version]
+    if: needs.changes.outputs.blood == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      PINNED_TOOLCHAIN: ${{ needs.version.outputs.toolchain }}
+      EXPECTED_VERSION: ${{ needs.version.outputs.version }}
+      BLOOD_TOOLCHAIN: ${{ needs.version.outputs.toolchain }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Configure Windows MSVC and Clang environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if ($vsPath) {
+              $vsDevCmd = Join-Path $vsPath "Common7\Tools\VsDevCmd.bat"
+              if (Test-Path $vsDevCmd) {
+                $envDump = cmd /c "`"$vsDevCmd`" -arch=amd64 -host_arch=amd64 -no_logo && set"
+                foreach ($line in $envDump) {
+                  if ($line -match '^([^=]+)=(.*)$') {
+                    $name = $matches[1]
+                    $val = $matches[2]
+                    if ($name -ieq 'PATH') {
+                      foreach ($p in ($val -split ';')) {
+                        if ($p) { Add-Content -Path $env:GITHUB_PATH -Value $p }
+                      }
+                    } elseif ($name -in @('INCLUDE', 'LIB', 'LIBPATH', 'WindowsSdkDir', 'WindowsSDKVersion', 'VCToolsInstallDir')) {
+                      Add-Content -Path $env:GITHUB_ENV -Value "$name=$val"
+                    }
+                  }
+                }
+              }
+            }
+          }
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path $llvmBin) {
+            Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
+            $env:PATH = "$llvmBin;$env:PATH"
+          }
+          clang --version
+          lld-link --version
+
+      - name: Cache pinned Blood toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/blood
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ needs.version.outputs.toolchain }}
+
+      - name: Install pinned Blood toolchain (SHA-256 verified)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dest = Join-Path $env:USERPROFILE ".local\blood"
+          $bloodExe = Get-ChildItem -Path $dest -Filter "blood.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          $sysroot = Get-ChildItem -Path $dest -Filter "sysroot.k2" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $bloodExe -or -not $sysroot) {
+            $ver = $env:PINNED_TOOLCHAIN
+            $archive = "blood-$ver-windows-x86_64.zip"
+            $base = "https://github.com/anomalyco/blood/releases/download/v$ver"
+            $tmp = Join-Path $env:RUNNER_TEMP "blood-dl"
+            New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+            $zipPath = Join-Path $tmp $archive
+            $sumsPath = Join-Path $tmp "SHA256SUMS.txt"
+            Invoke-WebRequest -Uri "$base/$archive" -OutFile $zipPath
+            Invoke-WebRequest -Uri "$base/SHA256SUMS.txt" -OutFile $sumsPath
+            $sumLine = Select-String -Path $sumsPath -Pattern "  $([regex]::Escape($archive))$" | Select-Object -First 1
+            if (-not $sumLine) {
+              throw "Could not find $archive in Blood SHA256SUMS.txt"
+            }
+            $expected = ($sumLine.Line -split '\s+')[0].ToLowerInvariant()
+            $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) {
+              throw "SHA-256 mismatch for ${archive}: got $actual, expected $expected"
+            }
+            if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+            New-Item -ItemType Directory -Force -Path $dest | Out-Null
+            Expand-Archive -Path $zipPath -DestinationPath $dest
+            $bloodExe = Get-ChildItem -Path $dest -Filter "blood.exe" -Recurse | Select-Object -First 1
+            $sysroot = Get-ChildItem -Path $dest -Filter "sysroot.k2" -Recurse | Select-Object -First 1
+          }
+          if (-not $bloodExe -or -not $sysroot) {
+            throw "Expected blood.exe and std-store\sysroot.k2 under $dest"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $bloodExe.DirectoryName
+          & $bloodExe.FullName --version
+
+      - name: Cache fetched Blood packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/AppData/Local/blood/cache/v1/pkgs
+          key: blood-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ needs.version.outputs.toolchain }}-${{ hashFiles('package.lock') }}
+
+      - name: Fetch locked packages & run Blood gate (check, lint, test)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          blood pkg fetch
+          blood check
+          $lintOut = (& blood lint 2>&1) | Out-String
+          Write-Host $lintOut
+          if (-not $lintOut.Contains("ok: 0 lint findings")) {
+            throw "blood lint did not report 0 findings"
+          }
+          blood test
+
+      - name: Build release binary, run CLI smoke checks & verify portable zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+          blood build --release -o build\bloodpad.exe
+          $verLine = (& .\build\bloodpad.exe --version | Select-Object -First 1).Trim()
+          Write-Host "Built binary reports: $verLine"
+          $reported = ($verLine -split '\s+')[1]
+          if ($reported -ne $env:EXPECTED_VERSION) {
+            throw "build\bloodpad.exe reports version '$reported', expected '$env:EXPECTED_VERSION'"
+          }
+          & .\build\bloodpad.exe --help | Out-Null
+          & .\build\bloodpad.exe update --help | Out-Null
+          & .\build\bloodpad.exe --list-scenes | Out-Null
+          & .\build\bloodpad.exe --list-grammars | Out-Null
+          $stage = "bloodpad-v$env:EXPECTED_VERSION-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Force -Path "dist/$stage/docs" | Out-Null
+          Copy-Item "build\bloodpad.exe" "dist/$stage/"
+          Copy-Item "LICENSE", "README.md" "dist/$stage/"
+          Copy-Item "docs\*.md" "dist/$stage/docs/"
+          Compress-Archive -Path "dist/$stage" -DestinationPath "dist/$stage.zip" -Force
+          $rt = Join-Path $env:RUNNER_TEMP "win-zip-roundtrip"
+          if (Test-Path $rt) { Remove-Item -Recurse -Force $rt }
+          Expand-Archive -Path "dist/$stage.zip" -DestinationPath $rt
+          $rtBin = Join-Path $rt "$stage\bloodpad.exe"
+          $rtVer = (& $rtBin --version | Select-Object -First 1).Trim()
+          if ((($rtVer -split '\s+')[1]) -ne $env:EXPECTED_VERSION) {
+            throw "Round-tripped zip binary reports '$rtVer', expected version '$env:EXPECTED_VERSION'"
+          }
+
   website:
     name: Verify Website Staging
     needs: changes
@@ -415,7 +561,7 @@ jobs:
   # Always reports even when path-filtered jobs are skipped (e.g. docs-only PRs).
   required:
     name: CI
-    needs: [changes, version, linux, macos, website]
+    needs: [changes, version, linux, macos, windows, website]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -431,6 +577,7 @@ jobs:
             "${{ needs.version.result }}" \
             "${{ needs.linux.result }}" \
             "${{ needs.macos.result }}" \
+            "${{ needs.windows.result }}" \
             "${{ needs.website.result }}"; do
             case "${result}" in
               success|skipped) ;;

@@ -152,9 +152,10 @@ test "E2E UI: Find in Files scope toggle, folder & glob typing, Enter search tri
             }
         }
 
+        let flavor = std.path.host_flavor()
         let root_dir = tmp.path()
-        let f_blood = std.path.join(root_dir, "engine.blood")
-        let f_txt = std.path.join(root_dir, "ignored.txt")
+        let f_blood = std.path.join_in(flavor, root_dir, "engine.blood")
+        let f_txt = std.path.join_in(flavor, root_dir, "ignored.txt")
         let blood_bytes = std.bytes.of_str("fn run() {\n    let a = needle_e2e\n    return needle_e2e\n}\n")
         let txt_bytes = std.bytes.of_str("needle_e2e in plain text must be skipped by glob\n")
         std.sys.Fs.write_atomic(f_blood, blood_bytes.view_of())?

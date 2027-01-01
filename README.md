@@ -157,9 +157,9 @@ tar -xzf bloodpad-v0.1.0-alpha.3-x86_64-unknown-linux-gnu.tar.gz
 
 Remove cleanly anytime with `bloodpad --uninstall-linux`.
 
-### Windows
+### Windows (`x86_64`)
 
-Prebuilt `x86_64` Windows release archives are temporarily paused pending an upstream Blood compiler fix ([anomalyco/blood#214](https://github.com/anomalyco/blood/issues/214)).
+Download `bloodpad-vX.Y.Z-x86_64-pc-windows-msvc.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/niklasfp/bloodpad/releases), verify the checksum in PowerShell (`Get-FileHash .\bloodpad-*-x86_64-pc-windows-msvc.zip -Algorithm SHA256`), extract the portable archive, and run `bloodpad.exe`.
 
 ### Updates & Auto-Updater
 

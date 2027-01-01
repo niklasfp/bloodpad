@@ -56,7 +56,7 @@ Get-FileHash .\bloodpad-v0.1.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
   cp bloodpad-v0.1.0-alpha.2-x86_64-unknown-linux-gnu/bloodpad ~/.local/bin/
   cp -R bloodpad-v0.1.0-alpha.2-x86_64-unknown-linux-gnu/share/. ~/.local/share/
   ```
-- **Windows:** Prebuilt `x86_64` release archives are temporarily paused pending upstream [anomalyco/blood#214](https://github.com/anomalyco/blood/issues/214). Once re-enabled, extract the `.zip` into any folder and run `bloodpad.exe` (or add the folder to your user `PATH`).
+- **Windows (`x86_64`):** Download `bloodpad-vX.Y.Z-x86_64-pc-windows-msvc.zip` and `SHA256SUMS.txt`, verify the checksum with `Get-FileHash`, extract the `.zip` into any folder, and run `bloodpad.exe` (or add the folder to your user `PATH`).
 
 ---
 

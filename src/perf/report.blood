@@ -661,13 +661,14 @@ pub fn detect_machine_identity() -> (str, str) needs { SysTelemetry } {
 
 /// Resolves the sibling `perf-history.json` path next to `report_out_path`.
 pub fn history_path_for_report(report_out_path: str) -> str {
+    let flavor = std.path.host_flavor()
     let parent_opt: Option<str> = try {
-        .Some(std.path.parent(report_out_path)?)
+        .Some(std.path.parent_in(flavor, report_out_path)?)
     } catch {
         NotFound => .None
     }
     match parent_opt {
-        .Some(dir) => if dir.is_empty() || dir == "." { "perf-history.json" } else { std.path.join(dir, "perf-history.json") }
+        .Some(dir) => if dir.is_empty() || dir == "." { "perf-history.json" } else { std.path.join_in(flavor, dir, "perf-history.json") }
         .None => "perf-history.json"
     }
 }

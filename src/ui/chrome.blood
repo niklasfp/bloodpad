@@ -1120,7 +1120,7 @@ priv fn draw_home_view(
                                     for ri in 0u64..lim {
                                         let rp = s.recent_files[ri].clone()
                                         let base = bloodpad.state.basename_of(rp)
-                                        let dir_opt: Option<str> = try { .Some(std.path.parent(rp)?) } catch { NotFound => .None }
+                                        let dir_opt: Option<str> = try { .Some(std.path.parent_in(std.path.host_flavor(), rp)?) } catch { NotFound => .None }
                                         let dir_s = match dir_opt {
                                             .Some(d) => ui.tokens.fit(d, 40, .Left)
                                             .None => ""

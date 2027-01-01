@@ -1187,8 +1187,9 @@ pub fn probe_tab_git_info(
         return move info
     }
 
+    let flavor = std.path.host_flavor()
     let parent_opt: Option<str> = try {
-        .Some(std.path.parent(file_path)?)
+        .Some(std.path.parent_in(flavor, file_path)?)
     } catch {
         NotFound => .None
     }
@@ -1219,11 +1220,11 @@ pub fn probe_tab_git_info(
             info.git_dir = repo.git_dir.clone()
             info.common_dir = repo.common_dir.clone()
             info.rel_path = normalize_posix_rel_path(repo.prefix, base_name)
-            let head_path = std.path.join(repo.git_dir, "HEAD")
+            let head_path = std.path.join_in(flavor, repo.git_dir, "HEAD")
             info.head_stamp = bloodpad.watch.stat_file(head_path)
 
             if git_head_sym_target_res(repo) is .Ok(.Some(sym_ref)) {
-                let ref_full = std.path.join(repo.common_dir, sym_ref)
+                let ref_full = std.path.join_in(flavor, repo.common_dir, sym_ref)
                 info.ref_stamp = bloodpad.watch.stat_file(ref_full)
                 info.head_ref_path = move ref_full
             }
@@ -1292,7 +1293,7 @@ pub fn probe_tab_git_info(
 /// switches refresh the status bar badge & gutter without re-reading packfiles every second.
 pub fn check_tab_git_head_changed(info: TabGitInfo) -> bool needs { std.sys.Fs } {
     if !info.in_repo || info.git_dir.is_empty() { return false }
-    let head_path = std.path.join(info.git_dir, "HEAD")
+    let head_path = std.path.join_in(std.path.host_flavor(), info.git_dir, "HEAD")
     let cur_head = bloodpad.watch.stat_file(head_path)
     if cur_head.exists != info.head_stamp.exists || bloodpad.watch.stamp_changed(info.head_stamp, cur_head) {
         return true
